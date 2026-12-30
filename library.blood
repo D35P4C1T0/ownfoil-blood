@@ -1,0 +1,21 @@
+namespace ownfoil
+
+// Plain JSON is a function of one published catalog. Never cache encrypted
+// envelopes, search terms, arbitrary limits, authentication or request headers.
+priv struct Library {
+    priv catalog: Catalog,
+    priv listing: str = "",
+    priv titles: str = "",
+    priv sections: str = "",
+}
+
+priv fn library_snapshot(move games: Vec<Game>) -> Library {
+    Library { catalog: Catalog.from_files(move games) }
+}
+
+priv fn cached_json(mut cached: str, build: () -> str) -> str {
+    if !cached.is_empty() { return cached.clone() }
+    let body = build()
+    if body.len() <= 8_388_608 { cached = body.clone() }
+    move body
+}

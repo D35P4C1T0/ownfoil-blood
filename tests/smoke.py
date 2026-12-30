@@ -17,7 +17,8 @@ AUTH = {"Authorization": "Basic " + base64.b64encode(b"operator:fixture").decode
 
 
 @contextlib.contextmanager
-def serve(root, public=False, bootstrap=False):
+def serve(root, public=False, bootstrap=False, *, binary=None, roots=("library",),
+          interval=1, timeout=10, extra_args=(), extra_env=None, process=None):
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
@@ -27,22 +28,34 @@ def serve(root, public=False, bootstrap=False):
                OWNFOIL_PUBLIC=str(public).lower(), OWNFOIL_DISCOVERY="false")
     if bootstrap:
         del env["USER_ADMIN_NAME"], env["USER_ADMIN_PASSWORD"]
-    p = subprocess.Popen([BINARY, "--bind", f"127.0.0.1:{port}", "-l", "library",
-                          "--scan-interval-seconds", "1"], env=env, cwd=root)
+    for key, value in (extra_env or {}).items():
+        if value is None:
+            env.pop(key, None)
+        else:
+            env[key] = value
+    args = [binary or BINARY, "--bind", f"127.0.0.1:{port}",
+            "--scan-interval-seconds", str(interval), *extra_args]
+    for folder in roots:
+        args.extend(["-l", folder])
+    p = subprocess.Popen(args, env=env, cwd=root)
+    if process is not None:
+        process.append((p, port))
 
     def request(path, status=200, method="GET", headers=AUTH, body=None):
-        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
         try:
             conn.request(method, path, body=body, headers=headers)
             res = conn.getresponse()
             data = res.read()
+            if status is None:
+                return res.status, data, res.headers
             assert res.status == status, (path, status, res.status, data[:150])
             return data, res.headers
         finally:
             conn.close()
 
     try:
-        for _ in range(100):
+        for _ in range(int(timeout / .03)):
             if p.poll() is not None:
                 raise RuntimeError("Server exited during startup")
             try:
@@ -50,6 +63,8 @@ def serve(root, public=False, bootstrap=False):
                 break
             except ConnectionRefusedError:
                 time.sleep(0.03)
+        else:
+            raise TimeoutError("Server did not start")
         yield request
     finally:
         p.terminate()
@@ -102,9 +117,13 @@ def run(root):
         preview = json.loads(get("/api/library/organize/preview", 200, "POST", post, "{}")[0])
         assert preview["moves"] == [{"source": name, "destination": name.replace("nested", "Test Game")}]
         assert not json.loads(get(scan, 200, "POST", post, '{"path":"unknown"}')[0])["success"]
-        (lib / "AAA.xci").write_bytes(b"second")
+        caches = ["/api/catalog", "/api/titles", "/api/shop/sections"]
+        before = {path: get(path)[0] for path in caches}
+        (lib / "AAA [0100000000002000][v0].xci").write_bytes(b"second")
         get(scan, 200, "POST", post, "{}")
         assert json.loads(get("/health")[0])["catalog_files"] == 2
+        for path in caches:
+            assert get(path)[0] != before[path], path
         assert get(url)[0] == data
     with serve(root, True) as get:
         assert get(url, headers={})[0] == data

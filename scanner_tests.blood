@@ -266,3 +266,52 @@ test "scan_empty_roots_trailing_slashes_and_tiebreakers" {
         assert games[2].id == 3
     }
 }
+
+priv layer VanishOneFileFs: std.sys.Fs needs { std.sys.Fs } {
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        if path == "/lib/vanished.nsp" {
+            fail std.sys.io(std.sys.IoKind.NotFound, path)
+        }
+        std.sys.Fs.stat(path)?
+    }
+    ..
+}
+
+test "scan_root_detailed_captures_statuses_and_deduplicates_roots" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/lib/sub")?
+        std.sys.Fs.make_dir_all("/outside")?
+        std.sys.Fs.write("/lib/sub/base_[0100AAAA00000000][v0].nsp", std.bytes.of_str("abcdef"))?
+        std.sys.Fs.symlink("/outside", "/link_root")?
+
+        let scans = scan_roots_detailed(["", "/lib/", "/lib", "/missing", "/link_root"])?
+        assert scans.len() == 3
+
+        assert scans[0].root == "/lib/"
+        assert scans[0].norm_root == "/lib"
+        assert scans[0].status == .Available
+        assert scans[0].files.len() == 1
+        assert scans[0].files[0].game.size == 6
+        assert scans[0].files[0].game.relative_path == "sub/base_[0100AAAA00000000][v0].nsp"
+
+        assert scans[1].norm_root == "/missing"
+        assert scans[1].status == .Missing
+        assert scans[1].files.is_empty()
+
+        assert scans[2].norm_root == "/link_root"
+        assert scans[2].status == .Symlink
+        assert scans[2].files.is_empty()
+    }
+}
+
+test "scan_skips_vanished_child_file_between_list_and_lstat" {
+    provide { std.sys.MemFs, VanishOneFileFs } {
+        std.sys.Fs.make_dir_all("/lib")?
+        std.sys.Fs.write("/lib/kept_[0100AAAA00000000][v0].nsp", std.bytes.of_str("ok"))?
+        std.sys.Fs.write("/lib/vanished.nsp", std.bytes.of_str("gone"))?
+
+        let games = scan(["/lib"])?
+        assert games.len() == 1
+        assert games[0].name == "kept_[0100AAAA00000000][v0].nsp"
+    }
+}

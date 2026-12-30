@@ -65,15 +65,21 @@ priv fn session_user(cfg: Config, a: Accounts, req: http.Request) -> Option<Auth
     .None
 }
 
-priv fn allowed(cfg: Config, a: Accounts, req: http.Request, access: Access) -> bool needs { std.sys.Clock } {
-    if cfg.auth_invalid { return false }
-    if access == .Shop && cfg.public_shop { return true }
-    if session_user(cfg, a, req) is .Some(u) { return u.has_access(access) }
+priv fn request_user(cfg: Config, a: Accounts, req: http.Request) -> Option<AuthUser> needs { std.sys.Clock } {
+    if cfg.auth_invalid { return .None }
+    if session_user(cfg, a, req) is .Some(u) { return .Some(u) }
     let auth = req.header("authorization") ?? ""
-    if a.local.is_empty() { return check_access(cfg, auth, access) }
-    let .Some(pair) = extract_basic_auth(auth) else { return false }
-    let .Some(u) = user_by_name(cfg, a, pair.0) else { return false }
-    u.has_access(access) && verify_user_password(u, pair.1)
+    if a.local.is_empty() { return authenticate_basic(cfg.users, auth) }
+    let .Some(pair) = extract_basic_auth(auth) else { return .None }
+    let .Some(u) = user_by_name(cfg, a, pair.0) else { return .None }
+    if !verify_user_password(u, pair.1) { return .None }
+    .Some(u)
+}
+
+priv fn allowed(cfg: Config, a: Accounts, req: http.Request, access: Access) -> bool needs { std.sys.Clock } {
+    if access == .Shop && cfg.public_shop && !cfg.auth_invalid { return true }
+    let .Some(u) = request_user(cfg, a, req) else { return false }
+    u.has_access(access)
 }
 
 priv fn same_origin(req: http.Request) -> bool {
@@ -175,7 +181,7 @@ priv fn user_list(cfg: Config, a: Accounts) -> http.Response {
     json(std.json.encode(list))
 }
 
-@derive(std.Json)
+@derive(Copy, std.Json)
 priv struct DeleteUser { priv user_id: u64 }
 
 priv fn delete_user(cfg: Config, mut a: Accounts, req: http.Request) -> http.Response needs { std.sys.Fs } {

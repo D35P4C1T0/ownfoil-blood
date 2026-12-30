@@ -104,6 +104,30 @@ test "client identification matches upstream shop.rs" {
     assert !request_prefers_html(api)
 }
 
+test "client_enabled and client_error_response match upstream handlers.rs" {
+    let cfg = Config {
+        tinfoil_enabled: true
+        cyberfoil_enabled: false
+        sphaira_enabled: false
+    }
+    assert client_enabled(cfg, .Browser)
+    assert client_enabled(cfg, .Tinfoil)
+    assert !client_enabled(cfg, .CyberFoil)
+    assert !client_enabled(cfg, .Sphaira)
+
+    let sph_err = client_error_response(.Sphaira, "Disabled <\"&\">")
+    assert sph_err.status == 200u16
+    assert sph_err.content_type == "text/html; charset=utf-8"
+    let sph_body = std.text.from_utf8_slice(sph_err.body.as_bytes()) ?? ""
+    assert sph_body == "<!DOCTYPE html><html><body><table><a href=\"00 - ERROR\"> </a>\n<a href=\"01 - Disabled &lt;&quot;&amp;&quot;&gt;\"> </a></table></body></html>"
+
+    let json_err = client_error_response(.Tinfoil, "Shop access from this client is disabled.")
+    assert json_err.status == 200u16
+    assert json_err.content_type == "application/json"
+    let json_body = std.text.from_utf8_slice(json_err.body.as_bytes()) ?? ""
+    assert json_body == "{\"error\":\"Shop access from this client is disabled.\"}"
+}
+
 test "shop_for_client and sections_limit_for_client" {
     let cfg = ShopConfig {
         motd: "hello"
@@ -153,6 +177,27 @@ test "sphaira_listing_html renders sorted escaped directory listing" {
     let sub_html = sphaira_listing_html(games, "/base/Action%20%26%20RPG")
     assert sub_html == "<!DOCTYPE html><html><body><table><a href=\"game &quot;1&quot;.nsp\"> </a></table></body></html>"
 
+    // Trailing and duplicate slashes produce identical directory listings.
+    assert sphaira_listing_html(games, "/base/Action%20%26%20RPG/") == sub_html
+    assert sphaira_listing_html(games, "/base//Action%20%26%20RPG/") == sub_html
+
+    // Nested directory listing shows immediate child directories before files.
+    let nested_html = sphaira_listing_html(games, "/Action%20%26%20RPG/")
+    assert nested_html == "<!DOCTYPE html><html><body><table><a href=\"sub/\"> </a>\n<a href=\"game &quot;1&quot;.nsp\"> </a></table></body></html>"
+
     let empty_html = sphaira_listing_html(games, "/dlc")
     assert empty_html == "<!DOCTYPE html><html><body><table><a href=\"No content available\"> </a></table></body></html>"
+
+    // Traversal and malformed paths never leak entries.
+    assert sphaira_listing_html(games, "/%2e%2e/Action%20%26%20RPG") == empty_html
+    assert sphaira_listing_html(games, "/base/../Action%20%26%20RPG") == empty_html
+    assert sphaira_listing_html(games, "/base/Action%20%26%20RPG%2Fsub") == empty_html
+    assert sphaira_listing_html(games, "/%ZZ") == empty_html
+
+    // Deterministic case-sensitive tie-breaking and backslash normalization.
+    let tie_games: Vec<Game> = [
+        make_shop_game(10, "sub\\beta.nsp", "beta.nsp", "base")
+        make_shop_game(11, "sub\\Beta.nsp", "Beta.nsp", "base")
+    ]
+    assert sphaira_listing_html(tie_games, "/sub") == "<!DOCTYPE html><html><body><table><a href=\"Beta.nsp\"> </a>\n<a href=\"beta.nsp\"> </a></table></body></html>"
 }

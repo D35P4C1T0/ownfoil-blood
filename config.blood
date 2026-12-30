@@ -21,6 +21,14 @@ priv const DEFAULT_TITLEDB_URL: str = "https://github.com/a1ex4/ownfoil/releases
 /// need to specify fields they care about.
 @derive(Eq)
 pub struct Config {
+    pub external_ip: Option<str> = .None
+    pub server_uid: str = ""
+    pub shop_name: str = "Ownfoil Rust"
+    pub shop_host: str = ""
+    pub discovery_enabled: bool = true
+    pub tinfoil_enabled: bool = true
+    pub cyberfoil_enabled: bool = true
+    pub sphaira_enabled: bool = true
     pub roots: Vec<str> = []
     pub host: str = "127.0.0.1"
     pub port: u16 = 8465
@@ -214,36 +222,25 @@ pub fn config() -> Config needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoEr
     }
     import_legacy(db_path, data_dir, mut users)?
     if admin_boot is .Some(creds) {
-        upsert_user(
-            mut users,
-            AuthUser {
-                username: creds.0
-                password: creds.1
-                password_hash: ""
-                admin_access: true
-                shop_access: true
-                backup_access: true
-            },
-        )
+        upsert_user(mut users, AuthUser.plaintext(creds.0, creds.1))
     }
     if guest_boot is .Some(creds) {
         // Match upstream main.rs: ignore guest bootstrap until an admin exists.
         if has_any_admin(users) {
-            upsert_user(
-                mut users,
-                AuthUser {
-                    username: creds.0
-                    password: creds.1
-                    password_hash: ""
-                    admin_access: false
-                    shop_access: true
-                    backup_access: false
-                },
-            )
+            upsert_user(mut users, AuthUser.plaintext(creds.0, creds.1, AuthRoles {
+                admin_access: false, shop_access: true, backup_access: false
+            }))
         }
     }
 
     Config {
+        server_uid: yaml_settings.server_uid
+        shop_name: yaml_settings.shop_name
+        shop_host: yaml_settings.shop_host
+        discovery_enabled: yaml_settings.discovery_enabled
+        tinfoil_enabled: yaml_settings.tinfoil_enabled
+        cyberfoil_enabled: yaml_settings.cyberfoil_enabled
+        sphaira_enabled: yaml_settings.sphaira_enabled
         roots
         host
         port
@@ -1224,6 +1221,13 @@ priv fn parse_toml_multiline_literal(
 // --- Minimal Ownfoil YAML settings subset reader ---
 
 priv struct YamlSettings {
+    server_uid: str = ""
+    shop_name: str = "Ownfoil Rust"
+    shop_host: str = ""
+    discovery_enabled: bool = true
+    tinfoil_enabled: bool = true
+    cyberfoil_enabled: bool = true
+    sphaira_enabled: bool = true
     library_paths: Vec<str> = []
     titles_region: Option<str> = .None
     titles_language: Option<str> = .None
@@ -1315,6 +1319,12 @@ priv fn parse_yaml_settings(path: str, raw: str) -> YamlSettings fails { std.sys
                         }
                     }
                 }
+            } else if top == "server" && key == "uid" {
+                out.server_uid = parse_yaml_scalar(path, val)?
+            } else if top == "shop" && key == "name" {
+                out.shop_name = parse_yaml_scalar(path, val)?
+            } else if top == "shop" && key == "host" {
+                out.shop_host = parse_yaml_scalar(path, val)?
             } else if top == "titles" && key == "region" {
                 out.titles_region = .Some(parse_yaml_scalar(path, val)?)
             } else if top == "titles" && key == "language" {
@@ -1323,18 +1333,28 @@ priv fn parse_yaml_settings(path: str, raw: str) -> YamlSettings fails { std.sys
                 out.shop_public = .Some(parse_bool_value("shop.public", parse_yaml_scalar(path, val)?)?)
             } else if top == "shop" && key == "motd" {
                 out.shop_motd = .Some(parse_yaml_scalar(path, val)?)
-            } else if top == "shop" && key == "encrypt" {
+            } else if top == "shop" && key == "encrypt" && out.shop_encrypt.is_none() {
                 // Legacy flat shop.encrypt migration (matches upstream migrate_legacy_shop).
                 out.shop_encrypt = .Some(parse_bool_value("shop.encrypt", parse_yaml_scalar(path, val)?)?)
             }
         } else if keys.len() == 2 {
-            if yaml_path_is2(keys, "library", "paths") && key == "path" {
+            if yaml_path_is2(keys, "services", "discovery") && key == "enabled" {
+                out.discovery_enabled = parse_bool_value("services.discovery.enabled", parse_yaml_scalar(path, val)?)?
+            } else if yaml_path_is2(keys, "library", "paths") && key == "path" {
                 let p = parse_yaml_scalar(path, val)?
                 if !p.is_empty() {
                     out.library_paths.push(move p)
                 }
             }
         } else if keys.len() == 3 {
+            if keys[0] == "shop" && keys[1] == "clients" && key == "enabled" {
+                match keys[2] {
+                    "tinfoil" => out.tinfoil_enabled = parse_bool_value("shop.clients.tinfoil.enabled", parse_yaml_scalar(path, val)?)?
+                    "cyberfoil" => out.cyberfoil_enabled = parse_bool_value("shop.clients.cyberfoil.enabled", parse_yaml_scalar(path, val)?)?
+                    "sphaira" => out.sphaira_enabled = parse_bool_value("shop.clients.sphaira.enabled", parse_yaml_scalar(path, val)?)?
+                    _ => {}
+                }
+            }
             if keys[0] == "shop" && keys[1] == "clients" && keys[2] == "tinfoil" && key == "encrypt" {
                 out.shop_encrypt = .Some(parse_bool_value("shop.clients.tinfoil.encrypt", parse_yaml_scalar(path, val)?)?)
             }

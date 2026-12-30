@@ -1,0 +1,124 @@
+namespace ownfoil
+
+test "discovery_bind_addr maps loopback to localhost and LAN/wildcard to 0.0.0.0" {
+    assert discovery_bind_addr(http.LOOPBACK, 8465) == std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 8465)
+    assert discovery_bind_addr(0x7F010203u32, 8465) == std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 8465)
+    assert discovery_bind_addr(http.ANY_ADDR, 8465) == std.sys.SocketAddr.v4(std.sys.Ipv4Addr.UNSPECIFIED, 8465)
+    assert discovery_bind_addr(0x0A000059u32, 8465) == std.sys.SocketAddr.v4(std.sys.Ipv4Addr.UNSPECIFIED, 8465)
+    assert discovery_bind_addr(0xC0A8010Au32, 9000) == std.sys.SocketAddr.v4(std.sys.Ipv4Addr.UNSPECIFIED, 9000)
+
+    for host in ["10.0.0.89", "0.0.0.0", "::", "[::]"] {
+        assert discovery_bind_addr_for_host(host, DISCOVERY_PORT) == std.sys.SocketAddr.v4(std.sys.Ipv4Addr.UNSPECIFIED, DISCOVERY_PORT)
+    }
+    for host in ["127.0.0.1", "127.0.0.5", "::1", "[::1]", "localhost"] {
+        assert discovery_bind_addr_for_host(host, DISCOVERY_PORT) == std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, DISCOVERY_PORT)
+    }
+}
+
+test "is_discovery_probe matches upstream ASCII-trimmed OWNFOIL_DISCOVER" {
+    assert is_discovery_probe("OWNFOIL_DISCOVER")
+    assert is_discovery_probe(" OWNFOIL_DISCOVER\n")
+    assert is_discovery_probe("\t\r\nOWNFOIL_DISCOVER  \r\n")
+    assert !is_discovery_probe("")
+    assert !is_discovery_probe("   \r\n")
+    assert !is_discovery_probe("ownfoil_discover")
+    assert !is_discovery_probe("OWNFOIL_DISCOVER extra")
+    assert !is_discovery_probe("unrelated broadcast")
+    let bad_utf8: [u8; 4] = [0xFFu8, 0xFEu8, 0x00u8, 0x01u8]
+    assert !is_discovery_probe(bad_utf8)
+}
+
+test "discovery_payload reflects config fields and matches handshake identity" {
+    let cfg = Config {
+        port: 7777
+        motd: "Welcome"
+        public_shop: true
+        server_uid: "configured-uid-123"
+        shop_name: "My Shop"
+        shop_host: "shop.example.com"
+        discovery_enabled: true
+    }
+    let raw = discovery_payload(cfg, "fallback-uid")
+    let decoded = std.json.decode<DiscoveryPayload>(raw)?
+    assert decoded.magic == "OWNFOIL"
+    assert decoded.uid == "configured-uid-123"
+    assert decoded.name == "My Shop"
+    assert decoded.version == SERVER_VERSION
+    assert decoded.port == 7777
+    assert decoded.remote == "shop.example.com"
+    assert decoded.public
+
+    let hs = build_handshake(cfg, "fallback-uid")
+    assert decoded.uid == hs.uid
+    assert decoded.name == hs.name
+    assert decoded.version == hs.version
+    assert decoded.remote == hs.remote
+    assert decoded.public == hs.public
+
+    // Empty server_uid falls back to passed uid; empty shop_name falls back to "Ownfoil".
+    let fallback_cfg = Config {
+        port: 8465
+        public_shop: false
+        server_uid: ""
+        shop_name: "   "
+        shop_host: ""
+    }
+    let raw2 = discovery_payload_for_port(fallback_cfg, "disk-uid-456", 9123)
+    let dec2 = std.json.decode<DiscoveryPayload>(raw2)?
+    assert dec2.uid == "disk-uid-456"
+    assert dec2.name == "Ownfoil"
+    assert dec2.port == 9123
+    assert dec2.remote == ""
+    assert !dec2.public
+}
+
+test "udp discovery socket replies to probes and ignores unrelated datagrams" {
+    provide { std.sys.Net.Live } {
+        let server = discovery_socket_on_port(http.LOOPBACK, 0)?
+        defer std.sys.Net.close_quiet(move server)
+        let server_port = std.sys.Net.local_port(server)?
+        let server_addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, server_port)
+
+        let client = std.sys.bind_udp(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 0))?
+        defer std.sys.Net.close_quiet(move client)
+        std.sys.Net.set_nonblocking(client, true)?
+
+        let cfg = Config {
+            port: 7777
+            public_shop: false
+            server_uid: "udp-test-uid"
+            shop_name: "Renamed shop"
+            shop_host: "remote.example.test"
+            discovery_enabled: true
+        }
+        let payload = discovery_payload(cfg, "ignored-fallback")
+
+        // Valid probe with surrounding ASCII whitespace gets a JSON discovery reply.
+        let _ = std.sys.Net.send_to(client, server_addr, " OWNFOIL_DISCOVER\n")?
+        let replied = discovery_poll_once(server, payload, 8)
+        assert replied == 1
+
+        let rx = std.bytes.Bytes.with_capacity(1024)
+        let packet = std.sys.Net.recv_from(client, mut rx, 1024)?
+        assert packet.addr.port() == server_port
+        let reply = std.json.decode<DiscoveryPayload>(rx.to_str()?)?
+        assert reply == build_discovery_payload(cfg, "ignored-fallback", 7777)
+
+        // Unrelated broadcast and empty datagram receive no reply.
+        let _ = std.sys.Net.send_to(client, server_addr, "unrelated broadcast")?
+        let _ = std.sys.Net.send_to(client, server_addr, "")?
+        assert discovery_poll_once(server, payload, 8) == 0
+        rx.clear()
+        assert (try std.sys.Net.recv_from(client, mut rx, 1024)) is .Err(std.sys.IoError { kind: .WouldBlock, .. })
+
+        // Multiple valid probes in one poll are each answered up to max_packets.
+        let _ = std.sys.Net.send_to(client, server_addr, "OWNFOIL_DISCOVER")?
+        let _ = std.sys.Net.send_to(client, server_addr, "OWNFOIL_DISCOVER\r\n")?
+        assert discovery_poll_once(server, payload, 1) == 1
+        assert discovery_poll_once(server, payload, 8) == 1
+        rx.clear()
+        let _ = std.sys.Net.recv_from(client, mut rx, 1024)?
+        rx.clear()
+        let _ = std.sys.Net.recv_from(client, mut rx, 1024)?
+    }
+}

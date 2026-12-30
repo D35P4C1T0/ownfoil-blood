@@ -28,18 +28,23 @@ priv fn client_headers(req: http.Request) -> Vec<(str, str)> {
     headers
 }
 
-priv fn shop_reply(cfg: Config, games: Vec<Game>, req: http.Request, query: str) -> http.Response needs { OpenSsl } {
+priv fn shop_reply(cfg: Config, games: Vec<Game>, req: http.Request, query: str, mut sections: str) -> http.Response needs { OpenSsl } {
     let headers = client_headers(req)
     let client = identify_client(headers)
     if cfg.tinfoil_only_mode && client != .Tinfoil { return http.Response.empty(403) }
+    if !client_enabled(cfg, client) { return disabled_client(client) }
     let path = std.text.from_utf8_slice(req.path()) ?? "/"
     let body = if req.route_id == 11 {
-        sections_json_with_limit(games, sections_limit_for_client(games.len(), query, headers))
+        let limit = sections_limit_for_client(games.len(), query, headers)
+        if limit == 50 {
+            cached_json(mut sections) { sections_json_with_limit(games, 50) }
+        } else { sections_json_with_limit(games, limit) }
     } else {
         if client == .Sphaira {
             return http.Response.ok(sphaira_listing_html(games, path)).with_content_type("text/html; charset=utf-8")
         }
         if client == .Browser && request_prefers_html(headers) {
+            if path != "/" { return redirect("/") }
             return http.Response.ok(library_page()).with_content_type("text/html; charset=utf-8")
         }
         if req.route_id == 17 {
@@ -53,4 +58,9 @@ priv fn shop_reply(cfg: Config, games: Vec<Game>, req: http.Request, query: str)
         return encrypted_shop(body, pem)
     }
     json(move body)
+}
+
+
+priv fn disabled_client(client: ClientKind) -> http.Response {
+    client_error_response(client, "Shop access from this client is disabled.")
 }

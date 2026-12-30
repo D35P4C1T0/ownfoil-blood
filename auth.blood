@@ -709,7 +709,8 @@ priv fn parse_phc_scrypt(encoded: str) -> Option<ParsedPhcScrypt> {
     let .Some(r) = r_opt else { return .None }
     let .Some(p) = p_opt else { return .None }
     let params = try {
-        std.crypto.ScryptParams.new(ln, r, p)?
+        // Rust scrypt 0.11 defaults require 128 MiB plus 3072 bytes of working space.
+        std.crypto.ScryptParams.new(ln, r, p, 134220800)?
     } catch {
         std.crypto.ScryptError.InvalidLogN
         | std.crypto.ScryptError.InvalidBlockSize

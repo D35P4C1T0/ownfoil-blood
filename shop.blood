@@ -15,7 +15,6 @@ pub enum ClientKind {
 }
 
 /// Shop configuration matching upstream `ShopConfig`.
-/// Note: Tinfoil payload encryption is not implemented in this pure port.
 @derive(Eq, Show, std.Json)
 pub struct ShopConfig {
     pub motd: str = "ok"
@@ -129,6 +128,30 @@ pub fn request_prefers_html(headers: [(str, str)]) -> bool {
     }
 }
 
+/// Returns whether the given client kind is enabled by shop settings.
+/// Matches upstream `http::handlers::client_enabled`.
+priv fn client_enabled(cfg: Config, client: ClientKind) -> bool {
+    match client {
+        .Browser => true
+        .Tinfoil => cfg.tinfoil_enabled
+        .CyberFoil => cfg.cyberfoil_enabled
+        .Sphaira => cfg.sphaira_enabled
+    }
+}
+
+/// Formats a client-specific shop error response matching upstream `client_error_response`.
+priv fn sphaira_error_html(message: str) -> str {
+    "<!DOCTYPE html><html><body><table><a href=\"00 - ERROR\"> </a>\n<a href=\"01 - ${html_escape(message)}\"> </a></table></body></html>"
+}
+
+priv fn client_error_response(client: ClientKind, message: str) -> http.Response {
+    if client == .Sphaira {
+        http.Response.ok(sphaira_error_html(message)).with_content_type("text/html; charset=utf-8")
+    } else {
+        json("{\"error\":${std.json.encode(message)}}")
+    }
+}
+
 /// Adjusts `ShopConfig` for the given client (only Tinfoil keeps encrypt/tinfoil_only_mode).
 priv fn shop_for_client(shop: ShopConfig, client: ClientKind) -> ShopConfig {
     if client == .Tinfoil {
@@ -152,36 +175,27 @@ pub fn sections_limit_for_client(games_count: u64, query: str, headers: [(str, s
     }
 }
 
+priv fn is_shop_filter(seg: str) -> bool {
+    seg == "base" || seg == "update" || seg == "dlc" || seg == "multi"
+}
+
+/// Returns whether `game` matches a shop root path filter (`base`, `update`, `dlc`, `multi`, or all).
+priv fn game_matches_filter(game: Game, filter: str) -> bool {
+    match filter {
+        "base" => normalize_kind(game.kind) == "base"
+        "update" => normalize_kind(game.kind) == "update"
+        "dlc" => normalize_kind(game.kind) == "dlc"
+        "multi" => false
+        _ => true
+    }
+}
+
 /// Filters games by shop root path prefix (`base`, `update`, `dlc`, `multi`, or any other for all).
 pub fn filter_games(games: Vec<Game>, filter: str) -> Vec<Game> {
     let out: Vec<Game> = []
-    match filter {
-        "base" => {
-            for g in games {
-                if normalize_kind(g.kind) == "base" {
-                    out.push(g.clone())
-                }
-            }
-        }
-        "update" => {
-            for g in games {
-                if normalize_kind(g.kind) == "update" {
-                    out.push(g.clone())
-                }
-            }
-        }
-        "dlc" => {
-            for g in games {
-                if normalize_kind(g.kind) == "dlc" {
-                    out.push(g.clone())
-                }
-            }
-        }
-        "multi" => {}
-        _ => {
-            for g in games {
-                out.push(g.clone())
-            }
+    for g in games {
+        if game_matches_filter(g, filter) {
+            out.push(g.clone())
         }
     }
     out
@@ -206,49 +220,125 @@ priv fn html_escape(value: str) -> str {
     out.to_str() ?? ""
 }
 
-priv fn decode_path_segment_best_effort(raw: str) -> str {
-    let decoded = ""
-    let ok = try {
-        std.url.decode_segment(raw, mut decoded)?
-        true
-    } catch {
-        std.Malformed { .. } => false
+@derive(Eq, Show)
+priv struct SphairaPath {
+    priv filter: str,
+    priv virtual_path: str,
+    priv trailing_slash: bool,
+}
+
+priv fn is_safe_sphaira_segment(seg: str, is_first: bool) -> bool {
+    let b: [u8] = seg
+    let n = b.len()
+    if n == 0u64 || seg == "." || seg == ".." {
+        return false
     }
-    if ok {
-        decoded
+    for i in 0u64..n {
+        let c = b[i]
+        if c < 0x20u8 || c == 0x7Fu8 || c == '/' || c == '\\' {
+            return false
+        }
+    }
+    if std.path.has_win_prefix(seg) {
+        return false
+    }
+    if is_first && n >= 2u64 && b[1u64] == ':' {
+        return false
+    }
+    true
+}
+
+/// Parses and validates a Sphaira request path into `(filter, virtual_path, trailing_slash)`.
+/// Splits on `/` before percent-decoding each segment once, rejecting traversal (`..`),
+/// encoded slashes/backslashes (`%2F`/`%5C`), raw backslashes, control bytes, query/fragment
+/// markers, Windows drive prefixes, and invalid percent-encoding/UTF-8.
+priv fn parse_sphaira_path(request_path: str) -> Option<SphairaPath> {
+    let rb: [u8] = request_path
+    let n = rb.len()
+    for i in 0u64..n {
+        let c = rb[i]
+        if c < 0x20u8 || c == 0x7Fu8 || c == '\\' || c == '?' || c == '#' {
+            return .None
+        }
+    }
+    let trailing_slash = n > 0u64 && rb[n - 1u64] == '/'
+    let segs: Vec<str> = []
+    let i: u64 = 0u64
+    while i < n {
+        let sep = i
+        while sep < n && rb[sep] != '/' {
+            sep += 1u64
+        }
+        if sep > i {
+            let raw_seg = request_path[i..sep]
+            let decoded = ""
+            try {
+                std.url.decode_segment(raw_seg, mut decoded)?
+            } catch {
+                std.Malformed { .. } => return .None
+            }
+            if decoded == "." {
+                // Ignore harmless single-dot segments.
+            } else {
+                if !is_safe_sphaira_segment(decoded, segs.is_empty()) {
+                    return .None
+                }
+                segs.push(move decoded)
+            }
+        }
+        i = if sep < n { sep + 1u64 } else { n }
+    }
+    if segs.is_empty() {
+        return .Some(SphairaPath { filter: "", virtual_path: "", trailing_slash })
+    }
+    let first = segs[0].clone()
+    if is_shop_filter(first) {
+        let rest: Vec<str> = []
+        for idx in 1u64..segs.len() {
+            rest.push(segs[idx].clone())
+        }
+        .Some(SphairaPath {
+            filter: move first,
+            virtual_path: std.text.join(rest, "/"),
+            trailing_slash,
+        })
     } else {
-        raw.clone()
+        .Some(SphairaPath {
+            filter: "",
+            virtual_path: std.text.join(segs, "/"),
+            trailing_slash,
+        })
     }
+}
+
+priv fn normalize_game_relative_path(raw: str) -> str {
+    let slashed = raw.replace("\\", "/")
+    let parts = slashed.split("/")
+    let out: Vec<str> = []
+    for p in parts {
+        if !p.is_empty() && p != "." {
+            out.push(p.clone())
+        }
+    }
+    std.text.join(out, "/")
+}
+
+priv fn sphaira_empty_html() -> str {
+    "<!DOCTYPE html><html><body><table><a href=\"No content available\"> </a></table></body></html>"
 }
 
 /// Renders the HTML directory listing expected by Sphaira clients.
 pub fn sphaira_listing_html(games: Vec<Game>, request_path: str) -> str {
-    let trimmed = std.text.trim_matches(request_path, "/")
-    let decoded = decode_path_segment_best_effort(trimmed)
-    let filter = ""
-    let virtual_path = ""
-    if !decoded.is_empty() {
-        let parts = decoded.split("/")
-        let first = parts[0].clone()
-        if first == "base" || first == "update" || first == "dlc" || first == "multi" {
-            filter = first
-            let rest: Vec<str> = []
-            for i in 1..parts.len() {
-                rest.push(parts[i].clone())
-            }
-            virtual_path = std.text.join(rest, "/")
-        } else {
-            virtual_path = decoded
-        }
+    let .Some(parsed) = parse_sphaira_path(request_path) else {
+        return sphaira_empty_html()
     }
-
-    let filtered = filter_games(games, filter)
+    let filtered = filter_games(games, parsed.filter)
     let items_set: Set<str> = Set.new()
-    let prefix = if virtual_path.is_empty() { "" } else { "${virtual_path}/" }
+    let prefix = if parsed.virtual_path.is_empty() { "" } else { "${parsed.virtual_path}/" }
 
     for game in filtered {
-        let rel = game.relative_path.replace("\\", "/")
-        let remainder_opt: Option<str> = if virtual_path.is_empty() {
+        let rel = normalize_game_relative_path(game.relative_path)
+        let remainder_opt: Option<str> = if parsed.virtual_path.is_empty() {
             .Some(move rel)
         } else if rel.starts_with(prefix) {
             .Some(rel[prefix.len()..rel.len()].clone())
@@ -280,18 +370,22 @@ pub fn sphaira_listing_html(games: Vec<Game>, request_path: str) -> str {
         if a_is_file != b_is_file {
             if a_is_file { Ordering.Greater } else { Ordering.Less }
         } else {
-            std.text.ascii_lower_str(a).cmp(std.text.ascii_lower_str(b))
+            let cmp = std.text.ascii_lower_str(a).cmp(std.text.ascii_lower_str(b))
+            if cmp is .Equal {
+                a.cmp(b)
+            } else {
+                cmp
+            }
         }
     }
 
-    let content = if items.is_empty() {
-        "<a href=\"No content available\"> </a>"
-    } else {
-        let links: Vec<str> = []
-        for item in items {
-            links.push("<a href=\"${html_escape(item)}\"> </a>")
-        }
-        std.text.join(links, "\n")
+    if items.is_empty() {
+        return sphaira_empty_html()
     }
+    let links: Vec<str> = []
+    for item in items {
+        links.push("<a href=\"${html_escape(item)}\"> </a>")
+    }
+    let content = std.text.join(links, "\n")
     "<!DOCTYPE html><html><body><table>${content}</table></body></html>"
 }

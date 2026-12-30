@@ -1,9 +1,17 @@
 /// Ownfoil file download and HTTP byte-range serving.
 ///
 /// Serves cataloged games for `/api/get_game/{id}`, `/download/{path}`, and
-/// `/api/download/{path}` over `pkg/http` (`http.open_static_file` / `http.StaticReply`),
-/// enforcing catalog membership, path-traversal rejection, symlink containment within each
-/// game's library root, and bounded buffering/streaming for large files.
+/// `/api/download/{path}`, aligning byte-range parsing, `HEAD` range framing,
+/// conditional-header handling, and JSON error payloads with upstream `ownfoil-rs`
+/// (`serve_files.rs`, `http/handlers.rs`, `http/error.rs`).
+///
+/// **Trusted-root security precondition:** Each `Game.root` must be a trusted directory tree
+/// whose intermediate directories cannot be concurrently swapped for symbolic links, junctions,
+/// or reparse points by untrusted writers while serving. Because `std.sys.Fs` in Blood `0.0.28`
+/// does not yet expose handle-relative directory traversal (`openat` with `O_NOFOLLOW` and
+/// `O_DIRECTORY`), opening validates canonical containment with `Fs.resolve` + `is_under_in`,
+/// then opens the resolved leaf with `OpenHow.ReadNonBlockNoFollow` and verifies `FileKind.File`
+/// plus `Stat.file_id()` parity (retrying once on benign atomic file replacement).
 namespace ownfoil
 
 /// Default memory ceiling for buffered `GET` downloads returned via [[download]] (16 MiB).
@@ -23,6 +31,13 @@ priv enum DownloadTarget {
 priv enum PathSegmentsResult {
     Ok { segs: Vec<str>, trailing_slash: bool },
     Invalid,
+}
+
+priv enum OpenFileResult {
+    Opened { file: std.os.Fd, stat: std.sys.Stat },
+    InvalidPath,
+    NotFound,
+    InternalError,
 }
 
 /// Validates one decoded path segment for download requests and catalog entries.
@@ -107,15 +122,6 @@ priv fn join_segments(segs: [str]) -> str {
     out
 }
 
-priv fn encode_segments_as_raw_path(segs: [str]) -> str {
-    let out: str = ""
-    for seg in segs {
-        out.push("/")
-        std.url.encode_component(mut out, seg)
-    }
-    out
-}
-
 /// Sanitizes a requested relative download path (percent-decoding each `/`-separated segment
 /// once), rejecting `..`, root/prefix escapes, backslashes, control bytes, and empty paths.
 /// Returns the canonical `/`-separated relative path.
@@ -140,7 +146,7 @@ priv fn normalize_catalog_path(raw_path: str) -> Option<Vec<str>> {
     }
 }
 
-priv fn parse_decimal_id(raw: str) -> Option<u64> {
+priv fn parse_decimal_u64(raw: str) -> Option<u64> {
     let b: [u8] = raw
     let n: u64 = b.len()
     if n == 0u64 { return .None }
@@ -155,6 +161,50 @@ priv fn parse_decimal_id(raw: str) -> Option<u64> {
     }
 }
 
+/// Parses a single `Range` header matching upstream `ownfoil-rs` `serve_files::parse_range_header`.
+///
+/// Rejects empty files, non-`bytes=` prefixes, multi-range lists (`,`), malformed bounds,
+/// inverted bounds (`start > end`), and `end >= file_size` (returning `.None` so callers emit
+/// `416 Range Not Satisfiable` with `Content-Range: bytes */{file_size}` and an empty body).
+/// Suffix ranges (`bytes=-N`, `N > 0`) saturate to `[0, file_size)` when `N >= file_size`.
+priv fn parse_download_range(value: str, file_size: u64) -> Option<http.ByteRange> {
+    if file_size == 0u64 || !value.starts_with("bytes=") {
+        return .None
+    }
+    let raw: str = value[6u64..value.len()]
+    if raw.contains(",") {
+        return .None
+    }
+    let rb: [u8] = raw
+    let dash: u64 = std.bytes.find_byte(rb, 0u64, rb.len(), '-')
+    if dash >= rb.len() {
+        return .None
+    }
+    let raw_start: str = raw[0u64..dash]
+    let raw_end: str = raw[dash + 1u64..rb.len()]
+    if raw_start.len() == 0u64 {
+        let .Some(suffix) = parse_decimal_u64(raw_end) else { return .None }
+        if suffix == 0u64 {
+            return .None
+        }
+        let start: u64 = if suffix >= file_size { 0u64 } else { file_size - suffix }
+        return .Some(http.ByteRange { start, end: file_size })
+    }
+    let .Some(start) = parse_decimal_u64(raw_start) else { return .None }
+    if raw_end.len() == 0u64 {
+        if start >= file_size {
+            return .None
+        }
+        return .Some(http.ByteRange { start, end: file_size })
+    }
+    let .Some(end_inc) = parse_decimal_u64(raw_end) else { return .None }
+    if start >= file_size || end_inc >= file_size || start > end_inc {
+        return .None
+    }
+    let end_exc: u64 = if end_inc == file_size - 1u64 { file_size } else { end_inc + 1u64 }
+    .Some(http.ByteRange { start, end: end_exc })
+}
+
 priv fn parse_download_target(req: http.Request) -> DownloadTarget {
     let path_str: str = try {
         std.text.from_utf8_slice(req.path())?
@@ -167,7 +217,7 @@ priv fn parse_download_target(req: http.Request) -> DownloadTarget {
         if rest.len() == 0u64 || rest.contains("/") {
             return .NotFound
         }
-        return match parse_decimal_id(rest) {
+        return match parse_decimal_u64(rest) {
             .Some(id) => if id == 0u64 { .NotFound } else { .ById(id) },
             .None => .InvalidPath,
         }
@@ -225,51 +275,301 @@ priv fn head_sized_response(move res: http.Response, is_head: bool) -> http.Resp
     http.Response { status, content_type, headers, body: head_body }
 }
 
-priv fn status_reply(status: u16, is_head: bool) -> http.Response {
-    head_sized_response(http.Response.status(status), is_head)
+/// Builds a JSON error response matching upstream `ApiError` (`{"error":"..."}`).
+/// On `HEAD`, preserves `Content-Type: application/json` and `Content-Length` via `SizedEmpty`.
+priv fn api_error_reply(status: u16, message: str, is_head: bool) -> http.Response {
+    let body: str = "{\"error\":\"${message}\"}"
+    let res: http.Response = http.Response.text(status, move body)
+        .with_content_type("application/json")
+    head_sized_response(move res, is_head)
 }
 
-/// Checks whether a cataloged file under `root` resolved outside `root` (e.g. via a symlink
-/// escaping the library root) so symlink escapes report `400 Bad Request` rather than `404`.
-priv fn is_symlink_escape(root: str, segs: [str]) -> bool needs { std.sys.Fs } {
-    let root_real: str = try {
-        std.sys.Fs.resolve(root)?
+/// Builds an empty-body `416 Range Not Satisfiable` response with `Content-Range: bytes */{total}`,
+/// matching upstream `serve_files::stream_with_range_support`.
+priv fn range_not_satisfiable_reply(total_len: u64) -> http.Response {
+    http.Response.empty(416u16).with_header("Content-Range", "bytes */${total_len}")
+}
+
+priv fn method_not_allowed_reply() -> http.Response {
+    http.Response.empty(405u16).with_header("Allow", "GET, HEAD")
+}
+
+priv fn file_ids_compatible(a: std.sys.Stat, b: std.sys.Stat) -> bool {
+    match (a.file_id(), b.file_id()) {
+        (.Some(aid), .Some(bid)) => aid == bid,
+        (.None, .None) => true,
+        _ => false,
+    }
+}
+
+priv fn win_prefix_matches_root(
+    resolved: str,
+    root_real: str,
+    root_st: std.sys.Stat,
+) -> bool needs { std.sys.Fs } {
+    let rb: [u8] = root_real
+    let wp: std.path.WinPrefix = std.path.parse_win_prefix(rb)
+    let verbatim: bool = std.path.win_kind_seps_literal(wp.kind)
+    let rlen: u64 = std.path.win_trim_end(rb, wp)
+    let pb: [u8] = resolved
+    if pb.len() < rlen { return false }
+    let exact: bool = for i in 0u64..rlen {
+        let a: u8 = if !verbatim && rb[i] == '/' { '\\' } else { rb[i] }
+        let b: u8 = if !verbatim && pb[i] == '/' { '\\' } else { pb[i] }
+        if a != b { break false }
+    } else {
+        true
+    }
+    if exact { return true }
+    let .Some(rid) = root_st.file_id() else { return false }
+    let pst: std.sys.Stat = try {
+        std.sys.Fs.stat_os(std.path.OsPath.from_bytes(pb[0u64..rlen]))?
     } catch {
         std.sys.IoError { .. } => return false,
     }
+    match pst.file_id() {
+        .Some(pid) => (pst.kind is .Dir) && pid == rid,
+        .None => false,
+    }
+}
+
+priv fn is_strictly_under_root(
+    flavor: std.path.PathFlavor,
+    resolved: str,
+    root_real: str,
+    root_st: std.sys.Stat,
+) -> bool needs { std.sys.Fs } {
+    if !std.path.is_under_in(flavor, resolved, root_real) { return false }
+    if !(flavor is .Windows) { return true }
+    let rb: [u8] = root_real
+    let rwp: std.path.WinPrefix = std.path.parse_win_prefix(rb)
+    let pb: [u8] = resolved
+    let pwp: std.path.WinPrefix = std.path.parse_win_prefix(pb)
+    if !rwp.has_root || !pwp.has_root { return false }
+    if !std.path.win_prefix_is_complete(rb, rwp) || !std.path.win_prefix_is_complete(pb, pwp) {
+        return false
+    }
+    if std.path.win_has_parent_segment(rb, rwp) || std.path.win_has_parent_segment(pb, pwp) {
+        return false
+    }
+    win_prefix_matches_root(resolved, root_real, root_st)
+}
+
+/// Resolves and opens `segs` strictly beneath trusted directory `root_str`.
+///
+/// Canonicalizes `root_str` and the joined candidate path, rejects symlink escapes outside
+/// `root_real` with `InvalidPath`, rejects missing/non-regular targets with `NotFound`, opens
+/// the resolved leaf with `OpenHow.ReadNonBlockNoFollow` (`O_NOFOLLOW | O_NONBLOCK`), verifies
+/// `FileKind.File` and `Stat.file_id()` parity, and retries once if a concurrent atomic rename
+/// swapped the regular file between `stat_os` and `open_os`.
+priv fn open_trusted_regular_file(root_str: str, segs: [str]) -> OpenFileResult needs { std.sys.Fs } {
+    let root_os: std.path.OsPath = std.path.OsPath.from_str(root_str)
+    if root_os.is_empty() || root_os.has_nul() {
+        return .InvalidPath
+    }
+    let root_real: str = try {
+        std.sys.Fs.resolve(root_str)?
+    } catch {
+        std.sys.IoError { .. } => return .InternalError,
+    }
+    let root_st: std.sys.Stat = try {
+        std.sys.Fs.stat_os(std.path.OsPath.from_str(root_real))?
+    } catch {
+        std.sys.IoError { .. } => return .InternalError,
+    }
+    if !(root_st.kind is .Dir) {
+        return .NotFound
+    }
+
     let flavor: std.path.PathFlavor = std.path.host_flavor()
     let cand: str = root_real.clone()
     for seg in segs {
         cand = std.path.join_in(flavor, cand, seg)
     }
-    let exists_or_link: bool = try {
-        std.sys.Fs.exists(cand)?
-    } catch {
-        std.sys.IoError { .. } => false,
-    }
-    let resolved: str = try {
-        std.sys.Fs.resolve(cand)?
-    } catch {
-        std.sys.IoError { .. } => return false,
-    }
-    if !std.path.is_under_in(flavor, resolved, root_real) && resolved != root_real {
-        // Distinguish a symlink escape (where `cand` or an intermediate symlink existed)
-        // from a plain missing path.
-        if exists_or_link { return true }
-        let cur: str = root_real.clone()
-        for seg in segs {
-            cur = std.path.join_in(flavor, cur, seg)
-            let st: Option<std.sys.Stat> = try {
-                .Some(std.sys.Fs.lstat(cur)?)
-            } catch {
-                std.sys.IoError { .. } => .None,
-            }
-            if st is .Some(s) && (s.kind is .Symlink) {
-                return true
-            }
+
+    for attempt in 0u64..2u64 {
+        let resolved: str = try {
+            std.sys.Fs.resolve(cand)?
+        } catch {
+            std.sys.IoError { .. } => return .NotFound,
+        }
+        if resolved == root_real {
+            return .NotFound
+        }
+        if !is_strictly_under_root(flavor, resolved, root_real, root_st) {
+            return .InvalidPath
+        }
+        let resolved_os: std.path.OsPath = std.path.OsPath.from_str(resolved)
+        let pre_st: std.sys.Stat = try {
+            std.sys.Fs.stat_os(resolved_os)?
+        } catch {
+            std.sys.IoError { .. } => return .NotFound,
+        }
+        if pre_st.kind is .Symlink {
+            return .InvalidPath
+        }
+        if !(pre_st.kind is .File) {
+            return .NotFound
+        }
+
+        let opened: std.Result<std.os.Fd, std.sys.IoError> = try {
+            .Ok(std.sys.Fs.open_os(resolved_os, std.sys.OpenHow.ReadNonBlockNoFollow)?)
+        } catch {
+            err => .Err(err),
+        }
+        let file: std.os.Fd = match move opened {
+            .Ok(fd) => fd,
+            .Err(err) => {
+                if err.kind is .NotFound | .IsDir | .NotDir {
+                    return .NotFound
+                }
+                let post_st: Option<std.sys.Stat> = try {
+                    .Some(std.sys.Fs.stat_os(resolved_os)?)
+                } catch {
+                    std.sys.IoError { .. } => .None,
+                }
+                if post_st is .Some(st) && (st.kind is .Symlink) {
+                    return .InvalidPath
+                }
+                return .InternalError
+            },
+        }
+        let fd_st: std.sys.Stat = try {
+            std.sys.Fs.stat_fd(file)?
+        } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Fs.close_quiet(move file)
+                return .InternalError
+            },
+        }
+        if !(fd_st.kind is .File) {
+            std.sys.Fs.close_quiet(move file)
+            return .NotFound
+        }
+        if file_ids_compatible(pre_st, fd_st) {
+            return .Opened { file, stat: fd_st }
+        }
+        std.sys.Fs.close_quiet(move file)
+        if attempt == 1u64 {
+            return .InternalError
         }
     }
-    false
+    .InternalError
+}
+
+priv fn file_slice_valid(head: http.FileHead, offset: u64, len: u64) -> bool {
+    if offset > std.sys.MAX_FILE_LEN || len > std.sys.MAX_FILE_LEN - offset {
+        return false
+    }
+    if head.status == 200u16 {
+        (head.range is .None) && offset == 0u64 && len == head.total_len
+    } else if head.status == 206u16 {
+        match head.range {
+            .Some(r) => r.start < r.end && r.end <= head.total_len && offset == r.start && len == r.len(),
+            .None => false,
+        }
+    } else {
+        false
+    }
+}
+
+priv fn build_download_response(head: http.FileHead, move body: http.Body) -> http.Response {
+    let ct: str = if head.content_type.len() > 0u64 {
+        head.content_type.clone()
+    } else {
+        "application/octet-stream"
+    }
+    let res: http.Response = http.Response {
+        status: head.status,
+        content_type: ct,
+        headers: "",
+        body,
+    }.with_header("Accept-Ranges", "bytes")
+    if head.etag.len() > 0u64 {
+        res = res.with_header("ETag", head.etag)
+    }
+    if head.last_modified.len() > 0u64 {
+        res = res.with_header("Last-Modified", head.last_modified)
+    }
+    if head.range is .Some(r) && r.end > r.start {
+        res = res.with_header("Content-Range", "bytes ${r.start}-${r.end - 1u64}/${head.total_len}")
+    }
+    if head.cache_control is .Some(cc) && cc.len() > 0u64 {
+        res = res.with_header("Cache-Control", cc)
+    }
+    if head.nosniff {
+        res = res.with_header("X-Content-Type-Options", "nosniff")
+    }
+    res
+}
+
+/// Reads at most `want` bytes at `offset` from `file`, retrying bounded `EINTR` interruptions.
+/// Returns `0` on EOF, I/O error, or oversized read.
+priv fn read_at_retrying(
+    file: std.os.Fd,
+    offset: u64,
+    want: u64,
+    mut out: std.bytes.Bytes,
+) -> Option<u64> needs { std.sys.Fs } {
+    for _retry in 0u64..4u64 {
+        let res: std.Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Fs.read_at(file, offset, want, mut out)?)
+        } catch {
+            err => .Err(err),
+        }
+        match res {
+            .Ok(got) => {
+                if got == 0u64 || got > want {
+                    return .None
+                }
+                return .Some(got)
+            },
+            .Err(err) => {
+                if !err.kind.is_interrupted() {
+                    return .None
+                }
+            },
+        }
+    }
+    .None
+}
+
+/// Consumes an opened file descriptor into a buffered `http.Response` (or zero-byte `SizedEmpty`
+/// for `HEAD`), capping `GET` payloads at `max_bytes` and returning JSON `500` on mid-read
+/// truncation or I/O failure.
+priv fn download_file_into_response(
+    head: http.FileHead,
+    move file: std.os.Fd,
+    offset: u64,
+    len: u64,
+    max_bytes: u64,
+) -> http.Response needs { std.sys.Fs } {
+    defer std.sys.Fs.close_quiet(move file)
+    if !file_slice_valid(head, offset, len) {
+        return api_error_reply(500u16, "internal server error", head.is_head)
+    }
+    if head.is_head {
+        let body: http.Body = if len == 0u64 { http.Body.Empty } else { http.Body.SizedEmpty(len) }
+        return build_download_response(head, move body)
+    }
+    if len > max_bytes {
+        return api_error_reply(413u16, "content too large", false)
+    }
+    if len == 0u64 {
+        return build_download_response(head, http.Body.Empty)
+    }
+    let init_cap: u64 = if len < DOWNLOAD_CHUNK_BYTES { len } else { DOWNLOAD_CHUNK_BYTES }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(init_cap)
+    let got: u64 = 0u64
+    while got < len {
+        let rem: u64 = len - got
+        let want: u64 = if rem < DOWNLOAD_CHUNK_BYTES { rem } else { DOWNLOAD_CHUNK_BYTES }
+        let .Some(n) = read_at_retrying(file, offset + got, want, mut buf) else {
+            return api_error_reply(500u16, "internal server error", false)
+        }
+        got += n
+    }
+    build_download_response(head, http.Body.Bytes(std.bytes.Bytes.into_vec(move buf)))
 }
 
 /// Resolves and opens a cataloged game download for `req` (`/api/get_game/{id}`,
@@ -286,72 +586,101 @@ pub fn open_download(games: Vec<Game>, req: http.Request) -> http.StaticReply ne
         .Head => true,
         _ => {
             if target is .NotFound {
-                return .Reply(http.Response.status(404u16))
+                return .Reply(api_error_reply(404u16, "not found", false))
             }
-            return .Reply(http.Response.wrong_method("GET, HEAD"))
+            return .Reply(method_not_allowed_reply())
         },
     }
 
     let game_idx: u64 = match target {
         .ById(id) => match find_game_by_id(games.view_of(), id) {
             .Some(idx) => idx,
-            .None => return .Reply(status_reply(404u16, is_head)),
+            .None => return .Reply(api_error_reply(404u16, "not found", is_head)),
         },
         .ByPath(rel) => match find_game_by_path(games.view_of(), rel) {
             .Some(idx) => idx,
-            .None => return .Reply(status_reply(404u16, is_head)),
+            .None => return .Reply(api_error_reply(404u16, "not found", is_head)),
         },
-        .InvalidPath => return .Reply(status_reply(400u16, is_head)),
-        .NotFound => return .Reply(status_reply(404u16, is_head)),
+        .InvalidPath => return .Reply(api_error_reply(400u16, "invalid path", is_head)),
+        .NotFound => return .Reply(api_error_reply(404u16, "not found", is_head)),
     }
 
     open_game(games[game_idx], req)
 }
 
 priv fn open_game(game: Game, req: http.Request) -> http.StaticReply needs { std.sys.Fs } {
-    let is_head = req.method() == .Head
-    let root_str: str = game.root.clone()
-    let root_os: std.path.OsPath = std.path.OsPath.from_str(root_str)
-    if root_os.is_empty() || root_os.has_nul() {
-        return .Reply(status_reply(400u16, is_head))
+    let is_head: bool = match req.method() {
+        .Get => false,
+        .Head => true,
+        _ => return .Reply(method_not_allowed_reply()),
     }
-
     let .Some(segs) = normalize_catalog_path(game.relative_path) else {
-        return .Reply(status_reply(400u16, is_head))
+        return .Reply(api_error_reply(400u16, "invalid path", is_head))
     }
 
-    let raw_rel: str = encode_segments_as_raw_path(segs.view_of())
-    let opts = http.FileOptions {
-        index: .None,
+    let (file, stat): (std.os.Fd, std.sys.Stat) = match open_trusted_regular_file(game.root, segs.view_of()) {
+        .Opened { file, stat } => (move file, stat),
+        .InvalidPath => return .Reply(api_error_reply(400u16, "invalid path", is_head)),
+        .NotFound => return .Reply(api_error_reply(404u16, "not found", is_head)),
+        .InternalError => return .Reply(api_error_reply(500u16, "internal server error", is_head)),
+    }
+
+    let total_len: u64 = stat.len
+    let status: u16 = 200u16
+    let chosen_range: Option<http.ByteRange> = .None
+    let offset: u64 = 0u64
+    let len: u64 = total_len
+
+    // Match upstream ownfoil-rs: evaluate Range identically for GET and HEAD,
+    // ignore conditional headers (If-None-Match, If-Modified-Since, If-Match,
+    // If-Unmodified-Since, If-Range), and emit 416 with Content-Range: bytes */{total_len}
+    // and an empty body for any invalid, multi-range, or out-of-bounds Range header.
+    if req.header("range") is .Some(range_hdr) {
+        match parse_download_range(range_hdr, total_len) {
+            .Some(br) => {
+                status = 206u16
+                chosen_range = .Some(br)
+                offset = br.start
+                len = br.len()
+            },
+            .None => {
+                std.sys.Fs.close_quiet(move file)
+                return .Reply(range_not_satisfiable_reply(total_len))
+            },
+        }
+    }
+
+    let leaf_name: str = segs[segs.len() - 1u64]
+    let content_type: str = std.mime.from_path(leaf_name) ?? "application/octet-stream"
+    let head = http.FileHead {
+        status,
+        content_type,
+        etag: "",
+        last_modified: "",
+        total_len,
+        range: chosen_range,
         cache_control: .None,
-        symlinks: .WithinRoot,
-        dotfiles: .Forbid,
-        redirect_trailing_slash: false,
-        max_buffered_bytes: DOWNLOAD_MAX_BUFFERED_BYTES,
-        nosniff: true,
-        sniff_content_type: false,
+        nosniff: false,
+        is_head,
     }
 
-    let reply: http.StaticReply = http.open_static_file(root_os, raw_rel, req, opts)
-    match move reply {
-        .Reply(res) => {
-            if res.status == 404u16 && is_symlink_escape(root_str, segs.view_of()) {
-                .Reply(status_reply(400u16, is_head))
-            } else {
-                .Reply(res)
-            }
-        },
-        .File { head, file, offset, len } => .File { head, file, offset, len },
+    if is_head {
+        std.sys.Fs.close_quiet(move file)
+        let body: http.Body = if len == 0u64 { http.Body.Empty } else { http.Body.SizedEmpty(len) }
+        return .Reply(build_download_response(head, move body))
     }
+
+    .File { head, file, offset, len }
 }
 
 /// Handles `/api/get_game/{id}`, `/download/{path}`, and `/api/download/{path}` with a caller-set
 /// buffered body ceiling `max_buffered_bytes` on `GET` requests.
 ///
-/// `HEAD` requests never read file bytes and return `200 OK` with `http.Body.SizedEmpty(total_len)`
-/// even when the file exceeds `max_buffered_bytes`. `GET` requests whose full or ranged byte count
-/// exceeds `max_buffered_bytes` return `413 Content Too Large` without buffering the file; use
-/// `Range` requests or [[open_download]] + [[DownloadStream]] to stream large files.
+/// `HEAD` requests never read file bytes and return `200 OK` (or `206 Partial Content` for valid
+/// `Range`) with `http.Body.SizedEmpty(len)` even when the file exceeds `max_buffered_bytes`.
+/// `GET` requests whose full or ranged byte count exceeds `max_buffered_bytes` return
+/// `413 Content Too Large` without buffering the file; use `Range` requests or [[open_download]]
+/// + [[DownloadStream]] to stream large files.
 pub fn download_with_limit(
     games: Vec<Game>,
     req: http.Request,
@@ -361,18 +690,14 @@ pub fn download_with_limit(
     match move reply {
         .Reply(res) => res,
         .File { head, file, offset, len } => {
-            let cap: u64 = if head.is_head { len } else { max_buffered_bytes }
-            http.StaticReply.into_response(
-                http.StaticReply.File { head, file, offset, len },
-                cap,
-            )
+            download_file_into_response(head, move file, offset, len, max_buffered_bytes)
         },
     }
 }
 
 /// Handles `/api/get_game/{id}`, `/download/{path}`, and `/api/download/{path}` downloads
-/// (`GET`/`HEAD`, byte `Range` and conditional requests via `pkg/http`), enforcing traversal and
-/// symlink containment and bounding buffered `GET` responses to [[DOWNLOAD_MAX_BUFFERED_BYTES]].
+/// (`GET`/`HEAD` and byte `Range`), enforcing traversal and symlink containment and bounding
+/// buffered `GET` responses to [[DOWNLOAD_MAX_BUFFERED_BYTES]].
 priv fn download(games: Vec<Game>, req: http.Request) -> http.Response needs { std.sys.Fs } {
     download_with_limit(games, req, DOWNLOAD_MAX_BUFFERED_BYTES)
 }
@@ -422,6 +747,7 @@ pub linear struct DownloadStream {
     priv offset: u64,
     priv remaining: u64,
     priv chunk_size: u64,
+    priv aborted: bool,
 }
 
 /// Creates a [[DownloadStream]] covering `[offset, offset + len)` of `file` in bounded chunks.
@@ -437,6 +763,7 @@ pub fn DownloadStream.from_file(
         offset,
         remaining: len,
         chunk_size: eff_chunk,
+        aborted: false,
     }
 }
 
@@ -453,19 +780,19 @@ pub fn DownloadStream.next_chunk(
     mut s: DownloadStream,
     mut out: std.bytes.Bytes,
 ) -> http.PullStep needs { std.sys.Fs } {
+    if s.aborted {
+        return .Abort
+    }
     if s.remaining == 0u64 {
         return .Done
     }
     let want: u64 = if s.remaining < s.chunk_size { s.remaining } else { s.chunk_size }
     if s.offset > std.sys.MAX_FILE_LEN || want > std.sys.MAX_FILE_LEN - s.offset {
+        s.aborted = true
         return .Abort
     }
-    let n: u64 = try {
-        std.sys.Fs.read_at(s.file, s.offset, want, mut out)?
-    } catch {
-        std.sys.IoError { .. } => return .Abort,
-    }
-    if n == 0u64 || n > want {
+    let .Some(n) = read_at_retrying(s.file, s.offset, want, mut out) else {
+        s.aborted = true
         return .Abort
     }
     s.offset += n

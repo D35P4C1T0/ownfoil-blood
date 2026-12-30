@@ -361,3 +361,35 @@ test "parse_bool_value and parse_bind_addr unit cases" {
     }
     assert bad_ipv6
 }
+
+test "Rust settings retain native identity and nested client overrides" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/app/config")?
+        let settings = r#"server:
+  uid: fixture-id
+services:
+  discovery:
+    enabled: false
+shop:
+  name: 'Test #1'
+  host: example.org
+  clients:
+    tinfoil:
+      enabled: false
+      encrypt: false
+    cyberfoil:
+      enabled: false
+    sphaira:
+      enabled: false
+  encrypt: true
+"#
+        std.sys.Fs.write_atomic("/app/config/settings.yaml", std.bytes.of_str(settings).view_of())?
+        let cfg = config()?
+        assert cfg.server_uid == "fixture-id"
+        assert cfg.shop_name == "Test #1"
+        assert cfg.shop_host == "example.org"
+        assert !cfg.discovery_enabled
+        assert !cfg.tinfoil_enabled && !cfg.cyberfoil_enabled && !cfg.sphaira_enabled
+        assert !cfg.shop_encrypt
+    }
+}

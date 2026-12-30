@@ -1,0 +1,433 @@
+/// Tests for `streaming.blood`: bounded-memory transfer lifecycle, concurrent large interleaved
+/// transfers, selective mid-stream cancellation, immediate FD release on completion/abort/shutdown,
+/// duplicate-ID safety, and end-to-end `http.Exchange` (`http.TestServer`) wire parity.
+namespace ownfoil
+
+priv fn st_pattern(len: u64, seed: u64) -> Vec<u8> {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(len)
+    for i in 0u64..len {
+        let v: u64 = (i * 31u64 + seed * 17u64 + (i / 251u64)) % 251u64
+        buf.push_byte(v.to_u8())
+    }
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+priv fn st_bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    std.bytes.eq(a, b)
+}
+
+priv fn st_active_count(transfers: std.sync.Mutex<Vec<Transfer>>) -> u64 {
+    transfers.with { active => active.len_linear() }
+}
+
+priv layer StreamTestExchange(
+    games: Vec<Game>,
+    transfers: std.sync.Mutex<Vec<Transfer>>,
+): http.Exchange needs { std.sys.Fs } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/api/get_game/{id}", 1)?
+        b.add(.Get, "/api/download/*path", 2)?
+        b.add(.Get, "/download/*path", 3)?
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        begin_transfer(transfers, meta.request_id, open_download(games, req))
+    }
+
+    fn pull(_meta: http.RequestMeta, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
+        transfers.with { mut active => pull_transfer(mut active, flight.raw(), mut out) }
+    }
+
+    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
+        transfers.with { mut active => end_transfer(mut active, meta.request_id) }
+    }
+}
+
+test "streaming: fast paths, HEAD/206 handling, invalid slice safety, and duplicate-ID replacement" {
+    provide { std.sys.MemFs() } {
+        std.sys.Fs.make_dir_all("/lib")?
+        let exact_chunk: Vec<u8> = st_pattern(DOWNLOAD_CHUNK_BYTES, 1u64)
+        let over_chunk: Vec<u8> = st_pattern(DOWNLOAD_CHUNK_BYTES + 1u64, 2u64)
+        std.sys.Fs.write("/lib/empty.nsp", [])?
+        std.sys.Fs.write("/lib/exact.nsp", exact_chunk)?
+        std.sys.Fs.write("/lib/over.nsp", over_chunk)?
+
+        let games: Vec<Game> = [
+            dl_game(1u64, "/lib", "empty.nsp", "empty.nsp", 0u64),
+            dl_game(2u64, "/lib", "exact.nsp", "exact.nsp", DOWNLOAD_CHUNK_BYTES),
+            dl_game(3u64, "/lib", "over.nsp", "over.nsp", DOWNLOAD_CHUNK_BYTES + 1u64),
+        ]
+
+        let transfers = std.sync.Mutex.new(Vec.new_linear<Transfer>())
+        defer close_transfers(move transfers)
+
+        // Empty file and exact 64 KiB boundary take Reply fast path with 0 tracked transfers.
+        match begin_transfer(transfers, 1u64, open_download(games, dl_get("/api/get_game/1"))) {
+            .Reply(res) => {
+                assert res.status == 200u16
+                assert res.body == http.Body.Empty
+            },
+            _ => assert false,
+        }
+        assert st_active_count(transfers) == 0u64
+
+        match begin_transfer(transfers, 2u64, open_download(games, dl_get("/api/get_game/2"))) {
+            .Reply(res) => {
+                assert res.status == 200u16
+                assert st_bytes_eq(res.body.as_bytes(), exact_chunk.view_of())
+            },
+            _ => assert false,
+        }
+        assert st_active_count(transfers) == 0u64
+
+        // Direct HEAD .File (206 Partial Content > 64 KiB) returns Reply with SizedEmpty, no 500, 0 tracked.
+        let fd_head: std.os.Fd = std.sys.Fs.open("/lib/over.nsp", std.sys.OpenHow.Read)?
+        let head_206 = http.FileHead {
+            status: 206u16,
+            content_type: "application/octet-stream",
+            etag: "",
+            last_modified: "",
+            total_len: DOWNLOAD_CHUNK_BYTES + 1u64,
+            range: .Some(http.ByteRange { start: 0u64, end: DOWNLOAD_CHUNK_BYTES + 1u64 }),
+            cache_control: .None,
+            nosniff: false,
+            is_head: true,
+        }
+        let direct_head_reply: http.StaticReply = .File {
+            head: head_206,
+            file: fd_head,
+            offset: 0u64,
+            len: DOWNLOAD_CHUNK_BYTES + 1u64,
+        }
+        match begin_transfer(transfers, 3u64, move direct_head_reply) {
+            .Reply(res) => {
+                assert res.status == 206u16
+                assert res.header("Content-Range") == .Some("bytes 0-${DOWNLOAD_CHUNK_BYTES}/${DOWNLOAD_CHUNK_BYTES + 1u64}")
+                assert res.body == http.Body.SizedEmpty(DOWNLOAD_CHUNK_BYTES + 1u64)
+            },
+            _ => assert false,
+        }
+        assert st_active_count(transfers) == 0u64
+
+        // Invalid FileHead/slice returns JSON 500 and closes FD without tracking.
+        let fd_bad: std.os.Fd = std.sys.Fs.open("/lib/over.nsp", std.sys.OpenHow.Read)?
+        let bad_head = http.FileHead {
+            status: 206u16,
+            content_type: "application/octet-stream",
+            etag: "",
+            last_modified: "",
+            total_len: 100u64,
+            range: .None,
+            cache_control: .None,
+            nosniff: false,
+            is_head: false,
+        }
+        match begin_transfer(transfers, 4u64, .File { head: bad_head, file: fd_bad, offset: 0u64, len: 100u64 }) {
+            .Reply(res) => assert_json_error(res, 500u16, "internal server error"),
+            _ => assert false,
+        }
+        assert st_active_count(transfers) == 0u64
+
+        // File > 64 KiB enters Pull; duplicate ID replaces and closes prior transfer cleanly.
+        match begin_transfer(transfers, 10u64, open_download(games, dl_get("/api/get_game/3"))) {
+            .Pull { head, flight } => {
+                assert head.status == 200u16
+                assert flight.raw() == 10u64
+            },
+            _ => assert false,
+        }
+        assert st_active_count(transfers) == 1u64
+
+        match begin_transfer(transfers, 10u64, open_download(games, dl_get("/api/get_game/3"))) {
+            .Pull { flight, .. } => assert flight.raw() == 10u64,
+            _ => assert false,
+        }
+        assert st_active_count(transfers) == 1u64
+
+        // Pulling to Done releases the transfer slot immediately (before end_transfer).
+        let out: std.bytes.Bytes = std.bytes.Bytes.new()
+        let collected: std.bytes.Bytes = std.bytes.Bytes.new()
+        let s1: http.PullStep = transfers.with { mut active => pull_transfer(mut active, 10u64, mut out) }
+        assert s1 is .More
+        assert out.len() == DOWNLOAD_CHUNK_BYTES
+        collected.push_bytes(out.view_of())
+        assert st_active_count(transfers) == 1u64
+
+        out.clear()
+        let s2: http.PullStep = transfers.with { mut active => pull_transfer(mut active, 10u64, mut out) }
+        assert s2 is .Done
+        assert out.len() == 1u64
+        collected.push_bytes(out.view_of())
+        assert st_active_count(transfers) == 0u64
+        assert st_bytes_eq(collected.view_of(), over_chunk.view_of())
+
+        // Idempotent end_transfer and post-completion pull returns Abort.
+        transfers.with { mut active => end_transfer(mut active, 10u64) }
+        out.clear()
+        assert (transfers.with { mut active => pull_transfer(mut active, 10u64, mut out) }) is .Abort
+    }
+}
+
+test "streaming: concurrent large interleaved transfers, selective cancellation, truncation abort, and shutdown cleanup" {
+    provide { std.sys.SystemFs } {
+        let td = std.r#test.TempDir.new_in("/tmp", "ownfoil-stream-")?
+        defer { std.r#test.TempDir.close(move td) ?? () }
+        let root: str = td.path()
+
+        let data_a: Vec<u8> = st_pattern(262_144u64 + 1_337u64, 11u64) // ~257 KiB (5 chunks)
+        let data_b: Vec<u8> = st_pattern(327_680u64 + 509u64, 29u64)  // ~320 KiB (6 chunks)
+        std.sys.Fs.write("${root}/a.nsp", data_a)?
+        std.sys.Fs.write("${root}/b.nsp", data_b)?
+
+        let games: Vec<Game> = [
+            dl_game(1u64, root, "a.nsp", "a.nsp", data_a.len()),
+            dl_game(2u64, root, "b.nsp", "b.nsp", data_b.len()),
+        ]
+
+        let transfers = std.sync.Mutex.new(Vec.new_linear<Transfer>())
+        defer close_transfers(move transfers)
+
+        // Launch 8 concurrent large transfers (> 64 KiB each): full files and overlapping/disjoint ranges.
+        let reqs: Vec<http.Request> = [
+            dl_get("/api/get_game/1"),
+            dl_get("/api/get_game/2"),
+            dl_get("/download/a.nsp", "Range: bytes=1000-199999\r\n"),
+            dl_get("/api/download/b.nsp", "Range: bytes=50000-299999\r\n"),
+            dl_get("/api/get_game/1", "Range: bytes=100000-\r\n"),
+            dl_get("/api/get_game/2", "Range: bytes=-150000\r\n"),
+            dl_get("/api/get_game/1"), // will be cancelled after round 1
+            dl_get("/api/get_game/2"), // will be cancelled after round 2
+        ]
+        let expected: Vec<Vec<u8>> = [
+            data_a.clone(),
+            data_b.clone(),
+            data_a.slice(1_000u64, 200_000u64),
+            data_b.slice(50_000u64, 300_000u64),
+            data_a.slice(100_000u64, data_a.len()),
+            data_b.slice(data_b.len() - 150_000u64, data_b.len()),
+            [],
+            [],
+        ]
+        let collected: Vec<std.bytes.Bytes> = []
+        let finished: Vec<bool> = []
+        for idx in 0u64..8u64 {
+            let id: u64 = idx + 1u64
+            match begin_transfer(transfers, id, open_download(games, reqs[idx])) {
+                .Pull { flight, .. } => assert flight.raw() == id,
+                _ => assert false,
+            }
+            collected.push(std.bytes.Bytes.new())
+            finished.push(false)
+        }
+        assert st_active_count(transfers) == 8u64
+
+        // Interleave pulls across all 8 streams with one reused 64 KiB scratch buffer.
+        let scratch: std.bytes.Bytes = std.bytes.Bytes.with_capacity(DOWNLOAD_CHUNK_BYTES)
+        let round: u64 = 0u64
+        while st_active_count(transfers) > 0u64 {
+            round += 1u64
+            for idx in 0u64..8u64 {
+                if finished[idx] { continue }
+                let id: u64 = idx + 1u64
+                scratch.clear()
+                let step: http.PullStep = transfers.with { mut active => pull_transfer(mut active, id, mut scratch) }
+                assert scratch.len() <= DOWNLOAD_CHUNK_BYTES
+                collected[idx].push_bytes(scratch.view_of())
+                match step {
+                    .More => {},
+                    .Done => finished[idx] = true,
+                    .Wait | .Abort => assert false,
+                }
+            }
+            // Cancel stream 7 after round 1 and stream 8 after round 2.
+            if round == 1u64 {
+                transfers.with { mut active => end_transfer(mut active, 7u64) }
+                finished[6u64] = true
+                scratch.clear()
+                assert (transfers.with { mut active => pull_transfer(mut active, 7u64, mut scratch) }) is .Abort
+            } else if round == 2u64 {
+                transfers.with { mut active => end_transfer(mut active, 8u64) }
+                finished[7u64] = true
+                scratch.clear()
+                assert (transfers.with { mut active => pull_transfer(mut active, 8u64, mut scratch) }) is .Abort
+            }
+            assert round < 32u64
+        }
+
+        assert st_active_count(transfers) == 0u64
+        for idx in 0u64..6u64 {
+            assert finished[idx]
+            assert st_bytes_eq(collected[idx].view_of(), expected[idx].view_of())
+        }
+        // Cancelled streams read strictly bounded partial prefixes (1 and 2 chunks).
+        assert collected[6u64].len() == DOWNLOAD_CHUNK_BYTES
+        assert collected[7u64].len() == DOWNLOAD_CHUNK_BYTES * 2u64
+
+        // Mid-stream truncation immediately closes and evicts the transfer on Abort.
+        match begin_transfer(transfers, 99u64, open_download(games, dl_get("/api/get_game/1"))) {
+            .Pull { .. } => {},
+            _ => assert false,
+        }
+        assert st_active_count(transfers) == 1u64
+        scratch.clear()
+        assert (transfers.with { mut active => pull_transfer(mut active, 99u64, mut scratch) }) is .More
+        let wfd: std.os.Fd = std.sys.Fs.open("${root}/a.nsp", std.sys.OpenHow.ReadWrite)?
+        defer std.sys.Fs.close_quiet(move wfd)
+        std.sys.Fs.truncate(wfd, 128u64)?
+        scratch.clear()
+        assert (transfers.with { mut active => pull_transfer(mut active, 99u64, mut scratch) }) is .Abort
+        assert st_active_count(transfers) == 0u64
+
+        // Shutdown cleanup (`close_transfers`) cleanly drains remaining active streams.
+        let shutdown_transfers = std.sync.Mutex.new(Vec.new_linear<Transfer>())
+        match begin_transfer(shutdown_transfers, 200u64, open_download(games, dl_get("/api/get_game/2"))) {
+            .Pull { .. } => {},
+            _ => assert false,
+        }
+        match begin_transfer(shutdown_transfers, 201u64, open_download(games, dl_get("/api/get_game/2"))) {
+            .Pull { .. } => {},
+            _ => assert false,
+        }
+        assert st_active_count(shutdown_transfers) == 2u64
+        close_transfers(move shutdown_transfers)
+
+        // Repeated open + partial pull + cancel cycles must not leak OS file descriptors.
+        let fd_before: Option<u64> = try {
+            .Some(std.sys.Fs.list("/proc/self/fd")?.len())
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        let cancel_transfers = std.sync.Mutex.new(Vec.new_linear<Transfer>())
+        defer close_transfers(move cancel_transfers)
+        for iter in 0u64..32u64 {
+            let tid: u64 = 1_000u64 + iter
+            match begin_transfer(cancel_transfers, tid, open_game(games[1u64], dl_get("/b.nsp"))) {
+                .Pull { .. } => {},
+                _ => assert false,
+            }
+            scratch.clear()
+            assert (cancel_transfers.with { mut active => pull_transfer(mut active, tid, mut scratch) }) is .More
+            assert scratch.len() == DOWNLOAD_CHUNK_BYTES
+            cancel_transfers.with { mut active => end_transfer(mut active, tid) }
+            assert st_active_count(cancel_transfers) == 0u64
+        }
+        if fd_before is .Some(before) {
+            let after: u64 = std.sys.Fs.list("/proc/self/fd")?.len()
+            assert after <= before
+        }
+    }
+}
+
+priv fn run_stream_exchange_wire_checks(
+    games: Vec<Game>,
+    transfers: std.sync.Mutex<Vec<Transfer>>,
+    small: Vec<u8>,
+    large: Vec<u8>,
+) needs { std.sys.Fs } fails { http.RouteConflict, std.Malformed } {
+    provide { StreamTestExchange(games, transfers) } {
+        let server = http.TestServer.new()?
+
+        // Small GET: 200 OK with exact Content-Length and bytes.
+        let s_res: http.TestRes = server.get("/api/get_game/1")
+        assert s_res.status == 200u16
+        assert s_res.header("Content-Length") == .Some("1024")
+        assert s_res.header("Accept-Ranges") == .Some("bytes")
+        assert s_res.header("ETag") is .None
+        assert s_res.header("Last-Modified") is .None
+        assert st_bytes_eq(s_res.body.view_of(), small.view_of())
+
+        // Large GET: 200 OK streamed via Outcome.Pull with exact bytes and clean table.
+        let l_res: http.TestRes = server.get("/api/get_game/2")
+        assert l_res.status == 200u16
+        assert l_res.header("Accept-Ranges") == .Some("bytes")
+        assert l_res.header("Content-Type") == .Some("application/octet-stream")
+        assert l_res.header("ETag") is .None
+        assert l_res.header("Last-Modified") is .None
+        assert l_res.closed
+        assert st_bytes_eq(l_res.body.view_of(), large.view_of())
+        assert st_active_count(transfers) == 0u64
+
+        // Large ranged GET: 206 Partial Content streamed via Outcome.Pull.
+        let lr_res: http.TestRes = server.call(
+            http.TestReq.get("/download/large.nsp").header("Range", "bytes=1000-140999"),
+        )
+        assert lr_res.status == 206u16
+        assert lr_res.header("Accept-Ranges") == .Some("bytes")
+        assert lr_res.header("Content-Range") == .Some("bytes 1000-140999/204800")
+        assert st_bytes_eq(lr_res.body.view_of(), large.slice(1_000u64, 141_000u64).view_of())
+        assert st_active_count(transfers) == 0u64
+
+        // Large HEAD full and ranged: 200 and 206 with exact Content-Length and 0 body bytes.
+        let lh_res: http.TestRes = server.call(http.TestReq.head("/api/get_game/2"))
+        assert lh_res.status == 200u16
+        assert lh_res.header("Content-Length") == .Some("204800")
+        assert lh_res.body.len() == 0u64
+        assert st_active_count(transfers) == 0u64
+
+        let lhr_res: http.TestRes = server.call(
+            http.TestReq.head("/api/get_game/2").header("Range", "bytes=1000-140999"),
+        )
+        assert lhr_res.status == 206u16
+        assert lhr_res.header("Content-Range") == .Some("bytes 1000-140999/204800")
+        assert lhr_res.header("Content-Length") == .Some("140000")
+        assert lhr_res.body.len() == 0u64
+        assert st_active_count(transfers) == 0u64
+
+        // Invalid / multi-range over wire -> 416 with empty body.
+        let r416_get: http.TestRes = server.call(
+            http.TestReq.get("/api/get_game/2").header("Range", "bytes=0-10,20-30"),
+        )
+        assert r416_get.status == 416u16
+        assert r416_get.header("Content-Range") == .Some("bytes */204800")
+        assert r416_get.body.len() == 0u64
+
+        let r416_head: http.TestRes = server.call(
+            http.TestReq.head("/api/get_game/2").header("Range", "bytes=100-999999"),
+        )
+        assert r416_head.status == 416u16
+        assert r416_head.header("Content-Range") == .Some("bytes */204800")
+        assert r416_head.body.len() == 0u64
+
+        // Conditional headers do not trigger 304/412 or suppress 206 over wire.
+        let cond_res: http.TestRes = server.call(
+            http.TestReq.get("/api/get_game/1")
+                .header("If-None-Match", "*")
+                .header("If-Match", "\"nope\"")
+                .header("If-Range", "\"nope\"")
+                .header("Range", "bytes=10-19"),
+        )
+        assert cond_res.status == 206u16
+        assert cond_res.header("Content-Range") == .Some("bytes 10-19/1024")
+        assert st_bytes_eq(cond_res.body.view_of(), small.slice(10u64, 20u64).view_of())
+
+        // Error bodies over wire match Rust ApiError JSON.
+        let e404: http.TestRes = server.get("/api/get_game/999")
+        assert e404.status == 404u16
+        assert e404.header("Content-Type") == .Some("application/json")
+        assert e404.body_text()? == "{\"error\":\"not found\"}"
+
+        let e400: http.TestRes = server.get("/api/get_game/abc")
+        assert e400.status == 400u16
+        assert e400.header("Content-Type") == .Some("application/json")
+        assert e400.body_text()? == "{\"error\":\"invalid path\"}"
+    }
+}
+
+test "streaming: end-to-end http.Exchange wire parity for small, large, HEAD, ranges, conditionals, and errors" {
+    provide { std.sys.MemFs() } {
+        std.sys.Fs.make_dir_all("/lib")?
+        let small: Vec<u8> = st_pattern(1_024u64, 3u64)
+        let large: Vec<u8> = st_pattern(204_800u64, 7u64) // 200 KiB (> 64 KiB, 4 chunks)
+        std.sys.Fs.write("/lib/small.nsp", small)?
+        std.sys.Fs.write("/lib/large.nsp", large)?
+
+        let games: Vec<Game> = [
+            dl_game(1u64, "/lib", "small.nsp", "small.nsp", small.len()),
+            dl_game(2u64, "/lib", "large.nsp", "large.nsp", large.len()),
+        ]
+        let transfers = std.sync.Mutex.new(Vec.new_linear<Transfer>())
+        defer close_transfers(move transfers)
+        run_stream_exchange_wire_checks(games, transfers, small, large)?
+    }
+}

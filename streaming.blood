@@ -1,3 +1,9 @@
+/// Bounded-memory concurrent transfer table for `http.Exchange` pull streaming.
+///
+/// Tracks active [[DownloadStream]] flights by request ID, closes file descriptors immediately
+/// upon stream completion (`PullStep.Done`), I/O/truncation abort (`PullStep.Abort`), client
+/// disconnect (`end_transfer` via `Exchange.on_close`), duplicate-ID replacement, or shutdown
+/// (`close_transfers`).
 namespace ownfoil
 
 priv linear struct Transfer {
@@ -15,26 +21,44 @@ priv fn close_transfers(move transfers: std.sync.Mutex<Vec<Transfer>>) needs { s
     active.drain_with { move t => close_transfer(move t) }
 }
 
-priv fn begin_transfer(transfers: std.sync.Mutex<Vec<Transfer>>, id: u64, move reply: http.StaticReply) -> http.Outcome needs { std.sys.Fs } {
+priv fn begin_transfer(
+    transfers: std.sync.Mutex<Vec<Transfer>>,
+    id: u64,
+    move reply: http.StaticReply,
+) -> http.Outcome needs { std.sys.Fs } {
     match move reply {
-        .Reply(res) => .Reply(move res)
+        .Reply(res) => .Reply(move res),
         .File { head, file, offset, len } => {
+            if !file_slice_valid(head, offset, len) {
+                std.sys.Fs.close_quiet(move file)
+                return .Reply(api_error_reply(500u16, "internal server error", head.is_head))
+            }
             if head.is_head || len <= DOWNLOAD_CHUNK_BYTES {
-                return .Reply(http.StaticReply.into_response(http.StaticReply.File { head, file, offset, len }, len))
+                return .Reply(download_file_into_response(head, move file, offset, len, len))
             }
             let stream = DownloadStream.from_file(move file, offset, len)
-            transfers.with { mut active => active.push_linear(Transfer { id, stream }) }
+            transfers.with { mut active =>
+                end_transfer(mut active, id)
+                active.push_linear(Transfer { id, stream })
+            }
             .Pull { head: file_head_to_response_head(head), flight: http.FlightId.new(id) }
-        }
+        },
     }
 }
 
-priv fn pull_transfer(mut active: Vec<Transfer>, id: u64, mut out: std.bytes.Bytes) -> http.PullStep needs { std.sys.Fs } {
+priv fn pull_transfer(
+    mut active: Vec<Transfer>,
+    id: u64,
+    mut out: std.bytes.Bytes,
+) -> http.PullStep needs { std.sys.Fs } {
     for i in 0..active.len_linear() {
         if active.view_linear()[i].id == id {
             let item = active.swap_remove(i) ?? return .Abort
             let step = item.stream.next_chunk(mut out)
-            active.push_linear(move item)
+            match step {
+                .More | .Wait => active.push_linear(move item),
+                .Done | .Abort => close_transfer(move item),
+            }
             return step
         }
     }

@@ -1,14 +1,76 @@
 namespace ownfoil
 
+// Native Ownfoil protocol handshake, setup metadata, title versions, and Sphaira path resolution.
+// Matches upstream `src/http/native.rs` and `src/http/handlers.rs`.
+
+priv fn effective_server_uid(cfg: Config, uid: str) -> str {
+    let configured = cfg.server_uid.trim()
+    if !configured.is_empty() {
+        configured
+    } else {
+        uid.trim()
+    }
+}
+
+priv fn effective_shop_name(cfg: Config) -> str {
+    let configured = cfg.shop_name.trim()
+    if configured.is_empty() {
+        "Ownfoil"
+    } else {
+        configured
+    }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+priv struct HandshakeFeatures {
+    priv shop: bool,
+    priv resumable_download: bool,
+    priv dumps_upload: bool,
+    priv save_backup: bool,
+    priv resumable_upload: bool,
+}
+
+@derive(Eq, Show, std.Json)
+priv struct HandshakeResponse {
+    priv uid: str,
+    priv name: str,
+    priv version: str,
+    priv protocol_version: u64,
+    priv motd: str,
+    priv public: bool,
+    priv remote: str,
+    priv features: HandshakeFeatures,
+}
+
+priv fn build_handshake(cfg: Config, uid: str) -> HandshakeResponse {
+    HandshakeResponse {
+        uid: effective_server_uid(cfg, uid),
+        name: effective_shop_name(cfg),
+        version: SERVER_VERSION,
+        protocol_version: 1,
+        motd: cfg.motd.clone(),
+        public: cfg.public_shop,
+        remote: cfg.shop_host.clone(),
+        features: HandshakeFeatures {
+            shop: true,
+            resumable_download: true,
+            dumps_upload: false,
+            save_backup: false,
+            resumable_upload: false,
+        },
+    }
+}
+
+priv fn handshake_json(cfg: Config, uid: str) -> str {
+    std.json.encode(build_handshake(cfg, uid))
+}
+
 priv fn handshake(cfg: Config, uid: str) -> http.Response {
-    let motd = std.json.encode(cfg.motd)
-    let id = std.json.encode(uid)
-    let visible = authorized(cfg, "")
-    json("{\"uid\":$id,\"name\":\"Ownfoil\",\"version\":\"0.1.0\",\"protocol_version\":1,\"motd\":$motd,\"public\":$visible,\"remote\":\"\",\"features\":{\"shop\":true,\"resumable_download\":true,\"dumps_upload\":false,\"save_backup\":false,\"resumable_upload\":false}}")
+    json(handshake_json(cfg, uid))
 }
 
 // The version endpoint exposes relative paths but never library roots.
-@derive(std.Json)
+@derive(Eq, Show, std.Json)
 priv struct VersionFile {
     priv id: u64,
     priv relative_path: str,
@@ -19,36 +81,123 @@ priv struct VersionFile {
     priv kind: str,
 }
 
+@derive(Eq, Show, std.Json)
+priv struct VersionsPayload {
+    priv title_id: str,
+    priv files: Vec<VersionFile>,
+}
+
 priv fn versions_response(games: Vec<Game>, arg: str) -> http.Response {
     let key = std.text.ascii_upper_str(arg)
     let files: Vec<VersionFile> = []
     for g in games {
-        if g.title_id is .Some(id) && id == key {
+        if g.title_id is .Some(id) && std.text.ascii_upper_str(id) == key {
             files.push(VersionFile {
-                id: g.id, relative_path: g.relative_path.clone(), name: g.name.clone(),
-                size: g.size, title_id: id.clone(), version: g.version, kind: g.kind.clone()
+                id: g.id,
+                relative_path: g.relative_path.clone(),
+                name: g.name.clone(),
+                size: g.size,
+                title_id: key.clone(),
+                version: g.version,
+                kind: normalize_kind(g.kind),
             })
         }
     }
-    if files.is_empty() { return http.Response.text(404, r#"{"error":"title not found"}"#).with_content_type("application/json") }
-    json("{\"title_id\":${std.json.encode(key)},\"files\":${std.json.encode(files)}}")
+    if files.is_empty() {
+        return http.Response.text(404, r#"{"error":"title not found"}"#).with_content_type("application/json")
+    }
+    json(std.json.encode(VersionsPayload { title_id: key, files }))
+}
+
+@derive(Copy, Eq, Show, std.Json)
+priv struct SetupClients {
+    priv tinfoil: bool,
+    priv cyberfoil: bool,
+    priv sphaira: bool,
+}
+
+@derive(Eq, Show, std.Json)
+priv struct SetupInfo {
+    priv host: str,
+    priv external_ip: Option<str>,
+    priv public: bool,
+    priv clients: SetupClients,
+    priv filters: Vec<str>,
+}
+
+/// Selects the first non-loopback, non-unspecified IPv4 address (preferring non-link-local).
+priv fn select_outward_ipv4(addrs: [std.sys.Ipv4Addr]) -> Option<str> {
+    let fallback: Option<str> = .None
+    for ip in addrs {
+        let bits = ip.bits()
+        if bits == 0 || (bits >> 24) == 127 {
+            continue
+        }
+        if (bits >> 16) != 0xA9FEu32 {
+            return .Some(ip.text())
+        }
+        if fallback.is_none() {
+            fallback = .Some(ip.text())
+        }
+    }
+    fallback
+}
+
+/// Detects an outward-facing IPv4 address from active local interfaces when available.
+priv fn outward_facing_ipv4() -> Option<str> needs { std.sys.Net } {
+    let .Ok(addrs) = try std.sys.Net.local_addrs() else {
+        return .None
+    }
+    select_outward_ipv4(addrs.view_of())
+}
+
+priv fn build_setup_info(cfg: Config, external_ip: Option<str>) -> SetupInfo {
+    SetupInfo {
+        host: cfg.shop_host.clone(),
+        external_ip: external_ip.clone(),
+        public: cfg.public_shop,
+        clients: SetupClients {
+            tinfoil: cfg.tinfoil_enabled,
+            cyberfoil: cfg.cyberfoil_enabled,
+            sphaira: cfg.sphaira_enabled,
+        },
+        filters: ["base", "update", "dlc", "multi"],
+    }
+}
+
+priv fn setup_json_with_external_ip(cfg: Config, external_ip: Option<str>) -> str {
+    std.json.encode(build_setup_info(cfg, external_ip))
 }
 
 priv fn setup_json(cfg: Config) -> str {
-    let visible = cfg.public_shop
-    let other = !cfg.tinfoil_only_mode
-    "{\"host\":\"\",\"external_ip\":null,\"public\":$visible,\"clients\":{\"tinfoil\":true,\"cyberfoil\":$other,\"sphaira\":$other},\"filters\":[\"base\",\"update\",\"dlc\",\"multi\"]}"
+    setup_json_with_external_ip(cfg, cfg.external_ip)
+}
+
+/// Resolves a Sphaira request path (optional `/base`, `/update`, `/dlc`, or `/multi` prefix plus
+/// percent-encoded relative path) to the matching catalog index if it targets a supported file.
+priv fn resolve_sphaira_target(games: Vec<Game>, raw_path: str) -> Option<u64> {
+    let .Some(parsed) = parse_sphaira_path(raw_path) else {
+        return .None
+    }
+    if parsed.trailing_slash || parsed.virtual_path.is_empty() {
+        return .None
+    }
+    for i in 0..games.len() {
+        let g = games[i]
+        if !game_matches_filter(g, parsed.filter) {
+            continue
+        }
+        if !is_supported_content(g.relative_path) {
+            continue
+        }
+        if normalize_game_relative_path(g.relative_path) == parsed.virtual_path {
+            return .Some(i)
+        }
+    }
+    .None
 }
 
 priv fn native_target(games: Vec<Game>, req: http.Request) -> Option<u64> {
     let raw = std.text.from_utf8_slice(req.path()) ?? return .None
-    let path = sanitize_relative_path(raw) ?? return .None
-    let parts = path.split("/")
-    let first = parts[0].clone()
-    let filtered = first == "base" || first == "update" || first == "dlc" || first == "multi"
-    let rel = if filtered && parts.len() > 1 { path[first.len() + 1..path.len()].clone() } else { path.clone() }
-    for i in 0..games.len() {
-        if (!filtered || games[i].kind == first) && games[i].relative_path == rel { return .Some(i) }
-    }
-    .None
+    resolve_sphaira_target(games, raw)
 }

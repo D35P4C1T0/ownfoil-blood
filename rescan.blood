@@ -1,0 +1,54 @@
+namespace ownfoil
+
+// Hold the writer lock through the disk commit and publication, but only
+// take the reader lock to obtain a snapshot or exchange the finished list.
+priv fn reconcile(cfg: Config, state: std.sync.Mutex<Library>, writer: std.sync.Mutex<()>, root: Option<str>)
+    -> Option<bool> needs { std.sys.Fs } {
+    writer.try_with { _ =>
+        let next = if root is .Some(path) {
+            let current = state.with { lib => lib.catalog.files.clone() }
+            refresh_selected(cfg, current, path) ?? return false
+        } else {
+            refresh(cfg) ?? return false
+        }
+        let snapshot = library_snapshot(move next)
+        state.with { mut live =>
+            if live.catalog.fingerprint() != snapshot.catalog.fingerprint() || live.catalog.files != snapshot.catalog.files {
+                live = move snapshot
+            }
+        }
+        true
+    }
+}
+
+priv fn scan_timer(cfg: Config, state: std.sync.Mutex<Library>, writer: std.sync.Mutex<()>, stop: std.sync.Channel<()>)
+    needs { std.sys.Fs, std.sys.Stdio } {
+    let interval = std.num.clamp(cfg.scan_interval_seconds, 1, std.u64.MAX / 1_000_000_000) * 1_000_000_000
+    while stop.recv_timeout(interval) is .Err(.Timeout) {
+        if reconcile(cfg, state, writer, .None) is .Some(false) {
+            std.sys.Stdio.eprintln("Library scan failed. Keeping the last successful catalog.")
+        }
+    }
+}
+
+priv layer ScanHandler(cfg: Config, state: std.sync.Mutex<Library>, writer: std.sync.Mutex<()>, access: std.sync.Mutex<Accounts>):
+    http.WorkerHandler needs { std.sys.Fs, std.sys.Clock } {
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if req.route_id != 15 { return .Reply(http.Response.empty(404)) }
+        let admin = access.with { a => allowed(cfg, a, req, .Admin) }
+        if !admin { return .Reply(challenge()) }
+        if !same_origin(req) || !(req.header("content-type") ?? "").starts_with("application/json") {
+            return .Reply(http.Response.empty(403))
+        }
+        let body = req.json<ScanRequest>() ?? return .Reply(http.Response.empty(400))
+        if body.path is .Some(path) && resolve_configured_root(cfg.roots, path).is_none() {
+            return .Reply(json(r#"{"success":false,"errors":["Unknown library path"]}"#))
+        }
+        let ok = match reconcile(cfg, state, writer, body.path) {
+            .Some(false) => return .Reply(http.Response.empty(500))
+            .Some(true) => true
+            .None => false
+        }
+        .Reply(json("{\"success\":$ok,\"errors\":[]}"))
+    }
+}

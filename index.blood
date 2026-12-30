@@ -1,32 +1,261 @@
 namespace ownfoil
 
-// Append-only path slots keep an old download URL from referring to a different
-// game when a file sorts ahead of it. Never write into a legacy Ownfoil DB.
-@derive(std.Json)
+// Legacy checkpoint & SQLite-import seed slot shape (also constructed by legacy.blood).
+// Kept exact so existing `blood-files.json` arrays and legacy seeds continue to decode cleanly.
+@derive(Eq, Show, std.Json)
 priv struct FileSlot {
-    priv id: u64,
-    priv root: str,
-    priv path: str,
+    priv id: u64
+    priv root: str
+    priv path: str
 }
 
-priv fn assign_ids(mut games: Vec<Game>, mut slots: Vec<FileSlot>) {
-    let ids: Map<str, u64> = Map.new()
-    let highest: u64 = 0
-    for slot in slots {
-        ids.insert("${slot.root.len()}:${slot.root}${slot.path}", slot.id)
-        highest = std.num.max(highest, slot.id)
+priv const INDEX_SCHEMA_VERSION: u64 = 2
+
+@derive(Eq, Show, std.Json)
+priv struct IndexedEntry {
+    priv id: u64
+    priv root: str
+    priv path: str
+    priv size: u64 = 0
+    priv modified_ns: i64 = 0
+    priv dev: u64 = 0
+    priv inode: u64 = 0
+    priv inode_hi: u64 = 0
+    priv has_file_id: bool = false
+    priv title_id: Option<str> = .None
+    priv version: Option<u64> = .None
+    priv kind: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+priv struct RootState {
+    priv root: str
+    priv unavailable: bool = false
+}
+
+@derive(Eq, Show, std.Json)
+priv struct IndexState {
+    priv version: u64
+    priv next_id: u64
+    priv entries: Vec<IndexedEntry> = []
+    priv roots: Vec<RootState> = []
+}
+
+priv struct LoadedIndex {
+    priv state: IndexState
+    priv file_existed: bool
+    priv upgraded_from_legacy: bool
+}
+
+priv struct PendingItem {
+    priv norm_root: str
+    priv scanned: ScannedFile
+}
+
+priv fn index_path_key(norm_root: str, rel_path: str) -> str {
+    "${norm_root.len()}:${norm_root}:${rel_path}"
+}
+
+priv fn index_lower_path_key(norm_root: str, rel_path: str) -> str {
+    let lower = std.text.ascii_lower_str(rel_path)
+    "${norm_root.len()}:${norm_root}:${lower}"
+}
+
+priv fn index_root_file_id_key(
+    norm_root: str,
+    dev: u64,
+    inode: u64,
+    inode_hi: u64,
+    size: u64,
+    modified_ns: i64,
+) -> str {
+    "${norm_root.len()}:${norm_root}:${dev}:${inode}:${inode_hi}:${size}:${modified_ns}"
+}
+
+priv fn index_global_file_id_key(
+    dev: u64,
+    inode: u64,
+    inode_hi: u64,
+    size: u64,
+    modified_ns: i64,
+) -> str {
+    "${dev}:${inode}:${inode_hi}:${size}:${modified_ns}"
+}
+
+priv fn index_no_inode_sig_key(
+    norm_root: str,
+    size: u64,
+    modified_ns: i64,
+    title_id: Option<str>,
+    version: Option<u64>,
+    kind: str,
+) -> str {
+    let tid = title_id ?? ""
+    let ver = match version {
+        .Some(v) => "$v"
+        .None => ""
     }
-    for g in mut games {
-        let root = std.path.normalize(g.root)
-        let key = "${root.len()}:$root${g.relative_path}"
-        if ids.lookup(key) is .Some(id) {
-            g.id = id
-        } else {
-            highest += 1
-            g.id = highest
-            slots.push(FileSlot { id: highest, root, path: g.relative_path.clone() })
-            ids.insert(move key, g.id)
+    "${norm_root.len()}:${norm_root}:${size}:${modified_ns}:${tid.len()}:${tid}:${ver}:${kind}"
+}
+
+priv fn index_validate_rel_path(raw: str) -> Option<str> {
+    if raw.is_empty() || raw.starts_with("/") {
+        return .None
+    }
+    for i in 0..raw.len() {
+        if raw.byte(i) == 0 {
+            return .None
         }
+    }
+    let parts = raw.split("/")
+    for seg in parts {
+        if seg == ".." {
+            return .None
+        }
+    }
+    let norm = std.path.normalize(raw)
+    if norm.is_empty() || norm == "." || norm == ".." || norm.starts_with("/") || norm.starts_with("../") {
+        return .None
+    }
+    Option.Some(norm)
+}
+
+priv fn index_validate_root(raw: str) -> Option<str> {
+    if raw.is_empty() {
+        return .None
+    }
+    for i in 0..raw.len() {
+        if raw.byte(i) == 0 {
+            return .None
+        }
+    }
+    let norm = std.path.normalize(raw)
+    if norm.is_empty() {
+        return .None
+    }
+    Option.Some(norm)
+}
+
+priv fn index_sort_entries(mut entries: Vec<IndexedEntry>) {
+    entries.sort_by { a, b =>
+        let c1 = std.Ord.cmp(a.id, b.id)
+        if !(c1 is .Equal) { return c1 }
+        let c2 = std.Ord.cmp(a.root, b.root)
+        if !(c2 is .Equal) { return c2 }
+        std.Ord.cmp(a.path, b.path)
+    }
+}
+
+priv fn index_sort_roots(mut roots: Vec<RootState>) {
+    roots.sort_by { a, b => std.Ord.cmp(a.root, b.root) }
+}
+
+priv fn index_validate_state(raw: IndexState, path: str) -> IndexState fails { std.sys.IoError } {
+    if raw.version != INDEX_SCHEMA_VERSION {
+        fail std.sys.io(.Invalid, path)
+    }
+    if raw.next_id == 0 {
+        fail std.sys.io(.Invalid, path)
+    }
+    let seen_ids: Set<u64> = Set.new()
+    let seen_paths: Set<str> = Set.new()
+    let max_id: u64 = 0
+    let entries: Vec<IndexedEntry> = Vec.with_capacity(raw.entries.len())
+    for entry in raw.entries {
+        if entry.id == 0 {
+            fail std.sys.io(.Invalid, path)
+        }
+        let .Some(norm_root) = index_validate_root(entry.root) else {
+            fail std.sys.io(.Invalid, path)
+        }
+        let .Some(norm_path) = index_validate_rel_path(entry.path) else {
+            fail std.sys.io(.Invalid, path)
+        }
+        if !seen_ids.insert(entry.id) {
+            fail std.sys.io(.Invalid, path)
+        }
+        let pk = index_path_key(norm_root, norm_path)
+        if !seen_paths.insert(move pk) {
+            fail std.sys.io(.Invalid, path)
+        }
+        max_id = std.num.max(max_id, entry.id)
+        entries.push(IndexedEntry {
+            id: entry.id
+            root: norm_root
+            path: norm_path
+            size: entry.size
+            modified_ns: entry.modified_ns
+            dev: entry.dev
+            inode: entry.inode
+            inode_hi: entry.inode_hi
+            has_file_id: entry.has_file_id
+            title_id: entry.title_id.clone()
+            version: entry.version
+            kind: entry.kind.clone()
+        })
+    }
+    if raw.next_id <= max_id {
+        fail std.sys.io(.Invalid, path)
+    }
+    let seen_roots: Set<str> = Set.new()
+    let roots: Vec<RootState> = Vec.with_capacity(raw.roots.len())
+    for rs in raw.roots {
+        let .Some(norm_root) = index_validate_root(rs.root) else {
+            fail std.sys.io(.Invalid, path)
+        }
+        if !seen_roots.insert(norm_root.clone()) {
+            fail std.sys.io(.Invalid, path)
+        }
+        roots.push(RootState {
+            root: norm_root
+            unavailable: rs.unavailable
+        })
+    }
+    index_sort_entries(mut entries)
+    index_sort_roots(mut roots)
+    IndexState {
+        version: INDEX_SCHEMA_VERSION
+        next_id: raw.next_id
+        entries
+        roots
+    }
+}
+
+priv fn index_from_legacy_slots(slots: Vec<FileSlot>, path: str) -> IndexState fails { std.sys.IoError } {
+    let seen_ids: Set<u64> = Set.new()
+    let seen_paths: Set<str> = Set.new()
+    let highest: u64 = 0
+    let entries: Vec<IndexedEntry> = Vec.with_capacity(slots.len())
+    for slot in slots {
+        if slot.id == 0 || slot.id == std.u64.MAX {
+            fail std.sys.io(.Invalid, path)
+        }
+        let .Some(norm_root) = index_validate_root(slot.root) else {
+            fail std.sys.io(.Invalid, path)
+        }
+        let .Some(norm_path) = index_validate_rel_path(slot.path) else {
+            fail std.sys.io(.Invalid, path)
+        }
+        if !seen_ids.insert(slot.id) {
+            fail std.sys.io(.Invalid, path)
+        }
+        let pk = index_path_key(norm_root, norm_path)
+        if !seen_paths.insert(move pk) {
+            fail std.sys.io(.Invalid, path)
+        }
+        highest = std.num.max(highest, slot.id)
+        entries.push(IndexedEntry {
+            id: slot.id
+            root: norm_root
+            path: norm_path
+        })
+    }
+    index_sort_entries(mut entries)
+    IndexState {
+        version: INDEX_SCHEMA_VERSION
+        next_id: highest + 1
+        entries
+        roots: []
     }
 }
 
@@ -39,47 +268,515 @@ priv fn read_state(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoErro
     }
 }
 
-priv fn refresh(cfg: Config) -> Vec<Game> needs { std.sys.Fs } fails { std.sys.IoError } {
-    let games = scan(cfg.roots)?
-    let path = std.path.join(cfg.data_dir, "blood-files.json")
-    let slots: Vec<FileSlot> = if std.sys.Fs.exists(path)? {
-        std.json.decode<Vec<FileSlot>>(read_state(path)?) ?? fail std.sys.io(.Invalid, path)
-    } else { [] }
-    let old_len = slots.len()
-    assign_ids(mut games, mut slots)
-    if slots.len() != old_len {
-        std.sys.Fs.write_atomic(path, std.json.encode(slots))?
+priv fn load_index(path: str) -> LoadedIndex needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(path)? {
+        return LoadedIndex {
+            state: IndexState {
+                version: INDEX_SCHEMA_VERSION
+                next_id: 1
+                entries: []
+                roots: []
+            }
+            file_existed: false
+            upgraded_from_legacy: false
+        }
     }
-    move games
+    let raw = read_state(path)?
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        fail std.sys.io(.Invalid, path)
+    }
+    if trimmed.starts_with("[") {
+        let slots = std.json.decode<Vec<FileSlot>>(trimmed) ?? fail std.sys.io(.Invalid, path)
+        let state = index_from_legacy_slots(slots, path)?
+        return LoadedIndex {
+            state
+            file_existed: true
+            upgraded_from_legacy: true
+        }
+    }
+    if trimmed.starts_with("{") {
+        let decoded = std.json.decode<IndexState>(trimmed) ?? fail std.sys.io(.Invalid, path)
+        let state = index_validate_state(decoded, path)?
+        return LoadedIndex {
+            state
+            file_existed: true
+            upgraded_from_legacy: false
+        }
+    }
+    fail std.sys.io(.Invalid, path)
+}
+
+priv fn index_root_has_entries(entries: Vec<IndexedEntry>, norm_root: str) -> bool {
+    for entry in entries {
+        if entry.root == norm_root {
+            return true
+        }
+    }
+    false
+}
+
+priv fn index_set_root_status(mut roots: Vec<RootState>, norm_root: str, unavailable: bool) {
+    for rs in mut roots {
+        if rs.root == norm_root {
+            rs.unavailable = unavailable
+            return
+        }
+    }
+    roots.push(RootState {
+        root: norm_root.clone()
+        unavailable
+    })
+}
+
+priv fn index_push_bucket(mut buckets: Map<str, Vec<u64>>, move key: str, idx: u64) {
+    if buckets.lookup(key) is .Some(existing) {
+        existing.push(idx)
+        buckets.insert(move key, move existing)
+    } else {
+        buckets.insert(move key, [idx])
+    }
+}
+
+priv fn index_take_unused(buckets: Map<str, Vec<u64>>, key: str, pool_used: Vec<bool>) -> Option<u64> {
+    let .Some(list) = buckets.get_view(key) else {
+        return .None
+    }
+    for idx in list {
+        if idx < pool_used.len() && !pool_used[idx] {
+            return Option.Some(idx)
+        }
+    }
+    .None
+}
+
+/// Reconcile a set of scanned roots against `state`.
+/// - Missing roots, symlink roots, and empty mount points that previously held files
+///   are marked unavailable and keep their persisted entries so IDs survive recovery,
+///   while contributing zero active games.
+/// - Available roots match existing paths first, then case-only renames, then same-root
+///   `(dev, inode, inode_hi, size, modified_ns)` renames/moves, then cross-root moves on
+///   the same filesystem (when `allow_cross_root` is true), then unique no-inode fallbacks.
+/// - Unmatched entries in available roots are deleted without recycling their IDs.
+priv fn reconcile_scans(
+    mut state: IndexState,
+    move scans: Vec<RootScan>,
+    allow_cross_root: bool,
+    path: str,
+) -> Vec<Game> fails { std.sys.IoError } {
+    let empty_roots: Set<str> = Set.new()
+    let available_roots: Set<str> = Set.new()
+    let pending: Vec<PendingItem> = []
+
+    for root_scan in move scans {
+        let norm_root = root_scan.norm_root
+        let has_existing = index_root_has_entries(state.entries, norm_root)
+        let available = match root_scan.status {
+            .Available => !root_scan.files.is_empty() || !has_existing
+            .Missing | .Symlink => false
+        }
+        index_set_root_status(mut state.roots, norm_root, !available)
+        if !available {
+            // Moving the last file can leave an empty root. Allow an exact inode
+            // match elsewhere, retaining all unmatched entries for mount recovery.
+            if allow_cross_root && root_scan.status is .Available {
+                let _ = empty_roots.insert(norm_root.clone())
+            }
+            continue
+        }
+        let _ = available_roots.insert(norm_root.clone())
+        for scanned in move root_scan.files {
+            pending.push(PendingItem {
+                norm_root: norm_root.clone()
+                scanned
+            })
+        }
+    }
+
+    if available_roots.len() == 0 {
+        index_sort_entries(mut state.entries)
+        index_sort_roots(mut state.roots)
+        return []
+    }
+
+    // Sort scanned files in deterministic catalog order before reconciliation so
+    // cold-scan IDs and multi-match tie-breakers are completely reproducible.
+    pending.sort_by { a, b => compare_games(a.scanned.game, b.scanned.game) }
+
+    // Partition stored entries: keep entries belonging to unavailable or unselected roots untouched.
+    let preserved: Vec<IndexedEntry> = []
+    let pool: Vec<IndexedEntry> = []
+    let old_entries = std.mem.take(mut state.entries)
+    for entry in move old_entries {
+        if available_roots.contains(entry.root) || empty_roots.contains(entry.root) {
+            pool.push(move entry)
+        } else {
+            preserved.push(move entry)
+        }
+    }
+    index_sort_entries(mut pool)
+
+    let item_matched: Vec<Option<u64>> = Vec.filled(pending.len(), .None)
+    let pool_used: Vec<bool> = Vec.filled(pool.len(), false)
+
+    // Pass 1: exact (norm_root, relative_path) match.
+    let exact_map: Map<str, u64> = Map.new()
+    for pidx in 0..pool.len() {
+        let key = index_path_key(pool[pidx].root, pool[pidx].path)
+        exact_map.insert(move key, pidx)
+    }
+    for i in 0..pending.len() {
+        let key = index_path_key(pending[i].norm_root, pending[i].scanned.game.relative_path)
+        if exact_map.lookup(key) is .Some(pidx) {
+            if !pool_used[pidx] {
+                item_matched[i] = Option.Some(pidx)
+                pool_used[pidx] = true
+            }
+        }
+    }
+
+    // Pass 2: same-root case-only rename (exact inode+size+mtime when available, or unique
+    // legacy/no-inode match so legacy seeds survive case-only renames).
+    let lower_pool: Map<str, Vec<u64>> = Map.new()
+    for pidx in 0..pool.len() {
+        if pool_used[pidx] {
+            continue
+        }
+        let lk = index_lower_path_key(pool[pidx].root, pool[pidx].path)
+        index_push_bucket(mut lower_pool, move lk, pidx)
+    }
+    let lower_pending_counts: Map<str, u64> = Map.new()
+    for i in 0..pending.len() {
+        if item_matched[i].is_some() {
+            continue
+        }
+        let lk = index_lower_path_key(pending[i].norm_root, pending[i].scanned.game.relative_path)
+        let count = (lower_pending_counts.lookup(lk) ?? 0) + 1
+        lower_pending_counts.insert(move lk, count)
+    }
+    for i in 0..pending.len() {
+        if item_matched[i].is_some() {
+            continue
+        }
+        let item = pending[i]
+        let lk = index_lower_path_key(item.norm_root, item.scanned.game.relative_path)
+        let .Some(candidates) = lower_pool.get_view(lk) else {
+            continue
+        }
+        let matched_idx: Option<u64> = .None
+        if item.scanned.has_file_id {
+            // Prefer exact (dev, inode, inode_hi, size, modified_ns) first; fall back to
+            // (dev, inode, inode_hi, size) on the same case-folded path (matching upstream
+            // reconcile_case_rename even if mtime was touched).
+            let mtime_relaxed: Option<u64> = .None
+            for pidx in candidates {
+                if pool_used[pidx] {
+                    continue
+                }
+                let old = pool[pidx]
+                if old.has_file_id
+                    && old.dev == item.scanned.dev
+                    && old.inode == item.scanned.inode
+                    && old.inode_hi == item.scanned.inode_hi
+                    && old.size == item.scanned.game.size
+                {
+                    if old.modified_ns == item.scanned.modified_ns {
+                        matched_idx = Option.Some(pidx)
+                        break
+                    }
+                    if mtime_relaxed.is_none() {
+                        mtime_relaxed = Option.Some(pidx)
+                    }
+                }
+            }
+            if matched_idx.is_none() {
+                matched_idx = mtime_relaxed
+            }
+        }
+        if matched_idx.is_none() && (lower_pending_counts.lookup(lk) ?? 0) == 1 {
+            let legacy_matches: u64 = 0
+            let legacy_candidate: u64 = 0
+            for pidx in candidates {
+                if pool_used[pidx] {
+                    continue
+                }
+                if !pool[pidx].has_file_id {
+                    legacy_matches += 1
+                    legacy_candidate = pidx
+                }
+            }
+            if legacy_matches == 1 {
+                matched_idx = Option.Some(legacy_candidate)
+            }
+        }
+        if matched_idx is .Some(pidx) {
+            item_matched[i] = Option.Some(pidx)
+            pool_used[pidx] = true
+        }
+    }
+
+    // Pass 3: same-root rename or move by (dev, inode, inode_hi, size, modified_ns).
+    let root_fid_buckets: Map<str, Vec<u64>> = Map.new()
+    for pidx in 0..pool.len() {
+        if pool_used[pidx] || !pool[pidx].has_file_id {
+            continue
+        }
+        let old = pool[pidx]
+        let key = index_root_file_id_key(old.root, old.dev, old.inode, old.inode_hi, old.size, old.modified_ns)
+        index_push_bucket(mut root_fid_buckets, move key, pidx)
+    }
+    for i in 0..pending.len() {
+        if item_matched[i].is_some() || !pending[i].scanned.has_file_id {
+            continue
+        }
+        let sc = pending[i].scanned
+        let key = index_root_file_id_key(
+            pending[i].norm_root,
+            sc.dev,
+            sc.inode,
+            sc.inode_hi,
+            sc.game.size,
+            sc.modified_ns,
+        )
+        if index_take_unused(root_fid_buckets, key, pool_used) is .Some(pidx) {
+            item_matched[i] = Option.Some(pidx)
+            pool_used[pidx] = true
+        }
+    }
+
+    // Pass 4: cross-root move on the same filesystem (only during multi-root refresh).
+    if allow_cross_root && available_roots.len() + empty_roots.len() > 1 {
+        let global_fid_buckets: Map<str, Vec<u64>> = Map.new()
+        for pidx in 0..pool.len() {
+            if pool_used[pidx] || !pool[pidx].has_file_id {
+                continue
+            }
+            let old = pool[pidx]
+            let key = index_global_file_id_key(old.dev, old.inode, old.inode_hi, old.size, old.modified_ns)
+            index_push_bucket(mut global_fid_buckets, move key, pidx)
+        }
+        for i in 0..pending.len() {
+            if item_matched[i].is_some() || !pending[i].scanned.has_file_id {
+                continue
+            }
+            let sc = pending[i].scanned
+            let key = index_global_file_id_key(sc.dev, sc.inode, sc.inode_hi, sc.game.size, sc.modified_ns)
+            if index_take_unused(global_fid_buckets, key, pool_used) is .Some(pidx) {
+                item_matched[i] = Option.Some(pidx)
+                pool_used[pidx] = true
+            }
+        }
+    }
+
+    // Pass 5: unique fallback for filesystems that do not expose inodes (both old and new lack file_id).
+    let no_inode_pool: Map<str, Vec<u64>> = Map.new()
+    for pidx in 0..pool.len() {
+        if pool_used[pidx] || pool[pidx].has_file_id {
+            continue
+        }
+        let old = pool[pidx]
+        if old.size == 0 || old.modified_ns == 0 {
+            continue
+        }
+        let key = index_no_inode_sig_key(old.root, old.size, old.modified_ns, old.title_id, old.version, old.kind)
+        index_push_bucket(mut no_inode_pool, move key, pidx)
+    }
+    let no_inode_pending_counts: Map<str, u64> = Map.new()
+    for i in 0..pending.len() {
+        if item_matched[i].is_some() || pending[i].scanned.has_file_id {
+            continue
+        }
+        let sc = pending[i].scanned
+        if sc.game.size == 0 || sc.modified_ns == 0 {
+            continue
+        }
+        let key = index_no_inode_sig_key(
+            pending[i].norm_root,
+            sc.game.size,
+            sc.modified_ns,
+            sc.game.title_id,
+            sc.game.version,
+            sc.game.kind,
+        )
+        let count = (no_inode_pending_counts.lookup(key) ?? 0) + 1
+        no_inode_pending_counts.insert(move key, count)
+    }
+    for i in 0..pending.len() {
+        if item_matched[i].is_some() || pending[i].scanned.has_file_id {
+            continue
+        }
+        let sc = pending[i].scanned
+        if sc.game.size == 0 || sc.modified_ns == 0 {
+            continue
+        }
+        let key = index_no_inode_sig_key(
+            pending[i].norm_root,
+            sc.game.size,
+            sc.modified_ns,
+            sc.game.title_id,
+            sc.game.version,
+            sc.game.kind,
+        )
+        if (no_inode_pending_counts.lookup(key) ?? 0) != 1 {
+            continue
+        }
+        if no_inode_pool.get_view(key) is .Some(cands) {
+            if cands.len() == 1 && !pool_used[cands[0]] {
+                let pidx = cands[0]
+                item_matched[i] = Option.Some(pidx)
+                pool_used[pidx] = true
+            }
+        }
+    }
+
+    if empty_roots.len() > 0 {
+        for pidx in 0..pool.len() {
+            if !pool_used[pidx] && empty_roots.contains(pool[pidx].root) {
+                preserved.push(pool[pidx].clone())
+            }
+        }
+    }
+
+    // Pass 6: assign durable IDs, emit active Games, and rebuild persisted entries.
+    let games: Vec<Game> = Vec.with_capacity(pending.len())
+    let next_entries: Vec<IndexedEntry> = preserved
+    for i in 0..pending.len() {
+        let id = if item_matched[i] is .Some(pidx) {
+            pool[pidx].id
+        } else {
+            if state.next_id == std.u64.MAX { fail std.sys.io(.Invalid, path) }
+            let assigned = state.next_id
+            state.next_id += 1
+            assigned
+        }
+        let item = pending[i]
+        let g = item.scanned.game.clone()
+        g.id = id
+        next_entries.push(IndexedEntry {
+            id
+            root: item.norm_root.clone()
+            path: g.relative_path.clone()
+            size: g.size
+            modified_ns: item.scanned.modified_ns
+            dev: item.scanned.dev
+            inode: item.scanned.inode
+            inode_hi: item.scanned.inode_hi
+            has_file_id: item.scanned.has_file_id
+            title_id: g.title_id.clone()
+            version: g.version
+            kind: g.kind.clone()
+        })
+        games.push(move g)
+    }
+
+    index_sort_entries(mut next_entries)
+    index_sort_roots(mut state.roots)
+    state.entries = move next_entries
+    games.sort_by { a, b => compare_games(a, b) }
+    games
+}
+
+priv fn persist_index_if_changed(
+    data_dir: str,
+    path: str,
+    before: IndexState,
+    after: IndexState,
+    file_existed: bool,
+    upgraded_from_legacy: bool,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let should_write = upgraded_from_legacy
+        || (before != after && (file_existed || !after.entries.is_empty() || !after.roots.is_empty()))
+    if should_write {
+        std.sys.Fs.make_dir_all(data_dir)?
+        std.sys.Fs.write_atomic(path, std.json.encode(after))?
+    }
+}
+
+priv fn resolve_configured_root(roots: Vec<str>, target: str) -> Option<str> {
+    if target.is_empty() {
+        return .None
+    }
+    for r in roots {
+        if r == target {
+            return Option.Some(r.clone())
+        }
+    }
+    let norm_target = std.path.normalize(target)
+    for r in roots {
+        if !r.is_empty() && std.path.normalize(r) == norm_target {
+            return Option.Some(r.clone())
+        }
+    }
+    .None
+}
+
+priv fn refresh(cfg: Config) -> Vec<Game> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let scans = scan_roots_detailed(cfg.roots)?
+    let path = std.path.join(cfg.data_dir, "blood-files.json")
+    let loaded = load_index(path)?
+    let before = loaded.state.clone()
+    let state = loaded.state
+    let games = reconcile_scans(mut state, move scans, true, path)?
+    persist_index_if_changed(
+        cfg.data_dir,
+        path,
+        before,
+        state,
+        loaded.file_existed,
+        loaded.upgraded_from_legacy,
+    )?
+    games
+}
+
+priv fn refresh_selected(cfg: Config, current: Vec<Game>, root: str) -> Vec<Game> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(selected_root) = resolve_configured_root(cfg.roots, root) else {
+        fail std.sys.io(.Invalid, root)
+    }
+    let norm_selected = std.path.normalize(selected_root)
+    let scanned = scan_root_detailed(selected_root)?
+    let path = std.path.join(cfg.data_dir, "blood-files.json")
+    let loaded = load_index(path)?
+    let before = loaded.state.clone()
+    let state = loaded.state
+    let updated_root_games = reconcile_scans(mut state, [move scanned], false, path)?
+    persist_index_if_changed(
+        cfg.data_dir,
+        path,
+        before,
+        state,
+        loaded.file_existed,
+        loaded.upgraded_from_legacy,
+    )?
+    let merged: Vec<Game> = []
+    for g in current {
+        if std.path.normalize(g.root) != norm_selected {
+            merged.push(g.clone())
+        }
+    }
+    for g in move updated_root_games {
+        merged.push(move g)
+    }
+    merged.sort_by { a, b => compare_games(a, b) }
+    merged
 }
 
 priv fn identity(cfg: Config) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Random } fails { std.sys.IoError, std.os.Errno } {
     std.sys.Fs.make_dir_all(cfg.data_dir)?
-    if std.sys.Env.var("OWNFOIL_UID") is .Some(uid) { return uid }
+    if std.sys.Env.var("OWNFOIL_UID") is .Some(raw) {
+        let uid = raw.trim()
+        if !uid.is_empty() { return uid }
+    }
+    let cfg_uid = cfg.server_uid.trim()
+    if !cfg_uid.is_empty() { return cfg_uid }
     let path = std.path.join(cfg.data_dir, "blood-uid")
-    if std.sys.Fs.exists(path)? { return read_state(path)?.trim() }
+    if std.sys.Fs.exists(path)? {
+        let stored = read_state(path)?.trim()
+        if stored.is_empty() {
+            fail std.sys.io(.Invalid, path)
+        }
+        return stored
+    }
     let uid = std.Uuid.v4()?.text()
     std.sys.Fs.write_atomic(path, uid)?
     uid
-}
-
-priv layer Rescan(cfg: Config, state: std.sync.Mutex<Vec<Game>>): http.Ticker needs { http.Ticker, std.sys.Fs } {
-    let last: std.sync.Mutex<Option<u64>> = std.sync.Mutex.new(.None)
-
-    fn on_tick(now: u64) -> http.TickAction {
-        let due = last.with { mut stamp =>
-            let previous = stamp ?? now
-            if stamp.is_none() { stamp = .Some(now) }
-            if now >= previous && (now - previous) / 1000 >= cfg.scan_interval_seconds {
-                stamp = .Some(now)
-                true
-            } else { false }
-        }
-        if due {
-            if (try refresh(cfg)) is .Ok(fresh) {
-                state.with { mut games => games = move fresh }
-            }
-        }
-        http.Ticker.on_tick(now)
-    }
 }

@@ -1,0 +1,218 @@
+namespace ownfoil
+
+priv fn proto_req(target: str) -> http.Request {
+    let rx = std.bytes.Bytes.new()
+    rx.push_str("GET ${target} HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    let scan: u64 = 0u64
+    match http.next_request(rx.view_of(), mut scan, 65_536u64) {
+        .Whole { req: wire } => http.Request.from_wire(wire, move rx)
+        _ => {
+            assert false
+            let empty_rx = std.bytes.Bytes.new()
+            let empty_span = std.bytes.Span { off: 0u32, len: 0u32 }
+            let head = http.RequestHead {
+                method: .Get,
+                target: empty_span,
+                path_len: 0u32,
+                minor: 1u8,
+                headers: empty_span,
+                header_count: 0u32,
+                content_length: 0u64,
+                chunked: false,
+                keep_alive: false,
+            }
+            http.Request.from_wire(http.WireRequest { head, body: empty_span }, move empty_rx)
+        }
+    }
+}
+
+priv fn proto_body(res: http.Response) -> str {
+    std.text.from_utf8_slice(res.body.as_bytes()) ?? ""
+}
+
+priv fn proto_game(id: u64, rel: str, name: str, tid: Option<str>, ver: Option<u64>, kind: str) -> Game {
+    Game {
+        id,
+        root: "/secret/library/root",
+        relative_path: rel.clone(),
+        name: name.clone(),
+        size: 4096,
+        title_id: tid.clone(),
+        version: ver,
+        kind: kind.clone(),
+    }
+}
+
+test "handshake matches upstream native.rs schema and config fields" {
+    let cfg = Config {
+        motd: "Hello \"Switch\"\nLine 2"
+        public_shop: true
+        server_uid: "server-uid-abc"
+        shop_name: "My \"Own\" Shop"
+        shop_host: "shop.example.org"
+        // Native handshake must remain independent of legacy client toggles.
+        tinfoil_enabled: false
+        cyberfoil_enabled: false
+        sphaira_enabled: false
+    }
+    let res = handshake(cfg, "fallback-uid")
+    assert res.status == 200u16
+    assert res.content_type == "application/json"
+    assert res.header("Cache-Control") == .Some("private, no-store")
+
+    let body = proto_body(res)
+    let parsed = std.json.decode<HandshakeResponse>(body)?
+    assert parsed.uid == "server-uid-abc"
+    assert parsed.name == "My \"Own\" Shop"
+    assert parsed.version == SERVER_VERSION
+    assert parsed.protocol_version == 1
+    assert parsed.motd == "Hello \"Switch\"\nLine 2"
+    assert parsed.public
+    assert parsed.remote == "shop.example.org"
+    assert parsed.features.shop
+    assert parsed.features.resumable_download
+    assert !parsed.features.dumps_upload
+    assert !parsed.features.save_backup
+    assert !parsed.features.resumable_upload
+
+    // Fallback when server_uid and shop_name are empty.
+    let cfg2 = Config {
+        motd: "ok"
+        public_shop: false
+        server_uid: ""
+        shop_name: ""
+        shop_host: ""
+    }
+    let parsed2 = std.json.decode<HandshakeResponse>(handshake_json(cfg2, "generated-uid"))?
+    assert parsed2.uid == "generated-uid"
+    assert parsed2.name == "Ownfoil"
+    assert !parsed2.public
+    assert parsed2.remote == ""
+}
+
+test "setup_json reflects host, external_ip, public, client flags, and filters" {
+    let cfg = Config {
+        public_shop: true
+        shop_host: "games.example.net"
+        tinfoil_enabled: true
+        cyberfoil_enabled: false
+        sphaira_enabled: true
+    }
+
+    let raw_null = setup_json(cfg)
+    let raw_bytes = std.bytes.of_str(raw_null)
+    let root = std.json.Cursor.new(raw_bytes)
+    assert root.field("host")?.as_str()? == "games.example.net"
+    root.field("external_ip")?.as_null()?
+    assert root.field("public")?.as_bool()?
+    let clients = root.field("clients")?
+    assert clients.field("tinfoil")?.as_bool()?
+    assert !clients.field("cyberfoil")?.as_bool()?
+    assert clients.field("sphaira")?.as_bool()?
+    let filters = root.field("filters")?
+    assert filters.index(0)?.as_str()? == "base"
+    assert filters.index(1)?.as_str()? == "update"
+    assert filters.index(2)?.as_str()? == "dlc"
+    assert filters.index(3)?.as_str()? == "multi"
+
+    let raw_ip = setup_json_with_external_ip(cfg, .Some("192.168.1.42"))
+    let decoded = std.json.decode<SetupInfo>(raw_ip)?
+    assert decoded.host == "games.example.net"
+    assert decoded.external_ip == .Some("192.168.1.42")
+    assert decoded.public
+    assert decoded.clients.tinfoil
+    assert !decoded.clients.cyberfoil
+    assert decoded.clients.sphaira
+    assert decoded.filters == ["base", "update", "dlc", "multi"]
+}
+
+test "select_outward_ipv4 filters loopback/unspecified and prefers non-link-local" {
+    let none_addrs: Vec<std.sys.Ipv4Addr> = [
+        std.sys.Ipv4Addr.UNSPECIFIED,
+        std.sys.Ipv4Addr.LOCALHOST,
+        std.sys.Ipv4Addr.from_octets([127u8, 0u8, 1u8, 1u8]),
+    ]
+    assert select_outward_ipv4(none_addrs.view_of()) == .None
+
+    let mixed: Vec<std.sys.Ipv4Addr> = [
+        std.sys.Ipv4Addr.LOCALHOST,
+        std.sys.Ipv4Addr.from_octets([169u8, 254u8, 10u8, 2u8]),
+        std.sys.Ipv4Addr.from_octets([192u8, 168u8, 1u8, 25u8]),
+    ]
+    assert select_outward_ipv4(mixed.view_of()) == .Some("192.168.1.25")
+
+    let link_local_only: Vec<std.sys.Ipv4Addr> = [
+        std.sys.Ipv4Addr.LOCALHOST,
+        std.sys.Ipv4Addr.from_octets([169u8, 254u8, 10u8, 2u8]),
+    ]
+    assert select_outward_ipv4(link_local_only.view_of()) == .Some("169.254.10.2")
+
+    provide { std.sys.Net.Live } {
+        if outward_facing_ipv4() is .Some(ip_text) {
+            assert !ip_text.starts_with("127.")
+            assert ip_text != "0.0.0.0"
+        }
+    }
+}
+
+test "versions_response matches case-insensitively and omits library root" {
+    let games: Vec<Game> = [
+        proto_game(10, "nested/game.nsp", "game.nsp", .Some("0100abcd12340000"), .Some(0), "BASE"),
+        proto_game(11, "nested/other.nsp", "other.nsp", .Some("0100FFFF00000000"), .Some(0), "base"),
+    ]
+    let ok = versions_response(games, "0100abcd12340000")
+    assert ok.status == 200u16
+    let body = proto_body(ok)
+    assert !body.contains("/secret/library/root")
+    let parsed = std.json.decode<VersionsPayload>(body)?
+    assert parsed.title_id == "0100ABCD12340000"
+    assert parsed.files.len() == 1
+    assert parsed.files[0].id == 10
+    assert parsed.files[0].relative_path == "nested/game.nsp"
+    assert parsed.files[0].kind == "base"
+
+    let miss = versions_response(games, "0100999999990000")
+    assert miss.status == 404u16
+    assert proto_body(miss) == r#"{"error":"title not found"}"#
+}
+
+test "native_target matches Sphaira filtered/encoded paths and rejects dirs, bad kinds, and traversal" {
+    let games: Vec<Game> = [
+        proto_game(1, "Action & RPG/game \"1\".nsp", "game \"1\".nsp", .Some("0100000000010000"), .Some(0), "BASE"),
+        proto_game(2, "Action & RPG/patch.nsz", "patch.nsz", .Some("0100000000010800"), .Some(65536), "update"),
+        proto_game(3, "dlc_dir\\extra.xci", "extra.xci", .Some("0100000000011001"), .Some(0), "dlc"),
+        proto_game(4, "base", "base", .None, .None, "base"),
+        proto_game(5, "notes.txt", "notes.txt", .Some("0100000000010000"), .Some(0), "base"),
+    ]
+
+    // Direct and percent-encoded paths.
+    assert native_target(games, proto_req("/Action%20%26%20RPG/game%20%221%22.nsp")) == .Some(0)
+    assert native_target(games, proto_req("/base/Action%20%26%20RPG/game%20%221%22.nsp")) == .Some(0)
+    assert native_target(games, proto_req("/update/Action%20%26%20RPG/patch.nsz")) == .Some(1)
+    assert native_target(games, proto_req("/Action%20%26%20RPG/patch.nsz")) == .Some(1)
+    assert native_target(games, proto_req("/dlc/dlc_dir/extra.xci")) == .Some(2)
+    assert native_target(games, proto_req("/dlc_dir/extra.xci")) == .Some(2)
+
+    // Mismatched filter must not match.
+    assert native_target(games, proto_req("/base/Action%20%26%20RPG/patch.nsz")) == .None
+    assert native_target(games, proto_req("/update/Action%20%26%20RPG/game%20%221%22.nsp")) == .None
+    assert native_target(games, proto_req("/multi/Action%20%26%20RPG/game%20%221%22.nsp")) == .None
+
+    // Filter root alone, root, trailing slash, and unsupported extensions must not match.
+    assert native_target(games, proto_req("/")) == .None
+    assert native_target(games, proto_req("/base")) == .None
+    assert native_target(games, proto_req("/base/")) == .None
+    assert native_target(games, proto_req("/Action%20%26%20RPG/")) == .None
+    assert native_target(games, proto_req("/Action%20%26%20RPG/game%20%221%22.nsp/")) == .None
+    assert native_target(games, proto_req("/notes.txt")) == .None
+    assert native_target(games, proto_req("/base/notes.txt")) == .None
+
+    // Traversal and malformed percent-encoding must not match.
+    assert native_target(games, proto_req("/%2e%2e/notes.txt")) == .None
+    assert native_target(games, proto_req("/base/../Action%20%26%20RPG/game%20%221%22.nsp")) == .None
+    assert native_target(games, proto_req("/Action%20%26%20RPG%2Fgame%20%221%22.nsp")) == .None
+    assert native_target(games, proto_req("/dlc_dir%5Cextra.xci")) == .None
+    assert resolve_sphaira_target(games, "/%ZZ/game.nsp") == .None
+    assert resolve_sphaira_target(games, "/dlc_dir\\extra.xci") == .None
+    assert resolve_sphaira_target(games, "/C:/extra.xci") == .None
+}

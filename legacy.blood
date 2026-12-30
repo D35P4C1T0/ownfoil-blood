@@ -12,7 +12,7 @@ priv fn legacy_flag(rows: bsqlite.RowSet, i: u64, col: u64) -> bool {
     (v.as_i64() ?? 0) == 1
 }
 
-priv fn load_legacy(path: str, mut users: Vec<AuthUser>, mut slots: Vec<FileSlot>, seed_ids: bool)
+priv fn load_legacy(path: str, mut users: Vec<AuthUser>, mut slots: Vec<FileSlot>, seed_ids: bool) -> bool
     needs { std.sys.Fs } fails { bsqlite.Error } {
     let db = bsqlite.Database.open(path)?
     defer db.close()
@@ -35,7 +35,7 @@ priv fn load_legacy(path: str, mut users: Vec<AuthUser>, mut slots: Vec<FileSlot
         })
         upsert_user(mut users, move user)
     }
-    if !seed_ids { return }
+    if !seed_ids { return true }
     let paths = if old {
         "SELECT f.id,l.path,f.filepath,f.filename FROM files f JOIN libraries l ON f.library_id=l.id ORDER BY f.id"
     } else {
@@ -43,10 +43,10 @@ priv fn load_legacy(path: str, mut users: Vec<AuthUser>, mut slots: Vec<FileSlot
     }
     let files = db.query(paths)?
     for i in 0..files.len() {
-        let .Some(cell) = files.cell(i, 0) else { continue }
+        let .Some(cell) = files.cell(i, 0) else { return false }
         let id = cell.as_i64() ?? 0
-        if id <= 0 { continue }
-        let root = std.path.normalize(legacy_text(files, i, 1))
+        if id <= 0 { return false }
+        let .Some(root) = index_validate_root(legacy_text(files, i, 1)) else { return false }
         let rel = legacy_text(files, i, 2)
         if old {
             let prefix = std.path.join(root, "")
@@ -56,6 +56,7 @@ priv fn load_legacy(path: str, mut users: Vec<AuthUser>, mut slots: Vec<FileSlot
         }
         slots.push(FileSlot { id: id.to_u64(), root, path: rel })
     }
+    true
 }
 
 priv fn import_legacy(path: str, data_dir: str, mut users: Vec<AuthUser>) needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -63,8 +64,10 @@ priv fn import_legacy(path: str, data_dir: str, mut users: Vec<AuthUser>) needs 
     let index = std.path.join(data_dir, "blood-files.json")
     let seed = !std.sys.Fs.exists(index)?
     let slots: Vec<FileSlot> = []
-    load_legacy(path, mut users, mut slots, seed) ?? fail std.sys.io(.Invalid, path)
+    let valid = load_legacy(path, mut users, mut slots, seed) ?? fail std.sys.io(.Invalid, path)
+    if !valid { fail std.sys.io(.Invalid, path) }
     if seed && !slots.is_empty() {
-        std.sys.Fs.write_atomic(index, std.json.encode(slots))?
+        let state = index_from_legacy_slots(slots, path)?
+        std.sys.Fs.write_atomic(index, std.json.encode(state))?
     }
 }

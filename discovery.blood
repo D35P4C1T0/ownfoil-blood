@@ -1,30 +1,138 @@
 namespace ownfoil
 
-priv fn discovery_socket(addr: u32) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+// Sphaira native Ownfoil LAN discovery protocol (UDP broadcast port 8465).
+// Matches upstream `src/discovery.rs`.
+
+priv const DISCOVERY_PORT: u16 = 8465
+priv const DISCOVERY_MAGIC: str = "OWNFOIL"
+priv const DISCOVERY_PROBE: str = "OWNFOIL_DISCOVER"
+priv const DISCOVERY_MAX_PACKET_BYTES: u64 = 1024
+priv const DISCOVERY_MAX_PACKETS_PER_TICK: u64 = 8
+priv const SERVER_VERSION: str = "0.1.0"
+
+@derive(Eq, Show, std.Json)
+priv struct DiscoveryPayload {
+    priv magic: str,
+    priv uid: str,
+    priv name: str,
+    priv version: str,
+    priv port: u16,
+    priv remote: str,
+    priv public: bool,
+}
+
+/// Computes the UDP bind address for an IPv4 HTTP bind address.
+/// Loopback servers stay loopback-only; LAN/wildcard servers bind `0.0.0.0` so
+/// IPv4 subnet and limited broadcasts are received.
+priv fn discovery_bind_addr(addr: u32, port: u16) -> std.sys.SocketAddr {
     let bind = if addr >> 24 == 127 { http.LOOPBACK } else { http.ANY_ADDR }
-    let socket = std.sys.bind_udp(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(bind), 8465))?
+    std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(bind), port)
+}
+
+/// Computes the UDP bind address for a host string (IPv4 or IPv6, with or without brackets).
+/// Matches upstream `discovery::discovery_address`.
+priv fn discovery_bind_addr_for_host(host: str, port: u16) -> std.sys.SocketAddr {
+    let trimmed = host.trim()
+    let bare = if trimmed.starts_with("[") && trimmed.ends_with("]") && trimmed.len() >= 2 {
+        trimmed[1..trimmed.len() - 1].clone()
+    } else {
+        trimmed
+    }
+    let is_loopback = if std.text.eq_ignore_ascii_case(bare, "localhost") || bare == "::1" {
+        true
+    } else if (try std.sys.Ipv4Addr.parse(bare)) is .Ok(ip) {
+        (ip.bits() >> 24) == 127
+    } else {
+        false
+    }
+    let bind_ip = if is_loopback { std.sys.Ipv4Addr.LOCALHOST } else { std.sys.Ipv4Addr.UNSPECIFIED }
+    std.sys.SocketAddr.v4(bind_ip, port)
+}
+
+priv fn discovery_socket_on_port(addr: u32, port: u16) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let socket = std.sys.bind_udp(discovery_bind_addr(addr, port))?
     errdefer std.sys.Net.close_quiet(move socket)
     std.sys.Net.set_nonblocking(socket, true)?
     move socket
 }
 
+priv fn discovery_socket(addr: u32) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    discovery_socket_on_port(addr, DISCOVERY_PORT)?
+}
+
+priv fn is_ascii_trim_byte(b: u8) -> bool {
+    b == 0x20u8 || b == 0x09u8 || b == 0x0Au8 || b == 0x0Cu8 || b == 0x0Du8
+}
+
+/// Returns true when `data`, after trimming ASCII whitespace on both ends, equals `OWNFOIL_DISCOVER`.
+priv fn is_discovery_probe(data: [u8]) -> bool {
+    let start: u64 = 0
+    let end: u64 = data.len()
+    while start < end && is_ascii_trim_byte(data[start]) {
+        start += 1
+    }
+    while end > start && is_ascii_trim_byte(data[end - 1]) {
+        end -= 1
+    }
+    let probe: [u8] = DISCOVERY_PROBE
+    if end - start != probe.len() {
+        return false
+    }
+    for i in 0..probe.len() {
+        if data[start + i] != probe[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn build_discovery_payload(cfg: Config, uid: str, http_port: u16) -> DiscoveryPayload {
+    DiscoveryPayload {
+        magic: DISCOVERY_MAGIC,
+        uid: effective_server_uid(cfg, uid),
+        name: effective_shop_name(cfg),
+        version: SERVER_VERSION,
+        port: http_port,
+        remote: cfg.shop_host.clone(),
+        public: cfg.public_shop,
+    }
+}
+
+priv fn discovery_payload_for_port(cfg: Config, uid: str, http_port: u16) -> str {
+    std.json.encode(build_discovery_payload(cfg, uid, http_port))
+}
+
 priv fn discovery_payload(cfg: Config, uid: str) -> str {
-    let id = std.json.encode(uid)
-    let visible = authorized(cfg, "")
-    "{\"magic\":\"OWNFOIL\",\"uid\":$id,\"name\":\"Ownfoil\",\"version\":\"0.1.0\",\"port\":${cfg.port},\"remote\":\"\",\"public\":$visible}"
+    discovery_payload_for_port(cfg, uid, cfg.port)
+}
+
+/// Drains up to `max_packets` datagrams from a non-blocking discovery socket, replying to valid
+/// `OWNFOIL_DISCOVER` probes with `payload`. Returns the number of replies sent.
+priv fn discovery_poll_once(socket: std.os.Fd, payload: str, max_packets: u64 = DISCOVERY_MAX_PACKETS_PER_TICK) -> u64 needs { std.sys.Net } {
+    let buf = std.bytes.Bytes.with_capacity(DISCOVERY_MAX_PACKET_BYTES)
+    let replied: u64 = 0
+    for _ in 0..max_packets {
+        buf.clear()
+        let recv = try std.sys.Net.recv_from(socket, mut buf, DISCOVERY_MAX_PACKET_BYTES)
+        match recv {
+            .Ok(packet) => {
+                if is_discovery_probe(buf.view_of()) {
+                    if (try std.sys.Net.send_to(socket, packet.addr, payload)) is .Ok(_) {
+                        replied += 1
+                    }
+                }
+            }
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => break
+            .Err(_) => continue
+        }
+    }
+    replied
 }
 
 priv layer Discover(socket: std.os.Fd, move payload: str): http.Ticker needs { std.sys.Net } {
     fn on_tick(_now: u64) -> http.TickAction {
         // Bound discovery work per reactor turn so downloads keep making progress.
-        let buf = std.bytes.Bytes.with_capacity(1024)
-        for _ in 0..8 {
-            buf.clear()
-            let .Ok(packet) = try std.sys.Net.recv_from(socket, mut buf, 1024) else { break }
-            if (buf.to_str() ?? "").trim() == "OWNFOIL_DISCOVER" {
-                let _ = std.sys.Net.send_to(socket, packet.addr, payload) ?? 0
-            }
-        }
+        let _ = discovery_poll_once(socket, payload, DISCOVERY_MAX_PACKETS_PER_TICK)
         .Continue
     }
 }

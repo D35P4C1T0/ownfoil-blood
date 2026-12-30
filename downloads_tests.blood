@@ -1,6 +1,8 @@
 /// Tests for `downloads.blood`: `/api/get_game/{id}`, `/download/{path}`,
-/// `/api/download/{path}`, GET/HEAD byte ranges, conditional requests, path sanitization,
-/// symlink containment, bounded buffering, and bounded chunked streaming.
+/// `/api/download/{path}`, Rust-parity invalid ranges, HEAD range framing, conditional header
+/// handling, JSON error bodies, path sanitization, trusted-root symlink containment, sparse
+/// > 4 GiB offsets, bounded buffering, bounded chunked streaming, truncation, and concurrent
+/// atomic file replacement.
 namespace ownfoil
 
 priv fn dl_req(raw: str) -> http.Request {
@@ -62,6 +64,27 @@ priv fn dl_game(id: u64, root: str, rel: str, name: str, size: u64) -> Game {
     }
 }
 
+priv fn assert_json_error(res: http.Response, expected_status: u16, expected_msg: str) {
+    assert res.status == expected_status
+    assert res.content_type == "application/json"
+    assert dl_body_str(res) == "{\"error\":\"${expected_msg}\"}"
+}
+
+priv fn assert_head_json_error(res: http.Response, expected_status: u16, expected_msg: str) {
+    let expected_body: str = "{\"error\":\"${expected_msg}\"}"
+    assert res.status == expected_status
+    assert res.content_type == "application/json"
+    assert res.body == http.Body.SizedEmpty(expected_body.len())
+    assert res.body.as_bytes().len() == 0u64
+}
+
+priv fn assert_416(res: http.Response, total_len: u64) {
+    assert res.status == 416u16
+    assert res.header("Content-Range") == .Some("bytes */${total_len}")
+    assert res.body == http.Body.Empty
+    assert res.body.as_bytes().len() == 0u64
+}
+
 test "downloads: sanitize_relative_path rejects traversal and accepts safe paths" {
     assert (try sanitize_relative_path("../etc/passwd")) is .Err
     assert (try sanitize_relative_path("/../../abc")) is .Err
@@ -89,20 +112,20 @@ test "downloads: sanitize_relative_path rejects traversal and accepts safe paths
     assert sanitize_relative_path("100%25%20Game+DLC%20%5Bv0%5D.nsp")? == "100% Game+DLC [v0].nsp"
 }
 
-test "downloads: get_game by id supports full, range, suffix, open-ended, 416, and HEAD" {
+test "downloads: valid ranges, invalid ranges, HEAD ranges, conditionals, and JSON errors match Rust" {
     provide { std.sys.MemFs() } {
         std.sys.Fs.make_dir_all("/lib")?
         dl_write("/lib/demo.nsp", "0123456789")?
         let games: Vec<Game> = [dl_game(1u64, "/lib", "demo.nsp", "demo.nsp", 10u64)]
 
-        // Full GET.
+        // Full GET: matches serve_files.rs headers (no ETag/Last-Modified/nosniff).
         let full: http.Response = download(games, dl_get("/api/get_game/1"))
         assert full.status == 200u16
         assert full.content_type == "application/octet-stream"
         assert full.header("Accept-Ranges") == .Some("bytes")
-        assert full.header("X-Content-Type-Options") == .Some("nosniff")
-        assert full.header("ETag").is_some()
-        assert full.header("Last-Modified").is_some()
+        assert full.header("ETag") is .None
+        assert full.header("Last-Modified") is .None
+        assert full.header("X-Content-Type-Options") is .None
         assert dl_body_str(full) == "0123456789"
 
         // Query string is ignored for route matching.
@@ -110,7 +133,7 @@ test "downloads: get_game by id supports full, range, suffix, open-ended, 416, a
         assert with_q.status == 200u16
         assert dl_body_str(with_q) == "0123456789"
 
-        // Closed byte range.
+        // Closed, single-byte, open-ended, suffix, and saturating suffix byte ranges.
         let ranged: http.Response = download(games, dl_get("/api/get_game/1", "Range: bytes=1-3\r\n"))
         assert ranged.status == 206u16
         assert ranged.header("Accept-Ranges") == .Some("bytes")
@@ -118,37 +141,66 @@ test "downloads: get_game by id supports full, range, suffix, open-ended, 416, a
         assert ranged.content_type == "application/octet-stream"
         assert dl_body_str(ranged) == "123"
 
-        // Open-ended byte range.
+        let one_byte: http.Response = download(games, dl_get("/api/get_game/1", "Range: bytes=0-0\r\n"))
+        assert one_byte.status == 206u16
+        assert one_byte.header("Content-Range") == .Some("bytes 0-0/10")
+        assert dl_body_str(one_byte) == "0"
+
         let open_end: http.Response = download(games, dl_get("/api/get_game/1", "Range: bytes=6-\r\n"))
         assert open_end.status == 206u16
         assert open_end.header("Content-Range") == .Some("bytes 6-9/10")
         assert dl_body_str(open_end) == "6789"
 
-        // Suffix byte range.
         let suffix: http.Response = download(games, dl_get("/api/get_game/1", "Range: bytes=-4\r\n"))
         assert suffix.status == 206u16
         assert suffix.header("Content-Range") == .Some("bytes 6-9/10")
         assert dl_body_str(suffix) == "6789"
 
-        // Clamped end beyond EOF per RFC 9110.
-        let clamped: http.Response = download(games, dl_get("/api/get_game/1", "Range: bytes=8-999\r\n"))
-        assert clamped.status == 206u16
-        assert clamped.header("Content-Range") == .Some("bytes 8-9/10")
-        assert dl_body_str(clamped) == "89"
+        let big_suffix: http.Response = download(games, dl_get("/api/get_game/1", "Range: bytes=-999\r\n"))
+        assert big_suffix.status == 206u16
+        assert big_suffix.header("Content-Range") == .Some("bytes 0-9/10")
+        assert dl_body_str(big_suffix) == "0123456789"
 
-        // Unsatisfiable ranges -> 416 with Content-Range: bytes */10.
-        let unsat1: http.Response = download(games, dl_get("/api/get_game/1", "Range: bytes=10-\r\n"))
-        assert unsat1.status == 416u16
-        assert unsat1.header("Content-Range") == .Some("bytes */10")
+        // Duplicate Range headers: first Range header wins (matching HeaderMap::get).
+        let dup_range: http.Response = download(
+            games,
+            dl_get("/api/get_game/1", "Range: bytes=2-4\r\nRange: bytes=0-1\r\n"),
+        )
+        assert dup_range.status == 206u16
+        assert dup_range.header("Content-Range") == .Some("bytes 2-4/10")
+        assert dl_body_str(dup_range) == "234"
 
-        let unsat2: http.Response = download(games, dl_get("/api/get_game/1", "Range: bytes=-0\r\n"))
-        assert unsat2.status == 416u16
-        assert unsat2.header("Content-Range") == .Some("bytes */10")
+        // Invalid / multi / out-of-bounds / malformed ranges -> 416 with empty body (Rust parity).
+        let bad_ranges: Vec<str> = [
+            "bytes=8-999",
+            "bytes=10-",
+            "bytes=10-10",
+            "bytes=-0",
+            "bytes=5-2",
+            "bytes=0-1,2-3",
+            "bytes=0-1,",
+            "bytes=abc",
+            "bytes=",
+            "bytes=-",
+            "bytes=1-2-3",
+            "bytes= 0-1",
+            "items=0-1",
+            "BYTES=0-1",
+            "",
+            "bytes=99999999999999999999999-",
+            "bytes=-99999999999999999999999",
+        ]
+        for bad in bad_ranges {
+            assert_416(download(games, dl_get("/api/get_game/1", "Range: ${bad}\r\n")), 10u64)
+            assert_416(download(games, dl_head("/api/get_game/1", "Range: ${bad}\r\n")), 10u64)
+        }
 
-        // HEAD returns SizedEmpty(10), zero buffered bytes, and accurate wire Content-Length.
+        // HEAD without Range returns 200 SizedEmpty(10), zero buffered bytes, accurate Content-Length.
         let head_res: http.Response = download(games, dl_head("/api/get_game/1"))
         assert head_res.status == 200u16
         assert head_res.header("Accept-Ranges") == .Some("bytes")
+        assert head_res.header("ETag") is .None
+        assert head_res.header("Last-Modified") is .None
         assert head_res.body == http.Body.SizedEmpty(10u64)
         assert head_res.body.as_bytes().len() == 0u64
         let tx: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -159,28 +211,76 @@ test "downloads: get_game by id supports full, range, suffix, open-ended, 416, a
         assert wire.contains("Accept-Ranges: bytes\r\n")
         assert wire.ends_with("\r\n\r\n")
 
-        // HEAD ignores Range per RFC 9110 §14.2.
+        // HEAD with valid Range honors Range (206 + Content-Range + ranged Content-Length), matching Axum.
         let head_range: http.Response = download(games, dl_head("/api/get_game/1", "Range: bytes=1-3\r\n"))
-        assert head_range.status == 200u16
-        assert head_range.body == http.Body.SizedEmpty(10u64)
+        assert head_range.status == 206u16
+        assert head_range.header("Accept-Ranges") == .Some("bytes")
+        assert head_range.header("Content-Range") == .Some("bytes 1-3/10")
+        assert head_range.body == http.Body.SizedEmpty(3u64)
+        let tx_hr: std.bytes.Bytes = std.bytes.Bytes.new()
+        http.write_response(mut tx_hr, move head_range, b"", false, http.BodyMode.HeadOnly)
+        let wire_hr: str = std.bytes.Bytes.into_str_lossy(move tx_hr)
+        assert wire_hr.contains("HTTP/1.1 206 Partial Content\r\n")
+        assert wire_hr.contains("Content-Range: bytes 1-3/10\r\n")
+        assert wire_hr.contains("Content-Length: 3\r\n")
+        assert wire_hr.ends_with("\r\n\r\n")
 
-        // Conditional If-None-Match yields 304 Not Modified.
-        let etag: str = full.header("ETag") ?? ""
-        assert etag.len() > 0u64
-        let not_mod: http.Response = download(games, dl_get("/api/get_game/1", "If-None-Match: ${etag}\r\n"))
-        assert not_mod.status == 304u16
-        assert not_mod.body == http.Body.Empty
+        // Conditional headers are ignored on downloads (never 304/412, never downgrade 206 to 200).
+        let inm: http.Response = download(games, dl_get("/api/get_game/1", "If-None-Match: *\r\n"))
+        assert inm.status == 200u16
+        assert dl_body_str(inm) == "0123456789"
 
-        // Invalid / missing IDs and methods.
-        assert download(games, dl_get("/api/get_game/0")).status == 404u16
-        assert download(games, dl_get("/api/get_game/99")).status == 404u16
-        assert download(games, dl_get("/api/get_game/")).status == 404u16
-        assert download(games, dl_get("/api/get_game/1/extra")).status == 404u16
-        assert download(games, dl_get("/api/get_game/abc")).status == 400u16
-        assert download(games, dl_get("/api/get_game/99999999999999999999999")).status == 400u16
+        let ims: http.Response = download(
+            games,
+            dl_get("/api/get_game/1", "If-Modified-Since: Tue, 01 Jan 2099 00:00:00 GMT\r\n"),
+        )
+        assert ims.status == 200u16
+        assert dl_body_str(ims) == "0123456789"
+
+        let im: http.Response = download(games, dl_get("/api/get_game/1", "If-Match: \"mismatch\"\r\n"))
+        assert im.status == 200u16
+        assert dl_body_str(im) == "0123456789"
+
+        let ius: http.Response = download(
+            games,
+            dl_get("/api/get_game/1", "If-Unmodified-Since: Thu, 01 Jan 1970 00:00:00 GMT\r\n"),
+        )
+        assert ius.status == 200u16
+        assert dl_body_str(ius) == "0123456789"
+
+        let if_range: http.Response = download(
+            games,
+            dl_get("/api/get_game/1", "Range: bytes=1-3\r\nIf-Range: \"mismatch\"\r\n"),
+        )
+        assert if_range.status == 206u16
+        assert if_range.header("Content-Range") == .Some("bytes 1-3/10")
+        assert dl_body_str(if_range) == "123"
+
+        let head_cond: http.Response = download(
+            games,
+            dl_head("/api/get_game/1", "If-None-Match: *\r\nIf-Match: \"x\"\r\n"),
+        )
+        assert head_cond.status == 200u16
+        assert head_cond.body == http.Body.SizedEmpty(10u64)
+
+        // Invalid / missing IDs and methods return Rust ApiError JSON bodies.
+        assert_json_error(download(games, dl_get("/api/get_game/0")), 404u16, "not found")
+        assert_json_error(download(games, dl_get("/api/get_game/99")), 404u16, "not found")
+        assert_json_error(download(games, dl_get("/api/get_game/")), 404u16, "not found")
+        assert_json_error(download(games, dl_get("/api/get_game/1/extra")), 404u16, "not found")
+        assert_json_error(download(games, dl_get("/api/get_game/abc")), 400u16, "invalid path")
+        assert_json_error(
+            download(games, dl_get("/api/get_game/99999999999999999999999")),
+            400u16,
+            "invalid path",
+        )
+        assert_head_json_error(download(games, dl_head("/api/get_game/99")), 404u16, "not found")
+        assert_head_json_error(download(games, dl_head("/api/get_game/abc")), 400u16, "invalid path")
+
         let wrong_method: http.Response = download(games, dl_post("/api/get_game/1"))
         assert wrong_method.status == 405u16
         assert wrong_method.header("Allow") == .Some("GET, HEAD")
+        assert wrong_method.body == http.Body.Empty
     }
 }
 
@@ -188,13 +288,17 @@ test "downloads: /download/{path} and /api/download/{path} enforce catalog membe
     provide { std.sys.MemFs() } {
         std.sys.Fs.make_dir_all("/root_a/A")?
         std.sys.Fs.make_dir_all("/root_b/B")?
+        std.sys.Fs.make_dir_all("/root_b/.hidden")?
         dl_write("/root_a/A/demo.nsp", "FIRST")?
         dl_write("/root_a/private.txt", "PRIVATE")?
         dl_write("/root_b/B/100% Complete [v0].nsp", "SECOND-DATA")?
+        dl_write("/root_b/.hidden/secret.nsp", "CATALOGED-DOT")?
+        dl_write("/root_b/.hidden/unlisted.nsp", "UNLISTED-DOT")?
 
         let games: Vec<Game> = [
             dl_game(1u64, "/root_a", "A/demo.nsp", "demo.nsp", 5u64),
             dl_game(2u64, "/root_b", "B/100% Complete [v0].nsp", "100% Complete [v0].nsp", 11u64),
+            dl_game(3u64, "/root_b", ".hidden/secret.nsp", "secret.nsp", 13u64),
         ]
 
         // Both /download/{path} and /api/download/{path} work.
@@ -217,35 +321,45 @@ test "downloads: /download/{path} and /api/download/{path} enforce catalog membe
         assert r4.status == 200u16
         assert r4.body == http.Body.SizedEmpty(11u64)
 
-        // Uncataloged file on disk MUST return 404.
-        assert download(games, dl_get("/api/download/private.txt")).status == 404u16
-        assert download(games, dl_get("/download/private.txt")).status == 404u16
+        // Explicitly cataloged dot-directory file is served; uncataloged dot-file is 404.
+        let dot_ok: http.Response = download(games, dl_get("/api/get_game/3"))
+        assert dot_ok.status == 200u16
+        assert dl_body_str(dot_ok) == "CATALOGED-DOT"
+        assert_json_error(download(games, dl_get("/download/.hidden/unlisted.nsp")), 404u16, "not found")
 
-        // Traversal attempts -> 400 Bad Request.
-        assert download(games, dl_get("/download/../private.txt")).status == 400u16
-        assert download(games, dl_get("/api/download/A/../../private.txt")).status == 400u16
-        assert download(games, dl_get("/api/download/%2e%2e/private.txt")).status == 400u16
-        assert download(games, dl_get("/download/A%2fdemo.nsp")).status == 400u16
-        assert download(games, dl_get("/download/")).status == 400u16
+        // Uncataloged file on disk MUST return 404 JSON.
+        assert_json_error(download(games, dl_get("/api/download/private.txt")), 404u16, "not found")
+        assert_json_error(download(games, dl_get("/download/private.txt")), 404u16, "not found")
 
-        // Trailing slash on file -> 404.
-        assert download(games, dl_get("/download/A/demo.nsp/")).status == 404u16
+        // Traversal attempts -> 400 Bad Request JSON.
+        assert_json_error(download(games, dl_get("/download/../private.txt")), 400u16, "invalid path")
+        assert_json_error(download(games, dl_get("/api/download/A/../../private.txt")), 400u16, "invalid path")
+        assert_json_error(download(games, dl_get("/api/download/%2e%2e/private.txt")), 400u16, "invalid path")
+        assert_json_error(download(games, dl_get("/download/A%2fdemo.nsp")), 400u16, "invalid path")
+        assert_json_error(download(games, dl_get("/download/")), 400u16, "invalid path")
 
-        // Unrelated route -> 404.
-        assert download(games, dl_get("/health")).status == 404u16
-        assert download(games, dl_post("/health")).status == 404u16
+        // Trailing slash on file -> 404 JSON.
+        assert_json_error(download(games, dl_get("/download/A/demo.nsp/")), 404u16, "not found")
+
+        // Unrelated route -> 404 JSON.
+        assert_json_error(download(games, dl_get("/health")), 404u16, "not found")
+        assert_json_error(download(games, dl_post("/health")), 404u16, "not found")
     }
 }
 
-test "downloads: rejects symlinks escaping root and allows symlinks inside root (MemFs and real Fs)" {
+test "downloads: trusted-root symlink containment, root errors, and real Fs verification" {
     provide { std.sys.MemFs() } {
         std.sys.Fs.make_dir_all("/games/real")?
         std.sys.Fs.make_dir_all("/outside")?
         dl_write("/games/real/ok.nsp", "INSIDE-GAME")?
         dl_write("/outside/private.txt", "SECRET")?
+        dl_write("/file_root", "NOT-A-DIR")?
         std.sys.Fs.symlink("/outside/private.txt", "/games/escape.nsp")?
         std.sys.Fs.symlink("/outside", "/games/out_dir")?
         std.sys.Fs.symlink("/games/real/ok.nsp", "/games/alias.nsp")?
+        std.sys.Fs.symlink("/games", "/games/self_root")?
+        std.sys.Fs.symlink("/outside/missing.txt", "/games/dangling_out.nsp")?
+        std.sys.Fs.symlink("/games/no_such_target.nsp", "/games/dangling_in.nsp")?
         std.sys.Fs.symlink("/games/loop_b", "/games/loop_a")?
         std.sys.Fs.symlink("/games/loop_a", "/games/loop_b")?
 
@@ -257,29 +371,40 @@ test "downloads: rejects symlinks escaping root and allows symlinks inside root 
             dl_game(5u64, "/games", "../outside/private.txt", "private.txt", 6u64),
             dl_game(6u64, "/games", "real", "real", 0u64),
             dl_game(7u64, "/games", "missing.nsp", "missing.nsp", 10u64),
+            dl_game(8u64, "/games", "self_root", "self_root", 0u64),
+            dl_game(9u64, "/games", "dangling_out.nsp", "dangling_out.nsp", 0u64),
+            dl_game(10u64, "/missing_root", "demo.nsp", "demo.nsp", 10u64),
+            dl_game(11u64, "/file_root", "demo.nsp", "demo.nsp", 10u64),
+            dl_game(12u64, "", "demo.nsp", "demo.nsp", 10u64),
+            dl_game(13u64, "/games", "dangling_in.nsp", "dangling_in.nsp", 0u64),
         ]
 
-        // Symlink escaping root -> 400 Bad Request.
-        assert download(games, dl_get("/api/get_game/1")).status == 400u16
-        assert download(games, dl_get("/download/escape.nsp")).status == 400u16
-        assert download(games, dl_get("/api/get_game/2")).status == 400u16
+        // Symlink escaping root (including dangling escape — avoids existence oracle outside root) -> 400 JSON.
+        assert_json_error(download(games, dl_get("/api/get_game/1")), 400u16, "invalid path")
+        assert_json_error(download(games, dl_get("/download/escape.nsp")), 400u16, "invalid path")
+        assert_json_error(download(games, dl_get("/api/get_game/2")), 400u16, "invalid path")
+        assert_json_error(download(games, dl_get("/api/get_game/9")), 400u16, "invalid path")
+        assert_head_json_error(download(games, dl_head("/api/get_game/1")), 400u16, "invalid path")
 
         // Symlink staying inside root -> 200 OK.
         let alias_res: http.Response = download(games, dl_get("/api/get_game/3"))
         assert alias_res.status == 200u16
         assert dl_body_str(alias_res) == "INSIDE-GAME"
 
-        // Symlink cycle -> rejected (404).
-        assert download(games, dl_get("/api/get_game/4")).status == 404u16
+        // Symlink cycle, directory, missing file, symlink to root dir, dangling in-root symlink -> 404 JSON.
+        assert_json_error(download(games, dl_get("/api/get_game/4")), 404u16, "not found")
+        assert_json_error(download(games, dl_get("/api/get_game/6")), 404u16, "not found")
+        assert_json_error(download(games, dl_get("/api/get_game/7")), 404u16, "not found")
+        assert_json_error(download(games, dl_get("/api/get_game/8")), 404u16, "not found")
+        assert_json_error(download(games, dl_get("/api/get_game/13")), 404u16, "not found")
 
-        // Malicious catalog relative_path -> 400.
-        assert download(games, dl_get("/api/get_game/5")).status == 400u16
+        // Malicious catalog relative_path / empty root -> 400 JSON.
+        assert_json_error(download(games, dl_get("/api/get_game/5")), 400u16, "invalid path")
+        assert_json_error(download(games, dl_get("/api/get_game/12")), 400u16, "invalid path")
 
-        // Directory target -> 404.
-        assert download(games, dl_get("/api/get_game/6")).status == 404u16
-
-        // Deleted/missing file -> 404.
-        assert download(games, dl_get("/api/get_game/7")).status == 404u16
+        // Missing root -> 500 JSON (matching serve_files.rs canonicalize(root)?); file-as-root -> 404 JSON.
+        assert_json_error(download(games, dl_get("/api/get_game/10")), 500u16, "internal server error")
+        assert_json_error(download(games, dl_get("/api/get_game/11")), 404u16, "not found")
     }
 
     // Also verify real OS filesystem symlink containment via TempDir.
@@ -292,27 +417,32 @@ test "downloads: rejects symlinks escaping root and allows symlinks inside root 
         dl_write("${base}/private.txt", "TOP-SECRET")?
         dl_write("${root}/real.nsp", "REAL-GAME")?
         std.sys.Fs.symlink("${base}/private.txt", "${root}/evil.nsp")?
+        std.sys.Fs.symlink("${base}/nonexistent.txt", "${root}/dangling_out.nsp")?
+        std.sys.Fs.symlink("${root}/nonexistent.nsp", "${root}/dangling_in.nsp")?
         std.sys.Fs.symlink("${root}/real.nsp", "${root}/good_link.nsp")?
 
         let games: Vec<Game> = [
             dl_game(1u64, root, "evil.nsp", "evil.nsp", 10u64),
             dl_game(2u64, root, "good_link.nsp", "good_link.nsp", 9u64),
+            dl_game(3u64, root, "dangling_out.nsp", "dangling_out.nsp", 0u64),
+            dl_game(4u64, root, "dangling_in.nsp", "dangling_in.nsp", 0u64),
         ]
 
-        assert download(games, dl_get("/api/get_game/1")).status == 400u16
-        assert download(games, dl_get("/download/evil.nsp")).status == 400u16
+        assert_json_error(download(games, dl_get("/api/get_game/1")), 400u16, "invalid path")
+        assert_json_error(download(games, dl_get("/download/evil.nsp")), 400u16, "invalid path")
+        assert_json_error(download(games, dl_get("/api/get_game/3")), 400u16, "invalid path")
+        assert_json_error(download(games, dl_get("/api/get_game/4")), 404u16, "not found")
         let good: http.Response = download(games, dl_get("/api/get_game/2"))
         assert good.status == 200u16
         assert dl_body_str(good) == "REAL-GAME"
     }
 }
 
-test "downloads: empty file, bounded buffering cap, and bounded streaming for large files" {
+test "downloads: empty file, bounded buffering cap, bounded streaming, truncation, and atomic replacement" {
     provide { std.sys.MemFs() } {
         std.sys.Fs.make_dir_all("/lib")?
         dl_write("/lib/empty.nsp", "")?
 
-        // Build a 100-byte payload to exercise tight buffer limits and chunked streaming.
         let payload: std.bytes.Bytes = std.bytes.Bytes.with_capacity(100u64)
         for i in 0u64..100u64 {
             payload.push_byte((97u64 + (i % 26u64)).to_u8())
@@ -325,24 +455,33 @@ test "downloads: empty file, bounded buffering cap, and bounded streaming for la
             dl_game(2u64, "/lib", "large.nsp", "large.nsp", 100u64),
         ]
 
-        // Empty file: GET 200 empty, HEAD 200 empty, Range 416.
+        // Empty file: GET 200 empty, HEAD 200 empty, any Range 416 empty.
         let e_get: http.Response = download(games, dl_get("/api/get_game/1"))
         assert e_get.status == 200u16
         assert e_get.body == http.Body.Empty
         let e_head: http.Response = download(games, dl_head("/api/get_game/1"))
         assert e_head.status == 200u16
         assert e_head.body == http.Body.Empty
-        let e_rng: http.Response = download(games, dl_get("/api/get_game/1", "Range: bytes=0-0\r\n"))
-        assert e_rng.status == 416u16
-        assert e_rng.header("Content-Range") == .Some("bytes */0")
+        assert_416(download(games, dl_get("/api/get_game/1", "Range: bytes=0-0\r\n")), 0u64)
+        assert_416(download(games, dl_get("/api/get_game/1", "Range: bytes=-1\r\n")), 0u64)
+        assert_416(download(games, dl_head("/api/get_game/1", "Range: bytes=0-\r\n")), 0u64)
 
-        // Buffered cap (32 bytes): full GET -> 413, HEAD -> 200 SizedEmpty(100), ranged GET (20 bytes) -> 206.
+        // Buffered cap (32 bytes): full GET -> 413, HEAD -> 200 SizedEmpty(100), HEAD ranged -> 206 SizedEmpty(50).
         let too_big: http.Response = download_with_limit(games, dl_get("/api/get_game/2"), 32u64)
         assert too_big.status == 413u16
 
         let head_big: http.Response = download_with_limit(games, dl_head("/api/get_game/2"), 32u64)
         assert head_big.status == 200u16
         assert head_big.body == http.Body.SizedEmpty(100u64)
+
+        let head_rng_big: http.Response = download_with_limit(
+            games,
+            dl_head("/api/get_game/2", "Range: bytes=10-59\r\n"),
+            32u64,
+        )
+        assert head_rng_big.status == 206u16
+        assert head_rng_big.header("Content-Range") == .Some("bytes 10-59/100")
+        assert head_rng_big.body == http.Body.SizedEmpty(50u64)
 
         let slice_ok: http.Response = download_with_limit(
             games,
@@ -362,6 +501,8 @@ test "downloads: empty file, bounded buffering cap, and bounded streaming for la
                 assert rh.status == 200u16
                 assert rh.header("Accept-Ranges") == .Some("bytes")
                 assert rh.content_type() == .Some("application/octet-stream")
+                assert rh.header("ETag") is .None
+                assert rh.header("Last-Modified") is .None
                 assert offset == 0u64
                 assert len == 100u64
 
@@ -421,7 +562,7 @@ test "downloads: empty file, bounded buffering cap, and bounded streaming for la
             },
         }
 
-        // Mid-stream truncation aborts cleanly rather than returning silent partial data.
+        // Mid-stream truncation aborts cleanly and stays aborted on subsequent pulls.
         let rep_trunc: http.StaticReply = open_download(games, dl_get("/api/get_game/2"))
         match move rep_trunc {
             .Reply(_) => assert false,
@@ -431,13 +572,130 @@ test "downloads: empty file, bounded buffering cap, and bounded streaming for la
                 let chunk: std.bytes.Bytes = std.bytes.Bytes.new()
                 assert DownloadStream.next_chunk(mut stream, mut chunk) is .More
                 assert chunk.len() == 40u64
-                // Truncate the underlying file in-place below current offset.
                 let wfd: std.os.Fd = std.sys.Fs.open("/lib/large.nsp", std.sys.OpenHow.ReadWrite)?
                 defer std.sys.Fs.close_quiet(move wfd)
                 std.sys.Fs.truncate(wfd, 5u64)?
                 chunk.clear()
                 assert DownloadStream.next_chunk(mut stream, mut chunk) is .Abort
+                assert DownloadStream.next_chunk(mut stream, mut chunk) is .Abort
             },
         }
+    }
+
+    // Real OS Fs: atomic rename replacement mid-stream preserves old inode for in-flight stream
+    // while new requests see the replacement content.
+    provide { std.sys.SystemFs } {
+        let td = std.r#test.TempDir.new_in("/tmp", "ownfoil-replace-")?
+        defer { std.r#test.TempDir.close(move td) ?? () }
+        let root: str = td.path()
+        let old_data: str = "OLD-PAYLOAD-0123456789-OLD-PAYLOAD-0123456789-OLD-PAYLOAD-0123456789"
+        let new_data: str = "NEW-CONTENT-ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+        dl_write("${root}/game.nsp", old_data)?
+
+        let games: Vec<Game> = [dl_game(1u64, root, "game.nsp", "game.nsp", old_data.len())]
+        let rep: http.StaticReply = open_download(games, dl_get("/api/get_game/1"))
+        match move rep {
+            .Reply(_) => assert false,
+            .File { file, offset, len, .. } => {
+                let stream: DownloadStream = DownloadStream.from_file(move file, offset, len, 20u64)
+                defer DownloadStream.close(move stream)
+                let collected: std.bytes.Bytes = std.bytes.Bytes.new()
+                let chunk: std.bytes.Bytes = std.bytes.Bytes.new()
+                assert DownloadStream.next_chunk(mut stream, mut chunk) is .More
+                collected.push_bytes(chunk.view_of())
+
+                // Atomically replace game.nsp on disk while transfer is in flight.
+                std.sys.Fs.write_atomic("${root}/game.nsp", std.bytes.of_str(new_data))?
+
+                // New request observes replacement content immediately.
+                let fresh: http.Response = download(games, dl_get("/api/get_game/1"))
+                assert fresh.status == 200u16
+                assert dl_body_str(fresh) == new_data
+
+                // In-flight stream completes with 100% of original bytes.
+                while true {
+                    chunk.clear()
+                    let step: http.PullStep = DownloadStream.next_chunk(mut stream, mut chunk)
+                    collected.push_bytes(chunk.view_of())
+                    if step is .Done { break }
+                    assert step is .More
+                }
+                assert std.bytes.Bytes.into_str_lossy(move collected) == old_data
+            },
+        }
+    }
+}
+
+test "downloads: sparse >4 GiB file supports 64-bit HEAD, ranges, streaming, and 416" {
+    provide { std.sys.SystemFs } {
+        let td = std.r#test.TempDir.new_in("/tmp", "ownfoil-sparse-")?
+        defer { std.r#test.TempDir.close(move td) ?? () }
+        let root: str = td.path()
+        let path: str = "${root}/huge.nsp"
+        let total: u64 = 4_294_967_467u64 // (1 << 32) + 171
+        let high_off: u64 = 4_294_967_288u64 // (1 << 32) - 8
+        let eof_off: u64 = total - 16u64
+
+        {
+            let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadWriteCreateTrunc)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.truncate(fd, total)?
+            let _ = std.sys.Fs.write_at(fd, high_off, b"SENTINEL4GIB-END")?
+            let _ = std.sys.Fs.write_at(fd, eof_off, b"TAIL-16-BYTES-OK")?
+        }
+
+        let games: Vec<Game> = [dl_game(1u64, root, "huge.nsp", "huge.nsp", total)]
+
+        // HEAD reports full 64-bit size without reading payload.
+        let h_full: http.Response = download(games, dl_head("/download/huge.nsp"))
+        assert h_full.status == 200u16
+        assert h_full.body == http.Body.SizedEmpty(total)
+
+        // HEAD with >4 GiB Range reports 206 and ranged length.
+        let h_rng: http.Response = download(
+            games,
+            dl_head("/download/huge.nsp", "Range: bytes=${high_off}-${high_off + 15u64}\r\n"),
+        )
+        assert h_rng.status == 206u16
+        assert h_rng.header("Content-Range") == .Some("bytes ${high_off}-${high_off + 15u64}/${total}")
+        assert h_rng.body == http.Body.SizedEmpty(16u64)
+
+        // GET ranged across 4 GiB boundary via DownloadStream reads exact sentinel bytes.
+        let rep_4g: http.StaticReply = open_download(
+            games,
+            dl_get("/download/huge.nsp", "Range: bytes=${high_off}-${high_off + 15u64}\r\n"),
+        )
+        match move rep_4g {
+            .Reply(_) => assert false,
+            .File { head, file, offset, len } => {
+                assert head.status == 206u16
+                assert offset == high_off
+                assert len == 16u64
+                let stream: DownloadStream = DownloadStream.from_file(move file, offset, len, 7u64)
+                defer DownloadStream.close(move stream)
+                let out: std.bytes.Bytes = std.bytes.Bytes.new()
+                let chunk: std.bytes.Bytes = std.bytes.Bytes.new()
+                while true {
+                    chunk.clear()
+                    let step: http.PullStep = DownloadStream.next_chunk(mut stream, mut chunk)
+                    out.push_bytes(chunk.view_of())
+                    if step is .Done { break }
+                    assert step is .More
+                }
+                assert std.bytes.Bytes.into_str_lossy(move out) == "SENTINEL4GIB-END"
+            },
+        }
+
+        // Suffix range on >4 GiB file reads EOF sentinel.
+        let tail_res: http.Response = download(games, dl_get("/download/huge.nsp", "Range: bytes=-16\r\n"))
+        assert tail_res.status == 206u16
+        assert tail_res.header("Content-Range") == .Some("bytes ${eof_off}-${total - 1u64}/${total}")
+        assert dl_body_str(tail_res) == "TAIL-16-BYTES-OK"
+
+        // End past >4 GiB EOF returns 416 with exact 64-bit total.
+        assert_416(
+            download(games, dl_get("/download/huge.nsp", "Range: bytes=${eof_off}-${total}\r\n")),
+            total,
+        )
     }
 }

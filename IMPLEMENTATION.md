@@ -24,13 +24,13 @@ Run blood check, blood test, blood lint and blood build at each integration gate
 
 Benchmark cold and warm scans of 1k and 100k files, repeated section/search calls and parallel range reads. Record CPU, build flags, fixture seed, peak RSS, median and p95 over repeated trials. Cache only catalog-derived data with explicit invalidation on catalog or settings changes. Accept an optimization only with unchanged fixture output and a measured improvement. No speedup is assumed.
 
-## Pause checkpoint · 2026-12-30
+## Milestone 2 checkpoint · 2026-12-30
 
-Milestones 0 and 1 have a working build and local acceptance coverage. Milestones 2, 3 and 5 have individual features implemented. **Resume at milestone 2.** No release or full upstream parity is claimed. The four initial subthreads finished and their work is integrated in the main checkout.
+Milestones 0–2 passed their local gates. **Next up is milestone 3, administration.** Browser setup, accounts and encrypted shop support are partly implemented. Full upstream parity and release testing remain open.
 
 ### Reproduce this checkpoint
 
-Use Linux with Clang 16+, OpenSSL development headers, Git and Blood 0.0.28. The small openssl.c bridge calls libcrypto for the Tinfoil envelope. The HTTP server, scanner, configuration, authentication, SQLite reader integration and protocol logic are Blood. With Blood installed, run these commands from the repository root.
+Use Linux x86-64, Clang 16+, OpenSSL development headers, Git, Blood 0.0.28, Python 3 and Node 26 with built-in Zstandard support. The small openssl.c bridge calls libcrypto for the Tinfoil envelope. The HTTP server, scanner, configuration, authentication, SQLite reader integration and protocol logic are Blood. The UDP test needs loopback port 8465 available. The transfer test reads a sparse file larger than 4 GiB and uses Linux /proc.
 
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"
@@ -42,26 +42,50 @@ blood build
 python3 tests/smoke.py
 python3 tests/accounts.py
 python3 tests/legacy.py
+python3 tests/reconcile.py
+python3 tests/discovery.py
+python3 tests/transfers.py
 node tests/shop.mjs
 ```
 
-The build and all 60 Blood tests passed. All four integration scripts passed on Linux x86-64 with Python 3 and Node 26. The Node script needs built-in Zstandard support. Lint reported 22 unwired exports and one Copy annotation suggestion. The browser scripts received syntax and HTTP checks only. Physical Switch clients, interactive browser flows, container builds, other architectures and differential testing against a running Rust server remain unverified. Docker daemon access was denied locally.
+All 90 Blood tests passed. Lint reported 19 public functions used by tests but unreachable from production. The legacy script deliberately starts one invalid database and expects a startup I/O error with no published index.
 
-For a local trial, create a private working directory and a library folder. Run the built executable there with `OWNFOIL_INSECURE_ADMIN_COOKIE=true /path/to/ownfoil --bind 127.0.0.1:8465 -l ./library` and open http://127.0.0.1:8465/login to create the first administrator. Keep the cookie override limited to plain HTTP on loopback. Keep the library and state directories trusted and separate. Use disposable copies of existing configurations and databases. The pre-alpha server lacks production hardening.
+For differential and upgrade tests, prepare the pinned Rust binary once. These commands assume an empty .local/ownfoil-rs and Cargo on PATH. The debug build was tested with Rust 1.97.0.
 
-### Working behavior
+```sh
+git clone https://github.com/D35P4C1T0/ownfoil-rs.git .local/ownfoil-rs
+git -C .local/ownfoil-rs checkout --detach fadb733d1b6723d75b562579c9a7ce44d05ad01d
+(cd .local/ownfoil-rs && CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 cargo build --locked -j 3)
+python3 tests/differential.py --save .local/compare
+python3 tests/upgrade.py
+```
 
-- Multi-root recursive scans and timed or admin-triggered refresh, filename identification for NSP, NSZ, XCI and XCZ, grouped sections, titles, version lookup, search, browser filtering and default organization preview.
-- Catalog-only downloads by ID and path, HEAD, conditional and range responses, 64 KiB streaming, nested Sphaira browsing, UDP discovery and OPTIONS handshake. The encrypted shop and sections responses round-trip against an independent Node client using temporary keys.
-- Configuration and auth file subsets, Basic auth, scrypt verification, first-admin creation, login, logout, role checks and local user management. Library and setup pages are available. Admin controls are on /admin.
-- Read-only import of enabled accounts and initial file IDs from two SQLite layouts. The Blood server writes blood-files.json, blood-users.json and blood-uid under the data directory. External accounts remain managed at their source. Snapshot tests confirmed the SQLite input stayed byte-identical across two starts.
-- The title builder now indexes base ownership and DLC versions in one pass. On this host, 25 warm loopback requests over 1,000 synthetic files gave a median of 242.63 ms before and 7.28 ms after for /api/titles, with identical response hashes. Both were Blood development builds. Use `python3 tests/bench.py ./ownfoil` to repeat the workload. No Rust baseline was measured.
+For a local trial, create a private working directory and a library folder. Run `OWNFOIL_INSECURE_ADMIN_COOKIE=true /path/to/ownfoil --bind 127.0.0.1:8465 -l ./library` there and open http://127.0.0.1:8465/login to create the first administrator. Keep the cookie override limited to plain HTTP on loopback. Keep library and state directories trusted and separate. Use disposable copies of existing configurations and databases. The pre-alpha server lacks production hardening.
+
+### Gate results and limits
+
+- The scanner reads legacy slot arrays and writes a versioned index with an increasing ID counter. Exact paths take priority. Filesystem identity supports renames and moves across roots during a full scan. Missing or unexpectedly empty roots retain recoverable entries. Copying to a new inode can produce a new ID. Periodic and selected-root scans run outside the HTTP loop and serialize index writes. A failed scan keeps the previous catalog. The scanner still walks the selected trees.
+- The Rust → Blood → Blood → Rust test used the original generated account, UID and file ID. Blood left SQLite and YAML byte-identical. Two SQLite layouts also passed with committed changes in an active WAL. External accounts stay managed at their source. Blood writes blood-files.json, blood-users.json and a fallback blood-uid in the data directory. Back these up before switching builds. The earlier Blood build cannot read the version 2 index. Changes made in Blood do not sync back to Rust.
+- All 38 HTTP fixtures matched on a synthetic, single-title public shop after checking each version string separately (Rust 0.4.2, Blood 0.1.0). Coverage includes catalog, search, sections, titles, OPTIONS, Sphaira, ID and path downloads, partial HEAD and malformed ranges. Loopback UDP tests cover identity, private and public modes, disabled discovery and client settings. The encrypted shop round-tripped with an independent Node client.
+- A 4,294,967,467-byte sparse download matched byte for byte with three concurrent ranges and a scan. Twelve disconnects left no open download descriptors. Peak server RSS was 10,084 KiB. Large GETs use HTTP/1.1 chunked transfer above 64 KiB. Rust sends a known length. HEAD reports the length. The Blood router rejects some traversal paths before the handler. Keep intermediate directories protected from untrusted writers during downloads.
+- Interactive browsers, physical Switch clients, containers and other architectures still need testing. Docker daemon access was denied locally.
+
+### Performance
+
+`python3 tests/bench.py ./ownfoil` ran 25 warm loopback requests per route against 1,000 deterministic synthetic files on an Intel Xeon E5-2680 v4. Both binaries used `blood build`. Response hashes matched milestone 1 (272b031). The catalog, titles and default sections cache up to 8 MiB each and are invalidated when the catalog changes. Search remains uncached. These are local observations. Rust performance, cold scans and 100k-file workloads remain unmeasured.
+
+| Route | M1 median / p95 (ms) | M2 median / p95 (ms) |
+|---|---:|---:|
+| /api/catalog | 2.50 / 2.95 | 0.82 / 1.36 |
+| /api/shop/sections | 4.20 / 4.67 | 0.77 / 0.91 |
+| /api/titles | 2.40 / 3.54 | 0.52 / 0.77 |
+| /api/search?q=0002 | 0.91 / 1.40 | 0.97 / 1.47 |
 
 ### Next assignments and open acceptance gates
 
-1. **Lead** — Recreate the pinned Rust checkout in ignored .local/ownfoil-rs if missing. Establish a route-by-route differential harness with fixture snapshots and a migration rollback test. Resolve lint warnings by integrating, consolidating or removing unused helpers. Verify the four scripts after each merge.
-2. **A** — Replace path-only slots with durable indexed reconciliation including rename, missing roots, duplicates and removal. Move scans off the request loop, handle watcher events and selected-path rescans, and test malformed indexes. Add organizer template settings, collision handling, recovery and opt-in cleanup. Current preview uses default templates only.
-3. **B** — Implement the pinned GraphQL schema and query/permission fixtures, TitleDB enrichment, overrides, artwork, completeness and native client details. Finish browser settings, profile, statistics and task screens. Cover client policy, verified host and referrer handling.
-4. **C** — Align invalid and multi-range responses and HEAD with upstream, test real client compatibility with chunked streams, and implement token lookup, counters and throttling. Test interrupted multi-GiB transfers, trusted-root assumptions and concurrent file replacement. Add uploads, task events, WebSockets and SSE.
-5. **D** — Complete migration and durable storage for mutable settings, users and tasks. Harden bootstrap, origin checks, session expiry, rate limits, file permissions and authentication under load. Validate real YAML/TOML fixtures and preserve settings outside the supported subset. Add endpoint coverage for last-admin protection and roles across imported and local accounts.
-6. **Later gates** — Finish background scheduling, metadata refresh, compression and verification for supported authorized formats, multi-content identification, packaging, Docker/Compose and platform testing. Reconcile all differences with the matrix above. Record platform or format limitations explicitly.
+1. **Lead** — Extend differential coverage to private roles, browser sessions, settings and task lifecycle. Run the milestone 3 gate and retain the milestone 2 regression scripts. Review remaining lint warnings with each owner.
+2. **A** — Add filesystem watcher events, library edits and organizer templates with collision handling, recovery and opt-in cleanup. Current preview uses default templates.
+3. **B** — Finish browser settings, profile, statistics and task screens. Cover host and referrer handling, live discovery toggling and browser workflows.
+4. **C** — Implement upload containment and limits, cancellation, progress, WebSocket and SSE. Track download tokens, counters, throttling, known-length streaming and concurrent file replacement.
+5. **D** — Add durable mutable settings, user and task migration. Harden bootstrap, origin checks, session expiry, rate limits, file permissions and authentication under load. Preserve unsupported YAML/TOML settings. Test roles and last-admin protection across imported and local accounts.
+6. **Later gates** — Follow milestones 4–6 for GraphQL, TitleDB, artwork, background scheduling, formats, multi-content metadata, packaging, rollback, Docker/Compose and platform testing.
