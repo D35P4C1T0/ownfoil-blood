@@ -1,0 +1,85 @@
+namespace ownfoil
+
+// Append-only path slots keep an old download URL from referring to a different
+// game when a file sorts ahead of it. Never write into a legacy Ownfoil DB.
+@derive(std.Json)
+priv struct FileSlot {
+    priv id: u64,
+    priv root: str,
+    priv path: str,
+}
+
+priv fn assign_ids(mut games: Vec<Game>, mut slots: Vec<FileSlot>) {
+    let ids: Map<str, u64> = Map.new()
+    let highest: u64 = 0
+    for slot in slots {
+        ids.insert("${slot.root.len()}:${slot.root}${slot.path}", slot.id)
+        highest = std.num.max(highest, slot.id)
+    }
+    for g in mut games {
+        let root = std.path.normalize(g.root)
+        let key = "${root.len()}:$root${g.relative_path}"
+        if ids.lookup(key) is .Some(id) {
+            g.id = id
+        } else {
+            highest += 1
+            g.id = highest
+            slots.push(FileSlot { id: highest, root, path: g.relative_path.clone() })
+            ids.insert(move key, g.id)
+        }
+    }
+}
+
+priv fn read_state(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.Malformed { .. } => fail std.sys.io(.Invalid, path)
+        e => fail e
+    }
+}
+
+priv fn refresh(cfg: Config) -> Vec<Game> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let games = scan(cfg.roots)?
+    let path = std.path.join(cfg.data_dir, "blood-files.json")
+    let slots: Vec<FileSlot> = if std.sys.Fs.exists(path)? {
+        std.json.decode<Vec<FileSlot>>(read_state(path)?) ?? fail std.sys.io(.Invalid, path)
+    } else { [] }
+    let old_len = slots.len()
+    assign_ids(mut games, mut slots)
+    if slots.len() != old_len {
+        std.sys.Fs.write_atomic(path, std.json.encode(slots))?
+    }
+    move games
+}
+
+priv fn identity(cfg: Config) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Random } fails { std.sys.IoError, std.os.Errno } {
+    std.sys.Fs.make_dir_all(cfg.data_dir)?
+    if std.sys.Env.var("OWNFOIL_UID") is .Some(uid) { return uid }
+    let path = std.path.join(cfg.data_dir, "blood-uid")
+    if std.sys.Fs.exists(path)? { return read_state(path)?.trim() }
+    let uid = std.Uuid.v4()?.text()
+    std.sys.Fs.write_atomic(path, uid)?
+    uid
+}
+
+priv layer Rescan(cfg: Config, state: std.sync.Mutex<Vec<Game>>): http.Ticker needs { http.Ticker, std.sys.Fs } {
+    let last: std.sync.Mutex<Option<u64>> = std.sync.Mutex.new(.None)
+
+    fn on_tick(now: u64) -> http.TickAction {
+        let due = last.with { mut stamp =>
+            let previous = stamp ?? now
+            if stamp.is_none() { stamp = .Some(now) }
+            if now >= previous && (now - previous) / 1000 >= cfg.scan_interval_seconds {
+                stamp = .Some(now)
+                true
+            } else { false }
+        }
+        if due {
+            if (try refresh(cfg)) is .Ok(fresh) {
+                state.with { mut games => games = move fresh }
+            }
+        }
+        http.Ticker.on_tick(now)
+    }
+}

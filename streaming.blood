@@ -1,0 +1,52 @@
+namespace ownfoil
+
+priv linear struct Transfer {
+    priv id: u64,
+    priv stream: DownloadStream,
+}
+
+priv fn close_transfer(move t: Transfer) needs { std.sys.Fs } {
+    let Transfer { stream, .. } = move t
+    stream.close()
+}
+
+priv fn close_transfers(move transfers: std.sync.Mutex<Vec<Transfer>>) needs { std.sys.Fs } {
+    let active = transfers.into_inner()
+    active.drain_with { move t => close_transfer(move t) }
+}
+
+priv fn begin_transfer(transfers: std.sync.Mutex<Vec<Transfer>>, id: u64, move reply: http.StaticReply) -> http.Outcome needs { std.sys.Fs } {
+    match move reply {
+        .Reply(res) => .Reply(move res)
+        .File { head, file, offset, len } => {
+            if head.is_head || len <= DOWNLOAD_CHUNK_BYTES {
+                return .Reply(http.StaticReply.into_response(http.StaticReply.File { head, file, offset, len }, len))
+            }
+            let stream = DownloadStream.from_file(move file, offset, len)
+            transfers.with { mut active => active.push_linear(Transfer { id, stream }) }
+            .Pull { head: file_head_to_response_head(head), flight: http.FlightId.new(id) }
+        }
+    }
+}
+
+priv fn pull_transfer(mut active: Vec<Transfer>, id: u64, mut out: std.bytes.Bytes) -> http.PullStep needs { std.sys.Fs } {
+    for i in 0..active.len_linear() {
+        if active.view_linear()[i].id == id {
+            let item = active.swap_remove(i) ?? return .Abort
+            let step = item.stream.next_chunk(mut out)
+            active.push_linear(move item)
+            return step
+        }
+    }
+    .Abort
+}
+
+priv fn end_transfer(mut active: Vec<Transfer>, id: u64) needs { std.sys.Fs } {
+    for i in 0..active.len_linear() {
+        if active.view_linear()[i].id == id {
+            let item = active.swap_remove(i) ?? return
+            close_transfer(move item)
+            return
+        }
+    }
+}

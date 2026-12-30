@@ -1,0 +1,158 @@
+namespace ownfoil
+
+priv fn tinfoil_headers() -> Vec<(str, str)> {
+    [
+        ("Theme", "dark")
+        ("Uid", "test-uid")
+        ("Version", "18.0")
+        ("Revision", "1")
+        ("Language", "en")
+        ("Hauth", "abc")
+        ("Uauth", "def")
+    ]
+}
+
+priv fn make_shop_game(id: u64, rel: str, name: str, kind: str) -> Game {
+    Game {
+        id: id
+        root: "/games"
+        relative_path: rel.clone()
+        name: name.clone()
+        size: 1024
+        title_id: .Some("0100ABCD12340000")
+        version: .Some(0)
+        kind: kind.clone()
+    }
+}
+
+test "shop config defaults and helpers" {
+    let cfg = ShopConfig.default()
+    assert cfg.motd == "ok"
+    assert !cfg.encrypt
+    assert !cfg.tinfoil_only_mode
+    assert !cfg.effective_encrypt()
+    assert cfg.public_key_pem() == default_tinfoil_public_key()
+    assert default_tinfoil_public_key().starts_with("-----BEGIN PUBLIC KEY-----")
+
+    let enc = ShopConfig { encrypt: true, public_key: "  CUSTOM_PEM  " }
+    assert enc.effective_encrypt()
+    assert enc.public_key_pem() == "CUSTOM_PEM"
+
+    let tinfoil_only = ShopConfig { tinfoil_only_mode: true }
+    assert tinfoil_only.effective_encrypt()
+}
+
+test "client identification matches upstream shop.rs" {
+    let tf = tinfoil_headers()
+    assert is_tinfoil_request(tf)
+    assert !is_cyberfoil_request(tf)
+    assert !is_sphaira_request(tf)
+    assert identify_client(tf) == .Tinfoil
+    assert is_shop_client_request(tf)
+
+    // Case-insensitive header names
+    let tf_lower: Vec<(str, str)> = [
+        ("theme", "light")
+        ("uid", "u")
+        ("version", "17")
+        ("revision", "0")
+        ("language", "en")
+        ("hauth", "")
+        ("uauth", "")
+    ]
+    assert identify_client(tf_lower) == .Tinfoil
+
+    // CyberFoil requires Tinfoil headers + User-Agent: cyberfoil
+    let cf = tinfoil_headers()
+    cf.push(("User-Agent", "CyberFoil"))
+    assert is_cyberfoil_request(cf)
+    assert !is_tinfoil_request(cf)
+    assert identify_client(cf) == .CyberFoil
+    assert is_shop_client_request(cf)
+
+    // CyberFoil UA alone without Tinfoil headers is not CyberFoil client
+    let cf_ua_only: Vec<(str, str)> = [("User-Agent", "cyberfoil")]
+    assert is_cyberfoil_request(cf_ua_only)
+    assert identify_client(cf_ua_only) == .Browser
+
+    // Tinfoil headers with browser UA => Browser
+    let tf_with_ua = tinfoil_headers()
+    tf_with_ua.push(("User-Agent", "Mozilla/5.0"))
+    assert !is_tinfoil_request(tf_with_ua)
+    assert identify_client(tf_with_ua) == .Browser
+
+    // Sphaira UA
+    let sph: Vec<(str, str)> = [("User-Agent", "Sphaira/0.12.0")]
+    assert is_sphaira_request(sph)
+    assert identify_client(sph) == .Sphaira
+    assert is_shop_client_request(sph)
+
+    let not_sph: Vec<(str, str)> = [("User-Agent", "sphaira")]
+    assert !is_sphaira_request(not_sph)
+    assert identify_client(not_sph) == .Browser
+
+    // Browser HTML preference
+    let browser: Vec<(str, str)> = [
+        ("User-Agent", "Mozilla/5.0")
+        ("Accept", "text/html,application/xhtml+xml")
+    ]
+    assert identify_client(browser) == .Browser
+    assert !is_shop_client_request(browser)
+    assert request_prefers_html(browser)
+
+    let api: Vec<(str, str)> = [("Accept", "application/json")]
+    assert !request_prefers_html(api)
+}
+
+test "shop_for_client and sections_limit_for_client" {
+    let cfg = ShopConfig {
+        motd: "hello"
+        encrypt: true
+        tinfoil_only_mode: true
+        public_key: "pem"
+    }
+    let for_tf = shop_for_client(cfg, .Tinfoil)
+    assert for_tf.encrypt && for_tf.tinfoil_only_mode && for_tf.motd == "hello"
+
+    let for_cf = shop_for_client(cfg, .CyberFoil)
+    assert !for_cf.encrypt && !for_cf.tinfoil_only_mode && for_cf.motd == "hello"
+
+    let cf_headers: Vec<(str, str)> = [("User-Agent", "cyberfoil")]
+    assert sections_limit_for_client(120, "limit=10", cf_headers) == 120
+    assert sections_limit_for_client(0, "limit=10", cf_headers) == 1
+
+    let browser_headers: Vec<(str, str)> = [("User-Agent", "Mozilla/5.0")]
+    assert sections_limit_for_client(120, "limit=10", browser_headers) == 10
+    assert sections_limit_for_client(120, "", browser_headers) == 50
+}
+
+test "filter_games filters by kind" {
+    let games: Vec<Game> = [
+        make_shop_game(1, "a.nsp", "a.nsp", "base")
+        make_shop_game(2, "b.nsp", "b.nsp", "update")
+        make_shop_game(3, "c.nsp", "c.nsp", "dlc")
+    ]
+    assert filter_games(games, "base").len() == 1
+    assert filter_games(games, "update").len() == 1
+    assert filter_games(games, "dlc").len() == 1
+    assert filter_games(games, "multi").len() == 0
+    assert filter_games(games, "").len() == 3
+}
+
+test "sphaira_listing_html renders sorted escaped directory listing" {
+    let games: Vec<Game> = [
+        make_shop_game(1, "zeta.nsp", "zeta.nsp", "base")
+        make_shop_game(2, "Action & RPG/game \"1\".nsp", "game \"1\".nsp", "base")
+        make_shop_game(3, "Action & RPG/sub/patch.nsp", "patch.nsp", "update")
+        make_shop_game(4, "alpha.nsp", "alpha.nsp", "base")
+    ]
+
+    let root_html = sphaira_listing_html(games, "/")
+    assert root_html == "<!DOCTYPE html><html><body><table><a href=\"Action &amp; RPG/\"> </a>\n<a href=\"alpha.nsp\"> </a>\n<a href=\"zeta.nsp\"> </a></table></body></html>"
+
+    let sub_html = sphaira_listing_html(games, "/base/Action%20%26%20RPG")
+    assert sub_html == "<!DOCTYPE html><html><body><table><a href=\"game &quot;1&quot;.nsp\"> </a></table></body></html>"
+
+    let empty_html = sphaira_listing_html(games, "/dlc")
+    assert empty_html == "<!DOCTYPE html><html><body><table><a href=\"No content available\"> </a></table></body></html>"
+}

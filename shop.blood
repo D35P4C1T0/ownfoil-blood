@@ -1,0 +1,297 @@
+namespace ownfoil
+
+/// Default Tinfoil RSA-2048 public key PEM from upstream Ownfoil.
+pub fn default_tinfoil_public_key() -> str {
+    "-----BEGIN PUBLIC KEY-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAvPdrJigQ0rZAy+jla7hS\njwen8gkF0gjtl+lZGY59KatNd9Kj2gfY7dTMM+5M2tU4Wr3nk8KWr5qKm3hzo/2C\nGbc55im3tlRl6yuFxWQ+c/I2SM5L3xp6eiLUcumMsEo0B7ELmtnHTGCCNAIzTFzV\n4XcWGVbkZj83rTFxpLsa1oArTdcz5CG6qgyVe7KbPsft76DAEkV8KaWgnQiG0Dps\nINFy4vISmf6L1TgAryJ8l2K4y8QbymyLeMsABdlEI3yRHAm78PSezU57XtQpHW5I\naupup8Es6bcDZQKkRsbOeR9T74tkj+k44QrjZo8xpX9tlJAKEEmwDlyAg0O5CLX3\nCQIDAQAB\n-----END PUBLIC KEY-----"
+}
+
+/// Identified HTTP client type based on request headers.
+@derive(Copy, Eq, Show)
+pub enum ClientKind {
+    Browser
+    Tinfoil
+    CyberFoil
+    Sphaira
+}
+
+/// Shop configuration matching upstream `ShopConfig`.
+/// Note: Tinfoil payload encryption is not implemented in this pure port.
+@derive(Eq, Show, std.Json)
+pub struct ShopConfig {
+    pub motd: str = "ok"
+    pub encrypt: bool = false
+    pub tinfoil_only_mode: bool = false
+    pub public_key: str = ""
+}
+
+pub fn ShopConfig.default() -> ShopConfig {
+    ShopConfig {
+        motd: "ok"
+        encrypt: false
+        tinfoil_only_mode: false
+        public_key: ""
+    }
+}
+
+pub fn ShopConfig.effective_encrypt(c: ShopConfig) -> bool {
+    c.encrypt || c.tinfoil_only_mode
+}
+
+pub fn ShopConfig.public_key_pem(c: ShopConfig) -> str {
+    let trimmed = c.public_key.trim()
+    if trimmed.is_empty() {
+        default_tinfoil_public_key()
+    } else {
+        trimmed
+    }
+}
+
+priv fn has_header(headers: [(str, str)], name: str) -> bool {
+    for h in headers {
+        if std.text.eq_ignore_ascii_case(h.0, name) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn first_header(headers: [(str, str)], name: str) -> Option<str> {
+    for h in headers {
+        if std.text.eq_ignore_ascii_case(h.0, name) {
+            return .Some(h.1.clone())
+        }
+    }
+    .None
+}
+
+priv fn user_agent_lower(headers: [(str, str)]) -> str {
+    if first_header(headers, "user-agent") is .Some(v) {
+        std.text.ascii_lower_str(v)
+    } else {
+        ""
+    }
+}
+
+priv fn has_all_tinfoil_headers(headers: [(str, str)]) -> bool {
+    has_header(headers, "Theme")
+        && has_header(headers, "Uid")
+        && has_header(headers, "Version")
+        && has_header(headers, "Revision")
+        && has_header(headers, "Language")
+        && has_header(headers, "Hauth")
+        && has_header(headers, "Uauth")
+}
+
+/// Returns true when `User-Agent` is `cyberfoil` (case-insensitive).
+pub fn is_cyberfoil_request(headers: [(str, str)]) -> bool {
+    user_agent_lower(headers) == "cyberfoil"
+}
+
+/// Returns true when all 7 Tinfoil headers are present and `User-Agent` is absent.
+pub fn is_tinfoil_request(headers: [(str, str)]) -> bool {
+    has_all_tinfoil_headers(headers) && !has_header(headers, "user-agent")
+}
+
+/// Returns true when `User-Agent` starts with `sphaira/` (case-insensitive).
+pub fn is_sphaira_request(headers: [(str, str)]) -> bool {
+    if first_header(headers, "user-agent") is .Some(v) {
+        std.text.ascii_lower_str(v).starts_with("sphaira/")
+    } else {
+        false
+    }
+}
+
+/// Identifies the requesting client from its HTTP headers.
+pub fn identify_client(headers: [(str, str)]) -> ClientKind {
+    if has_all_tinfoil_headers(headers) && is_cyberfoil_request(headers) {
+        return .CyberFoil
+    }
+    if is_tinfoil_request(headers) {
+        return .Tinfoil
+    }
+    if is_sphaira_request(headers) {
+        return .Sphaira
+    }
+    .Browser
+}
+
+/// Returns true for non-browser shop clients (Tinfoil, CyberFoil, Sphaira).
+priv fn is_shop_client_request(headers: [(str, str)]) -> bool {
+    identify_client(headers) != .Browser
+}
+
+/// Returns true when the `Accept` header contains `text/html`.
+pub fn request_prefers_html(headers: [(str, str)]) -> bool {
+    if first_header(headers, "accept") is .Some(v) {
+        v.contains("text/html")
+    } else {
+        false
+    }
+}
+
+/// Adjusts `ShopConfig` for the given client (only Tinfoil keeps encrypt/tinfoil_only_mode).
+priv fn shop_for_client(shop: ShopConfig, client: ClientKind) -> ShopConfig {
+    if client == .Tinfoil {
+        shop.clone()
+    } else {
+        ShopConfig {
+            motd: shop.motd.clone()
+            encrypt: false
+            tinfoil_only_mode: false
+            public_key: shop.public_key.clone()
+        }
+    }
+}
+
+/// Computes the effective section item limit for a client and raw URL query.
+pub fn sections_limit_for_client(games_count: u64, query: str, headers: [(str, str)]) -> u64 {
+    if is_cyberfoil_request(headers) {
+        std.num.max(games_count, 1u64)
+    } else {
+        parse_sections_limit(query)
+    }
+}
+
+/// Filters games by shop root path prefix (`base`, `update`, `dlc`, `multi`, or any other for all).
+pub fn filter_games(games: Vec<Game>, filter: str) -> Vec<Game> {
+    let out: Vec<Game> = []
+    match filter {
+        "base" => {
+            for g in games {
+                if normalize_kind(g.kind) == "base" {
+                    out.push(g.clone())
+                }
+            }
+        }
+        "update" => {
+            for g in games {
+                if normalize_kind(g.kind) == "update" {
+                    out.push(g.clone())
+                }
+            }
+        }
+        "dlc" => {
+            for g in games {
+                if normalize_kind(g.kind) == "dlc" {
+                    out.push(g.clone())
+                }
+            }
+        }
+        "multi" => {}
+        _ => {
+            for g in games {
+                out.push(g.clone())
+            }
+        }
+    }
+    out
+}
+
+priv fn html_escape(value: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(value.len())
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if b == 38u8 {
+            out.push_str("&amp;")
+        } else if b == 34u8 {
+            out.push_str("&quot;")
+        } else if b == 60u8 {
+            out.push_str("&lt;")
+        } else if b == 62u8 {
+            out.push_str("&gt;")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn decode_path_segment_best_effort(raw: str) -> str {
+    let decoded = ""
+    let ok = try {
+        std.url.decode_segment(raw, mut decoded)?
+        true
+    } catch {
+        std.Malformed { .. } => false
+    }
+    if ok {
+        decoded
+    } else {
+        raw.clone()
+    }
+}
+
+/// Renders the HTML directory listing expected by Sphaira clients.
+pub fn sphaira_listing_html(games: Vec<Game>, request_path: str) -> str {
+    let trimmed = std.text.trim_matches(request_path, "/")
+    let decoded = decode_path_segment_best_effort(trimmed)
+    let filter = ""
+    let virtual_path = ""
+    if !decoded.is_empty() {
+        let parts = decoded.split("/")
+        let first = parts[0].clone()
+        if first == "base" || first == "update" || first == "dlc" || first == "multi" {
+            filter = first
+            let rest: Vec<str> = []
+            for i in 1..parts.len() {
+                rest.push(parts[i].clone())
+            }
+            virtual_path = std.text.join(rest, "/")
+        } else {
+            virtual_path = decoded
+        }
+    }
+
+    let filtered = filter_games(games, filter)
+    let items_set: Set<str> = Set.new()
+    let prefix = if virtual_path.is_empty() { "" } else { "${virtual_path}/" }
+
+    for game in filtered {
+        let rel = game.relative_path.replace("\\", "/")
+        let remainder_opt: Option<str> = if virtual_path.is_empty() {
+            .Some(move rel)
+        } else if rel.starts_with(prefix) {
+            .Some(rel[prefix.len()..rel.len()].clone())
+        } else {
+            .None
+        }
+        if remainder_opt is .Some(remainder) {
+            if !remainder.is_empty() {
+                let split = try std.text.split_once(remainder, "/")
+                match split {
+                    .Ok(pair) => {
+                        let _ = items_set.insert("${pair.before}/")
+                    }
+                    .Err(_) => {
+                        let _ = items_set.insert(remainder.clone())
+                    }
+                }
+            }
+        }
+    }
+
+    let items: Vec<str> = []
+    for item in items_set.items_view() {
+        items.push(item.clone())
+    }
+    items.sort_by { (a: str, b: str) -> Ordering =>
+        let a_is_file = !a.ends_with("/")
+        let b_is_file = !b.ends_with("/")
+        if a_is_file != b_is_file {
+            if a_is_file { Ordering.Greater } else { Ordering.Less }
+        } else {
+            std.text.ascii_lower_str(a).cmp(std.text.ascii_lower_str(b))
+        }
+    }
+
+    let content = if items.is_empty() {
+        "<a href=\"No content available\"> </a>"
+    } else {
+        let links: Vec<str> = []
+        for item in items {
+            links.push("<a href=\"${html_escape(item)}\"> </a>")
+        }
+        std.text.join(links, "\n")
+    }
+    "<!DOCTYPE html><html><body><table>${content}</table></body></html>"
+}

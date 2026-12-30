@@ -1,0 +1,154 @@
+namespace ownfoil
+
+/// Return whether `path` has a supported Switch content extension (`.nsp`, `.xci`, `.nsz`, `.xcz`).
+pub fn is_supported_content(path: str) -> bool {
+    let .Some(ext) = std.path.extension_view(path) else {
+        return false
+    }
+    std.text.eq_ignore_ascii_case(ext, "nsp")
+        || std.text.eq_ignore_ascii_case(ext, "xci")
+        || std.text.eq_ignore_ascii_case(ext, "nsz")
+        || std.text.eq_ignore_ascii_case(ext, "xcz")
+}
+
+priv fn scanner_walk_root(root: str, mut out: Vec<Game>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let stack: Vec<(str, str)> = [(root.clone(), "")]
+    while !stack.is_empty() {
+        let pair = stack.pop() catch {
+            NotFound { .. } => break
+        }
+        let dir_path = pair.0
+        let rel_dir = pair.1
+
+        let entries = std.sys.Fs.list(dir_path)?
+        entries.sort_by { a, b => std.Ord.cmp(a.name, b.name) }
+
+        let subdirs: Vec<(str, str)> = []
+        for entry in entries {
+            if entry.kind is .Symlink {
+                continue
+            }
+            let child_full = std.path.join(dir_path, entry.name)
+            let child_rel = if rel_dir.is_empty() {
+                entry.name.clone()
+            } else {
+                std.path.join(rel_dir, entry.name)
+            }
+            match entry.kind {
+                .Dir => {
+                    let meta = std.sys.Fs.lstat(child_full)?
+                    if meta.kind is .Dir {
+                        subdirs.push((child_full, child_rel))
+                    }
+                }
+                .File => {
+                    if !is_supported_content(entry.name) {
+                        continue
+                    }
+                    let meta = std.sys.Fs.lstat(child_full)?
+                    if !(meta.kind is .File) {
+                        continue
+                    }
+                    let parsed_name = parse_filename_metadata(entry.name)
+                    let parsed_path = parse_filename_metadata(child_rel)
+                    let title_id = match parsed_name.title_id {
+                        .Some(tid) => Option.Some(tid)
+                        .None => parsed_path.title_id
+                    }
+                    let version = match parsed_name.version {
+                        .Some(ver) => Option.Some(ver)
+                        .None => parsed_path.version
+                    }
+                    let kind = classify_title_id_str(title_id)
+                    out.push(Game {
+                        id: 0
+                        root: root.clone()
+                        relative_path: child_rel
+                        name: entry.name.clone()
+                        size: meta.len
+                        title_id
+                        version
+                        kind
+                    })
+                }
+                .Symlink | .Other => {}
+            }
+        }
+
+        // Push subdirectories in reverse lexical order so LIFO pops visit them in sorted order.
+        let i = subdirs.len()
+        while i > 0 {
+            i -= 1
+            let sub = subdirs.pop() catch {
+                NotFound { .. } => break
+            }
+            stack.push(move sub)
+        }
+    }
+}
+
+priv fn scanner_finalize_games(mut out: Vec<Game>) {
+    out.sort_by { a, b => compare_games(a, b) }
+    for i in 0..out.len() {
+        out[i].id = i + 1
+    }
+}
+
+/// Recursively scan a single library root for supported Switch content files.
+/// Fails with `IoError` (`.NotFound`) if `root` does not exist, skips symlinks,
+/// and returns deterministically ordered `Game` entries with 1-based IDs.
+priv fn scan_library(root: str) -> Vec<Game> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let st = std.sys.Fs.lstat(root)?
+    if st.kind is .Symlink {
+        return []
+    }
+    if !(st.kind is .Dir) {
+        fail std.sys.io(std.sys.IoKind.NotDir, root)
+    }
+    let out: Vec<Game> = []
+    scanner_walk_root(root, mut out)?
+    scanner_finalize_games(mut out)
+    out
+}
+
+/// Recursively scan one or more library roots for supported Switch content files
+/// (`.nsp`, `.xci`, `.nsz`, `.xcz`).
+///
+/// - Skips symlinks (roots, subdirectories, and files).
+/// - Skips missing roots (`.NotFound` at the root itself, matching upstream `scan_all_libraries`)
+///   while propagating permission or traversal `IoError`s.
+/// - Deduplicates equivalent root paths via `std.path.normalize`.
+/// - Returns deterministically sorted `Game` entries with sequential 1-based IDs.
+pub fn scan(roots: Vec<str>) -> Vec<Game> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<Game> = []
+    let seen: Set<str> = Set.new()
+
+    for root in roots {
+        if root.is_empty() {
+            continue
+        }
+        let norm = std.path.normalize(root)
+        if !seen.insert(move norm) {
+            continue
+        }
+        let st_opt = try {
+            Option.Some(std.sys.Fs.lstat(root)?)
+        } catch {
+            std.sys.IoError { kind: .NotFound, .. } => .None
+            e => fail e
+        }
+        let .Some(st) = st_opt else {
+            continue
+        }
+        if st.kind is .Symlink {
+            continue
+        }
+        if !(st.kind is .Dir) {
+            fail std.sys.io(std.sys.IoKind.NotDir, root)
+        }
+        scanner_walk_root(root, mut out)?
+    }
+
+    scanner_finalize_games(mut out)
+    out
+}

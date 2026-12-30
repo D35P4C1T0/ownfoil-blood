@@ -1,0 +1,187 @@
+namespace ownfoil
+
+pub fn main() -> u8 fails { std.sys.IoError, std.os.Errno, http.RouteConflict } {
+    provide { std.sys.Host, OpenSsl } {
+        let cfg = config()?
+        let .Some(.V4 { addr }) = http.parse_ip(cfg.host) else {
+            std.sys.Stdio.eprintln("Expected an IPv4 bind address")
+            return 2
+        }
+        let uid = identity(cfg)?
+        let games = refresh(cfg)?
+        std.sys.Stdio.eprintln("Ownfoil · ${games.len()} files · http://${cfg.bind_addr()}")
+        let transfers = std.sync.Mutex.new(Vec.new_linear<Transfer>())
+        defer close_transfers(move transfers)
+        let enabled = std.sys.Env.var("OWNFOIL_DISCOVERY") ?? "true"
+        if enabled == "true" || enabled == "1" {
+            if (try discovery_socket(addr)) is .Ok(socket) {
+                defer std.sys.Net.close_quiet(move socket)
+                provide { Discover(socket, discovery_payload(cfg, uid)) } {
+                    serve(move cfg, move games, move uid, addr, transfers)?
+                }
+                return 0
+            }
+            std.sys.Stdio.eprintln("UDP discovery unavailable, continuing with HTTP")
+        }
+        provide { http.Ticker.None } {
+            serve(move cfg, move games, move uid, addr, transfers)?
+        }
+        0
+    }
+}
+
+priv fn serve(move cfg: Config, move games: Vec<Game>, move uid: str, addr: u32, transfers: std.sync.Mutex<Vec<Transfer>>)
+    needs { std.sys.Random, OpenSsl, http.Ticker, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, http.RouteConflict } {
+    let port = cfg.port
+    let state = std.sync.Mutex.new(move games)
+    defer { let _ = state.into_inner() }
+    run_server(cfg, state, move uid, addr, port, transfers)?
+}
+
+priv fn run_server(cfg: Config, state: std.sync.Mutex<Vec<Game>>, move uid: str, addr: u32, port: u16, transfers: std.sync.Mutex<Vec<Transfer>>)
+    needs { std.sys.Random, OpenSsl, http.Ticker, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, http.RouteConflict } {
+    let access = accounts(cfg)?
+    provide { http.WorkerLane.None, http.PipeLane.None, http.SseHub.None, Rescan(cfg, state), Server(cfg, state, move uid, transfers, move access) } {
+        http.serve_exchange(port, http.ServeOptions { addr, tick_ms: .Some(100) })?
+    }
+}
+
+priv layer Server(cfg: Config, state: std.sync.Mutex<Vec<Game>>, move uid: str, transfers: std.sync.Mutex<Vec<Transfer>>, move access: Accounts): http.Exchange needs { OpenSsl, std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    let accounts_state: std.sync.Mutex<Accounts> = std.sync.Mutex.new(move access)
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/health", 1)?
+        b.add(.Get, "/robots.txt", 2)?
+        b.add(.Get, "/favicon.ico", 3)?
+        b.add(.Options, "/", 4)?
+        b.add(.Get, "/", 18)?
+        b.add(.Get, "/shop", 19)?
+        b.add(.Get, "/api/shop", 5)?
+        b.add(.Get, "/api/catalog", 20)?
+        b.add(.Get, "/api/index", 21)?
+        b.add(.Get, "/index", 22)?
+        b.add(.Get, "/titles", 6)?
+        b.add(.Get, "/api/titles", 7)?
+        b.add(.Get, "/api/search", 8)?
+        b.add(.Get, "/api/sections", 9)?
+        b.add(.Get, "/api/sections/{section}", 10)?
+        b.add(.Get, "/api/shop/sections", 11)?
+        b.add(.Get, "/api/title/{title}/versions", 12)?
+        b.add(.Get, "/api/download/*path", 23)?
+        b.add(.Get, "/download/*path", 24)?
+        b.add(.Get, "/api/get_game/{id}", 13)?
+        b.add(.Get, "/api/shop/icon/{title}", 25)?
+        b.add(.Get, "/api/shop/banner/{title}", 14)?
+        b.add(.Post, "/api/library/scan", 15)?
+        b.add(.Get, "/api/saves/list", 16)?
+        b.add(.Get, "/api/setup", 26)?
+        b.add(.Get, "/setup", 27)?
+        b.add(.Get, "/admin", 28)?
+        b.add(.Get, "/login", 29)?
+        b.add(.Get, "/admin/login", 30)?
+        b.add(.Post, "/login", 31)?
+        b.add(.Post, "/admin/login", 32)?
+        b.add(.Get, "/logout", 33)?
+        b.add(.Get, "/admin/logout", 34)?
+        b.add(.Post, "/api/user/signup", 35)?
+        b.add(.Get, "/api/users", 36)?
+        b.add(.Delete, "/api/user", 37)?
+        b.add(.Get, "/api/settings/library/paths", 38)?
+        b.add(.Post, "/api/library/organize/preview", 39)?
+        b.add(.Get, "/*kind", 17)?
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        state.with { mut games =>
+            accounts_state.with { mut a =>
+                if req.route_id == 17 && is_sphaira_request(client_headers(req)) {
+                    if !allowed(cfg, a, req, .Shop) { return .Reply(challenge()) }
+                    if cfg.tinfoil_only_mode { return .Reply(http.Response.empty(403)) }
+                    if native_target(games, req) is .Some(i) {
+                        return begin_transfer(transfers, meta.request_id, open_game(games[i], req))
+                    }
+                }
+                match req.route_id {
+                    13 | 23 | 24 => if allowed(cfg, a, req, .Shop) {
+                        begin_transfer(transfers, meta.request_id, open_download(games, req))
+                    } else { .Reply(challenge()) }
+                    _ => .Reply(respond(cfg, mut a, mut games, req, uid))
+                }
+            }
+        }
+    }
+
+    fn pull(_meta: http.RequestMeta, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
+        transfers.with { mut active => pull_transfer(mut active, flight.raw(), mut out) }
+    }
+
+    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
+        transfers.with { mut active => end_transfer(mut active, meta.request_id) }
+    }
+}
+
+priv fn respond(cfg: Config, mut a: Accounts, mut games: Vec<Game>, req: http.Request, uid: str) -> http.Response needs { OpenSsl, std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    if http.unmatched_response(req) is .Some(answer) { return answer }
+    match req.route_id {
+        1 => return json(health_json(.Some(games.len())))
+        2 => return http.Response.ok("User-agent: *\nDisallow:\n")
+        3 => return http.Response.no_content()
+        29 | 30 => return http.Response.ok(if a.bootstrap { bootstrap_page() } else { login_page() }).with_content_type("text/html; charset=utf-8")
+        31 | 32 => return login(cfg, mut a, req)
+        33 | 34 => return logout(mut a, req)
+        35 => return signup(cfg, mut a, req)
+        36 | 37 | 38 => return admin_api(cfg, mut a, req)
+        _ => ()
+    }
+    if req.route_id == 39 {
+        if !allowed(cfg, a, req, .Admin) { return challenge() }
+        if !same_origin(req) { return http.Response.empty(403) }
+        return json("{\"success\":true,\"moves\":${std.json.encode(preview_moves(games))}}")
+    }
+    if req.route_id == 15 || req.route_id == 16 {
+        if req.route_id == 16 {
+            if !allowed(cfg, a, req, .Backup) { return challenge() }
+            return json(saves_list_json())
+        }
+        if !allowed(cfg, a, req, .Admin) { return challenge() }
+        if !same_origin(req) || !(req.header("content-type") ?? "").starts_with("application/json") {
+            return http.Response.empty(403)
+        }
+        let body = req.json<ScanRequest>() ?? return http.Response.empty(400)
+        if body.path is .Some(path) && !cfg.roots.contains(path) {
+            return json(r#"{"success":false,"errors":["Unknown library path"]}"#)
+        }
+        let .Ok(fresh) = try refresh(cfg) else { return http.Response.empty(500) }
+        games = move fresh
+        return json(r#"{"success":true,"errors":[]}"#)
+    }
+    if !allowed(cfg, a, req, .Shop) {
+        if (req.header("accept") ?? "").contains("text/html") { return redirect("/login") }
+        return challenge()
+    }
+    let query = std.text.from_utf8_slice(req.query()) ?? ""
+    let arg = req.param(0) ?? ""
+    match req.route_id {
+        4 => handshake(cfg, uid)
+        26 => json(setup_json(cfg))
+        27 => http.Response.ok(setup_page()).with_content_type("text/html; charset=utf-8")
+        28 => if allowed(cfg, a, req, .Admin) { http.Response.ok(library_page()).with_content_type("text/html; charset=utf-8") } else { redirect("/login") }
+        5 | 11 | 17 | 18 | 19 => shop_reply(cfg, games, req, query)
+        6 | 20 | 21 | 22 => json(catalog_json(games))
+        7 => json(titles_json(games))
+        8 => json(search_json(games, query))
+        9 => json(sections_list_json())
+        10 => json(section_entries_json(games, arg))
+        12 => versions_response(games, arg)
+        14 | 25 => http.Response.ok(placeholder_svg()).with_content_type("image/svg+xml")
+        _ => http.Response.empty(404)
+    }
+}
+
+priv fn json(move body: str) -> http.Response {
+    http.Response.ok(move body).with_content_type("application/json").with_header("Cache-Control", "private, no-store")
+}
+
+priv fn challenge() -> http.Response {
+    http.Response.empty(401).with_header("WWW-Authenticate", "Basic realm=\"Ownfoil\"")
+}

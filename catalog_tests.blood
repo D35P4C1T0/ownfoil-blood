@@ -1,0 +1,268 @@
+namespace ownfoil
+
+priv fn catalog_make_test_game(
+    id: u64,
+    root: str,
+    relative_path: str,
+    name: str,
+    size: u64,
+    title_id: Option<str>,
+    version: Option<u64>,
+    kind: str,
+) -> Game {
+    Game {
+        id
+        root: root.clone()
+        relative_path: relative_path.clone()
+        name: name.clone()
+        size
+        title_id: title_id.clone()
+        version
+        kind: kind.clone()
+    }
+}
+
+test "parse_filename_extracts_title_id_and_version" {
+    let parsed = parse_filename_metadata("My Game [0100ABCD12340000][v65536].nsp")
+    assert parsed.title_id == Option.Some("0100ABCD12340000")
+    assert parsed.version == Option.Some(65536u64)
+}
+
+test "parse_filename_accepts_plain_v_version_and_normalizes_hex" {
+    let parsed = parse_filename_metadata("0100abcd12340800 v131072.nsp")
+    assert parsed.title_id == Option.Some("0100ABCD12340800")
+    assert parsed.version == Option.Some(131072u64)
+}
+
+test "parse_filename_version_edge_cases" {
+    // Uppercase V, start of string, non-word separators, leading zeros.
+    assert parse_filename_metadata("v0.nsp").version == Option.Some(0u64)
+    assert parse_filename_metadata("v00.nsp").version == Option.Some(0u64)
+    assert parse_filename_metadata("Game [v00065536].nsp").version == Option.Some(65536u64)
+    assert parse_filename_metadata("V65536.nsp").version == Option.Some(65536u64)
+    assert parse_filename_metadata("Game-v262144.xci").version == Option.Some(262144u64)
+    assert parse_filename_metadata("Game (V196608).xcz").version == Option.Some(196608u64)
+    assert parse_filename_metadata("Game.v327680.nsz").version == Option.Some(327680u64)
+    assert parse_filename_metadata("Game [v123][v456].nsp").version == Option.Some(123u64)
+    assert parse_filename_metadata("Game [v65536abc].nsp").version == Option.Some(65536u64)
+    assert parse_filename_metadata("[v] v65536.nsp").version == Option.Some(65536u64)
+
+    // Preceded by ASCII word characters (must NOT match).
+    assert parse_filename_metadata("game_v65536.nsp").version == .None
+    assert parse_filename_metadata("rev2.nsp").version == .None
+    assert parse_filename_metadata("0v65536.nsp").version == .None
+    assert parse_filename_metadata("vv65536.nsp").version == .None
+
+    // Overflow returns None instead of trapping.
+    assert parse_filename_metadata("Game [v99999999999999999999999999].nsp").version == .None
+
+    // Non-ASCII UTF-8 handling.
+    let jp = parse_filename_metadata("ゼルダの伝説 [0100f2c0115b6000][v131072].nsp")
+    assert jp.title_id == Option.Some("0100F2C0115B6000")
+    assert jp.version == Option.Some(131072u64)
+    assert parse_filename_metadata("Pokév65536.nsp").version == .None
+    assert parse_filename_metadata("ゲーム・v65536.nsp").version == Option.Some(65536u64)
+}
+
+test "parse_filename_title_id_edge_cases" {
+    // Leftmost 16 hex digits win.
+    let multi = parse_filename_metadata("A [0100aaaa11110000] [0100bbbb22220800].nsp")
+    assert multi.title_id == Option.Some("0100AAAA11110000")
+
+    // Fewer than 16 consecutive hex digits -> None.
+    assert parse_filename_metadata("short_0100ABCD1234.nsp").title_id == .None
+    assert parse_filename_metadata("0100ABCD1234000G.nsp").title_id == .None
+    assert parse_filename_metadata("no_metadata.nsp").title_id == .None
+}
+
+test "classify_title_id_heuristics" {
+    assert classify_title_id(Option.Some("0100ABCD12340000")) == ContentKind.Base
+    assert classify_title_id(Option.Some("0100abcd12340800")) == ContentKind.Update
+    assert classify_title_id(Option.Some("0100ABCD12340001")) == ContentKind.Dlc
+    assert classify_title_id(Option.Some("0100ABCD12341001")) == ContentKind.Dlc
+    assert classify_title_id(.None) == ContentKind.Unknown
+
+    // Lowercase string contract.
+    assert classify_title_id_str(Option.Some("0100ABCD12340000")) == "base"
+    assert classify_title_id_str(Option.Some("0100ABCD12340800")) == "update"
+    assert classify_title_id_str(Option.Some("0100ABCD12341001")) == "dlc"
+    assert classify_title_id_str(.None) == "unknown"
+
+    // ContentKind round-trip.
+    assert ContentKind.from_str("base") == ContentKind.Base
+    assert ContentKind.from_str("UPDATE") == ContentKind.Update
+    assert ContentKind.from_str("Dlc") == ContentKind.Dlc
+    assert ContentKind.from_str("other") == ContentKind.Unknown
+}
+
+test "game_base_title_id_matches_upstream" {
+    assert catalog_make_test_game(1, "/g", "a.nsp", "a.nsp", 1, Option.Some("0100abcd12340000"), .None, "base").base_title_id() == Option.Some("0100ABCD12340000")
+    assert catalog_make_test_game(1, "/g", "a.nsp", "a.nsp", 1, Option.Some("0100abcd12340800"), .None, "update").base_title_id() == Option.Some("0100ABCD12340000")
+    assert catalog_make_test_game(1, "/g", "a.nsp", "a.nsp", 1, Option.Some("0100abcd12341001"), .None, "dlc").base_title_id() == Option.Some("0100ABCD12340000")
+    assert catalog_make_test_game(1, "/g", "a.nsp", "a.nsp", 1, Option.Some("0100abcd12341002"), .None, "dlc").base_title_id() == Option.Some("0100ABCD12340000")
+    assert catalog_make_test_game(1, "/g", "a.nsp", "a.nsp", 1, Option.Some("0000000000000001"), .None, "dlc").base_title_id() == .None
+    assert catalog_make_test_game(1, "/g", "a.nsp", "a.nsp", 1, Option.Some("short"), .None, "base").base_title_id() == .None
+    assert catalog_make_test_game(1, "/g", "a.nsp", "a.nsp", 1, .None, .None, "unknown").base_title_id() == .None
+
+    assert base_title_id("0100abcd12340800", ContentKind.Update) == "0100ABCD12340000"
+    assert base_title_id("0100abcd12341001", ContentKind.Dlc) == "0100ABCD12340000"
+    assert base_title_id("0100abcd12340000", ContentKind.Base) == "0100ABCD12340000"
+}
+
+test "catalog_groups_versions_by_title" {
+    let files: Vec<Game> = [
+        catalog_make_test_game(
+            2,
+            "/games",
+            "a/update.nsp",
+            "update.nsp",
+            20,
+            Option.Some("0100ABCD12340000"),
+            Option.Some(65536u64),
+            "update",
+        ),
+        catalog_make_test_game(
+            1,
+            "/games",
+            "a/base.nsp",
+            "base.nsp",
+            10,
+            Option.Some("0100ABCD12340000"),
+            Option.Some(0u64),
+            "base",
+        ),
+    ]
+
+    let catalog = Catalog.from_files(move files)
+    assert catalog.len() == 2
+    assert !catalog.is_empty()
+
+    // Case-insensitive exact title lookup.
+    let .Some(versions) = catalog.versions("0100abcd12340000") else {
+        assert false
+        return
+    }
+    assert versions.title_id == "0100ABCD12340000"
+    assert versions.files.len() == 2
+    assert versions.files[0].version == Option.Some(0u64)
+    assert versions.files[1].version == Option.Some(65536u64)
+}
+
+test "catalog_groups_by_base_title_search_filter_and_fingerprint" {
+    let base = catalog_make_test_game(
+        1,
+        "/games",
+        "zelda/base.nsp",
+        "Zelda [0100ABCD12340000][v0].nsp",
+        100,
+        Option.Some("0100ABCD12340000"),
+        Option.Some(0u64),
+        "base",
+    )
+    let upd = catalog_make_test_game(
+        2,
+        "/games",
+        "zelda/upd.nsp",
+        "Zelda Update [0100ABCD12340800][v65536].nsp",
+        50,
+        Option.Some("0100ABCD12340800"),
+        Option.Some(65536u64),
+        "update",
+    )
+    let dlc = catalog_make_test_game(
+        3,
+        "/games",
+        "zelda/dlc.nsp",
+        "Expansion [0100ABCD12341001][v0].nsp",
+        25,
+        Option.Some("0100ABCD12341001"),
+        Option.Some(0u64),
+        "dlc",
+    )
+    let unk = catalog_make_test_game(
+        4,
+        "/games",
+        "misc/homebrew.nsp",
+        "homebrew.nsp",
+        12,
+        .None,
+        .None,
+        "unknown",
+    )
+
+    let c1 = Catalog.from_files([dlc.clone(), unk.clone(), upd.clone(), base.clone()])
+    let c2 = Catalog.from_files([base.clone(), upd.clone(), dlc.clone(), unk.clone()])
+
+    // Deterministic sorting and fingerprint regardless of input order.
+    assert c1.fingerprint() == c2.fingerprint()
+    assert c1.files().len() == 4
+    // None title_id orders first, then ascending title_id.
+    assert c1.files()[0].name == "homebrew.nsp"
+    assert c1.files()[1].title_id == Option.Some("0100ABCD12340000")
+    assert c1.files()[2].title_id == Option.Some("0100ABCD12340800")
+    assert c1.files()[3].title_id == Option.Some("0100ABCD12341001")
+
+    // Exact title groups vs derived base title groups.
+    assert c1.title_groups().len() == 3
+    let base_groups = c1.base_title_groups()
+    assert base_groups.len() == 1
+    assert base_groups[0].title_id == "0100ABCD12340000"
+    assert base_groups[0].files.len() == 3
+
+    let .Some(by_base) = c1.versions_by_base_title("0100abcd12340000") else {
+        assert false
+        return
+    }
+    assert by_base.files.len() == 3
+
+    // Kind filtering.
+    assert c1.files_by_kind("base").len() == 1
+    assert c1.files_by_kind("UPDATE").len() == 1
+    assert c1.files_by_content_kind(ContentKind.Dlc).len() == 1
+    assert c1.files_by_content_kind(ContentKind.Unknown).len() == 1
+
+    // Search by name and by title_id (case-insensitive).
+    assert c1.search("zelda").len() == 2
+    assert c1.search("12341001").len() == 1
+    assert c1.search("homebrew").len() == 1
+    assert c1.search("missing").len() == 0
+
+    // ID lookup.
+    assert c1.get_by_id(2) == Option.Some(upd)
+    assert c1.get_by_id(999) == .None
+    assert c1.get_by_id(0) == .None
+}
+
+test "game_json_roundtrip_and_helpers" {
+    let g = catalog_make_test_game(
+        7,
+        "/games",
+        "sub/demo [0100ABCD12340800][v65536].nsz",
+        "demo [0100ABCD12340800][v65536].nsz",
+        4096,
+        Option.Some("0100ABCD12340800"),
+        Option.Some(65536u64),
+        "update",
+    )
+    assert g.content_kind() == ContentKind.Update
+    assert g.base_title_id() == Option.Some("0100ABCD12340000")
+    assert g.full_path() == "/games/sub/demo [0100ABCD12340800][v65536].nsz"
+
+    let encoded = std.json.encode(g)
+    let decoded = std.json.decode<Game>(encoded)?
+    assert decoded == g
+}
+
+test "empty_catalog_behavior" {
+    let empty = Catalog.from_files([])
+    assert empty.len() == 0
+    assert empty.is_empty()
+    assert empty.files().len() == 0
+    assert empty.title_groups().len() == 0
+    assert empty.base_title_groups().len() == 0
+    assert empty.versions("0100ABCD12340000") == .None
+    assert empty.versions_by_base_title("0100ABCD12340000") == .None
+    assert empty.search("anything").len() == 0
+    assert empty.files_by_kind("base").len() == 0
+    assert empty.get_by_id(1) == .None
+}

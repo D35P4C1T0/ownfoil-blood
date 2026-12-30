@@ -1,0 +1,70 @@
+namespace ownfoil
+
+// Read only the credential and path columns from a local Ownfoil snapshot.
+// The user's configured roots remain the authority for filesystem access.
+priv fn legacy_text(rows: bsqlite.RowSet, i: u64, col: u64) -> str {
+    let .Some(v) = rows.cell(i, col) else { return "" }
+    v.as_str() ?? ""
+}
+
+priv fn legacy_flag(rows: bsqlite.RowSet, i: u64, col: u64) -> bool {
+    let .Some(v) = rows.cell(i, col) else { return false }
+    (v.as_i64() ?? 0) == 1
+}
+
+priv fn load_legacy(path: str, mut users: Vec<AuthUser>, mut slots: Vec<FileSlot>, seed_ids: bool)
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(path)?
+    defer db.close()
+    let columns = db.query("PRAGMA table_info(users)")?
+    let old = false
+    for i in 0..columns.len() {
+        if legacy_text(columns, i, 1) == "user" { old = true }
+    }
+    let sql = if old {
+        "SELECT user, password, admin_access, shop_access, backup_access FROM users"
+    } else {
+        "SELECT username, password_hash, can_admin, can_download, can_upload FROM users WHERE enabled = 1"
+    }
+    let rows = db.query(sql)?
+    for i in 0..rows.len() {
+        let user = AuthUser.hashed(legacy_text(rows, i, 0), legacy_text(rows, i, 1), AuthRoles {
+            admin_access: legacy_flag(rows, i, 2),
+            shop_access: legacy_flag(rows, i, 3),
+            backup_access: legacy_flag(rows, i, 4)
+        })
+        upsert_user(mut users, move user)
+    }
+    if !seed_ids { return }
+    let paths = if old {
+        "SELECT f.id,l.path,f.filepath,f.filename FROM files f JOIN libraries l ON f.library_id=l.id ORDER BY f.id"
+    } else {
+        "SELECT f.id,l.path,f.path FROM files f JOIN libraries l ON f.library_id=l.id ORDER BY f.id"
+    }
+    let files = db.query(paths)?
+    for i in 0..files.len() {
+        let .Some(cell) = files.cell(i, 0) else { continue }
+        let id = cell.as_i64() ?? 0
+        if id <= 0 { continue }
+        let root = std.path.normalize(legacy_text(files, i, 1))
+        let rel = legacy_text(files, i, 2)
+        if old {
+            let prefix = std.path.join(root, "")
+            if rel.starts_with("$prefix/") {
+                rel = rel[prefix.len() + 1..rel.len()].clone()
+            } else { rel = legacy_text(files, i, 3) }
+        }
+        slots.push(FileSlot { id: id.to_u64(), root, path: rel })
+    }
+}
+
+priv fn import_legacy(path: str, data_dir: str, mut users: Vec<AuthUser>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(path)? { return }
+    let index = std.path.join(data_dir, "blood-files.json")
+    let seed = !std.sys.Fs.exists(index)?
+    let slots: Vec<FileSlot> = []
+    load_legacy(path, mut users, mut slots, seed) ?? fail std.sys.io(.Invalid, path)
+    if seed && !slots.is_empty() {
+        std.sys.Fs.write_atomic(index, std.json.encode(slots))?
+    }
+}

@@ -1,0 +1,56 @@
+namespace ownfoil
+
+priv extern service OpenSsl {
+    fn seal(pem: [u8], mut wrapped: [u8], mut data: [u8]) -> i32 = "ownfoil_seal"
+}
+
+priv fn encrypted_shop(body: str, pem: str) -> http.Response needs { OpenSsl } {
+    let data = std.compress.zstd.compress(body)
+    let len = data.len()
+    for _ in 0..(16 - len % 16) { data.push(0) }
+    let wrapped: Vec<u8> = Vec.filled(1024, 0)
+    let n = OpenSsl.seal(pem, mut wrapped.items.slice_mut(0, 1024), mut data.items.slice_mut(0, data.len()))
+    if n <= 0 || n > 1024 { return http.Response.empty(500) }
+    let out = std.bytes.Bytes.with_capacity(16 + n.to_u64() + data.len())
+    out.push_str("TINFOIL")
+    out.push_byte(253)
+    out.push_bytes(wrapped.view_of()[0..n.to_u64()])
+    out.push_u64_le(len)
+    out.push_bytes(data)
+    http.Response.bytes(200, out.into_vec()).with_content_type("application/octet-stream")
+}
+
+priv fn client_headers(req: http.Request) -> Vec<(str, str)> {
+    let headers: Vec<(str, str)> = []
+    for key in ["user-agent", "accept", "theme", "uid", "version", "revision", "language", "hauth", "uauth"] {
+        if req.header(key) is .Some(value) { headers.push((key.clone(), value)) }
+    }
+    headers
+}
+
+priv fn shop_reply(cfg: Config, games: Vec<Game>, req: http.Request, query: str) -> http.Response needs { OpenSsl } {
+    let headers = client_headers(req)
+    let client = identify_client(headers)
+    if cfg.tinfoil_only_mode && client != .Tinfoil { return http.Response.empty(403) }
+    let path = std.text.from_utf8_slice(req.path()) ?? "/"
+    let body = if req.route_id == 11 {
+        sections_json_with_limit(games, sections_limit_for_client(games.len(), query, headers))
+    } else {
+        if client == .Sphaira {
+            return http.Response.ok(sphaira_listing_html(games, path)).with_content_type("text/html; charset=utf-8")
+        }
+        if client == .Browser && request_prefers_html(headers) {
+            return http.Response.ok(library_page()).with_content_type("text/html; charset=utf-8")
+        }
+        if req.route_id == 17 {
+            let kind = req.param(0) ?? ""
+            if kind != "base" && kind != "update" && kind != "dlc" && kind != "multi" { return http.Response.empty(404) }
+            shop_json(filter_games(games, kind), cfg.motd)
+        } else { shop_json(games, cfg.motd) }
+    }
+    if client == .Tinfoil && cfg.effective_encrypt() {
+        let pem = if cfg.shop_public_key.is_empty() { default_tinfoil_public_key() } else { cfg.shop_public_key.clone() }
+        return encrypted_shop(body, pem)
+    }
+    json(move body)
+}

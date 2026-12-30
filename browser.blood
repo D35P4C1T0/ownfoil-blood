@@ -1,0 +1,112 @@
+namespace ownfoil
+
+priv fn library_page() -> str {
+    r##"<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Library · Ownfoil</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f6f7f9;color:#192838;font:15px system-ui,sans-serif}
+header{background:#152737;color:white}main,nav{max-width:1120px;margin:auto;padding:0 5%}
+nav,.tools,.entry,.title{display:flex;align-items:center;gap:16px}
+nav{height:70px;font-size:21px;font-weight:750;letter-spacing:-.7px}nav svg{width:30px}
+.title{margin:46px 0 24px}h1{font-size:36px;margin:0;letter-spacing:-1.6px}
+#count,small{font-size:14px;color:#577086}.tools{margin-bottom:20px;flex-wrap:wrap}
+input,select,button{color:inherit;border:1px solid #d5dee5;border-radius:8px;font:inherit;background:white;padding:11px 14px}
+input{flex:1;min-width:190px}button,a{cursor:pointer}button:hover,select:hover{border-color:#047664}
+.entry{background:white;padding:18px;border-bottom:1px solid #e0e6ea}.entry:first-child{border-radius:12px 12px 0 0}
+.entry:last-child{border-radius:0 0 12px 12px}.info{flex:1;min-width:0;overflow-wrap:anywhere}
+small{display:block;margin-top:6px}a{color:#006854;font-weight:650;text-decoration:none}
+a:hover{text-decoration:underline}#notice{padding:24px 0}main{padding-bottom:50px}
+@media(max-width:600px){.entry{flex-wrap:wrap}.info{flex-basis:100%}input{flex-basis:100%}h1{font-size:30px}}
+details{margin:0 0 24px}summary{cursor:pointer;color:#006854;font-weight:650}
+#management{padding:18px;background:white;border-radius:10px;margin-top:12px}
+#management form,#people div{display:flex;align-items:center;gap:12px;margin:12px 0;flex-wrap:wrap}
+#management input[type=checkbox]{min-width:0}#people button{padding:5px 10px;margin-left:auto}
+#feedback{color:#394e64;white-space:pre-wrap;overflow-wrap:anywhere;max-height:15rem;overflow:auto}
+nav a{font-size:14px;letter-spacing:0;color:#8cead6}nav{gap:10px}
+</style></head>
+<body><header><nav><svg viewBox="0 0 32 32" fill="#63e7bd" aria-hidden="true"><path d="M1 14 29 2 17 30l-4-12 12-12-15 10z"/></svg>Ownfoil<a style="margin-left:auto" href="/admin">Admin</a><a href="/setup">Client setup</a><a href="/logout">Sign out</a></nav></header>
+<main><div class="title"><h1>Library</h1><span id="count" aria-live="polite"></span></div>
+<details id="admin" hidden><summary>Manage library and users</summary><div id="management">
+<div class="tools"><button id="scan">Scan library</button><button id="preview">Preview organization</button></div>
+<h3>Users</h3><div id="people"></div>
+<form id="create"><input name="user" aria-label="Username" placeholder="Username" required autocomplete="off">
+<input type="password" name="password" aria-label="New password" placeholder="Password" required autocomplete="new-password">
+<label><input name="shop" type="checkbox" checked> Shop</label><label><input name="backup" type="checkbox"> Backup</label>
+<label><input name="admin" type="checkbox"> Admin</label><button>Create user</button></form>
+<p role="status" id="feedback"></p></div></details>
+<div class="tools"><input type="search" id="search" aria-label="Search library" placeholder="Search by name or title ID">
+<select id="kind" aria-label="Content type"><option value="">All types</option><option value="base">Games</option><option value="update">Updates</option><option value="dlc">DLC</option><option value="unknown">Unknown</option></select>
+<select id="sort" aria-label="Sort by"><option value="name">Name A–Z</option><option value="size">Largest first</option><option value="version">Highest version</option></select>
+<button id="reload">Refresh</button></div><div id="notice" role="status">Loading library…</div><div id="list"></div></main>
+<script>
+const byId=id=>document.getElementById(id);
+let entries=[];
+function draw(){
+ const query=byId('search').value.toLowerCase(), kind=byId('kind').value, key=byId('sort').value;
+ const matches=entries.filter(e=>(!kind||e.kind===kind)&&(e.name+' '+(e.title_id||'')).toLowerCase().includes(query));
+ matches.sort((a,b)=>key==='name'?a.name.localeCompare(b.name):Number(b[key]||0)-Number(a[key]||0));
+ byId('count').textContent=matches.length+' of '+entries.length;
+ byId('notice').hidden=matches.length>0;
+ byId('notice').textContent=entries.length?'No matching files.':'No files in the library.';
+ const rows=document.createDocumentFragment();
+ for(const e of matches){
+  const row=document.createElement('div'), info=document.createElement('div'), meta=document.createElement('small'), link=document.createElement('a');
+  row.className='entry';info.className='info';info.textContent=e.name;
+  meta.textContent=[e.kind.toUpperCase(),e.title_id,e.version==null?'':'v'+e.version,e.size.toLocaleString()+' bytes'].filter(Boolean).join(' · ');
+  info.append(meta);link.textContent='Download ↓';link.href=e.url;link.download=e.name;
+  row.append(info,link);rows.append(row);
+ }
+ byId('list').replaceChildren(rows);
+}
+async function load(){
+ try{const res=await fetch('/api/catalog');if(!res.ok)throw Error();entries=(await res.json()).entries;draw()}
+ catch{byId('notice').hidden=false;byId('notice').textContent='Unable to load the library. Try refreshing.'}
+}
+for(const id of ['search','kind','sort'])byId(id).oninput=draw;
+byId('reload').onclick=load;load();
+const feedback=byId('feedback');
+async function change(path,body,method='POST'){
+ const res=await fetch('/api/'+path,{method,headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+ if(!res.ok)throw Error('Request failed ('+res.status+').');
+ const data=await res.json();
+ if(!data.success)throw Error(data.error||'Unable to apply this change. Check that an administrator will remain.');
+ return data;
+}
+async function users(){
+ const res=await fetch('/api/users');
+ if(!res.ok)return;
+ byId('admin').hidden=false;byId('people').replaceChildren();
+ for(const u of await res.json()){
+  const row=document.createElement('div');
+  row.textContent=u.user+' · '+(u.admin_access?'Admin':[u.shop_access?'Shop':'',u.backup_access?'Backup':''].filter(Boolean).join(', ')||'No permissions');
+  if(u.id<4294967296){
+   const remove=document.createElement('button');remove.textContent='Remove';
+   remove.onclick=async()=>{
+    if(!confirm('Remove '+u.user+'?'))return;
+    try{await change('user',{user_id:u.id},'DELETE');feedback.textContent='User removed.';await users()}
+    catch(e){feedback.textContent=e.message}
+   };row.append(remove);
+  }else row.append(' · Managed externally');
+  byId('people').append(row)
+ }
+}
+byId('create').onsubmit=async event=>{
+ event.preventDefault();const f=event.currentTarget.elements;
+ try{
+  await change('user/signup',{user:f.user.value,password:f.password.value,shop_access:f.shop.checked,backup_access:f.backup.checked,admin_access:f.admin.checked});
+  byId('create').reset();feedback.textContent='User created.';await users();
+ }catch(e){feedback.textContent=e.message}
+};
+byId('scan').onclick=async()=>{
+ feedback.textContent='Scanning…';
+ try{await change('library/scan',{});await load();feedback.textContent='Scan complete.'}
+ catch(e){feedback.textContent=e.message}
+};
+byId('preview').onclick=async()=>{
+ try{const data=await change('library/organize/preview',{});feedback.textContent=data.moves.map(m=>m.source+' → '+m.destination).join('\n')||'No moves suggested.'}
+ catch(e){feedback.textContent=e.message}
+};
+if(location.pathname==='/admin')users().catch(e=>{feedback.textContent=e.message});
+</script></body></html>"##
+}

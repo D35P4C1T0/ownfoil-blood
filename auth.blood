@@ -1,0 +1,861 @@
+namespace ownfoil
+
+// HTTP Basic authentication, credential verification, and auth.toml loading.
+//
+// Matches upstream ownfoil-rs auth.rs and http/auth.rs:
+// - Constant-time comparison via std.crypto.ct_eq
+// - Plaintext and scrypt credentials (PHC `$scrypt$...` and Werkzeug `scrypt:N:r:p$salt$hex`)
+// - Role-based access checks (Shop, Backup, Admin)
+// - Fail closed on malformed/missing credentials; never allows unauthenticated admin
+
+priv const MAX_AUTH_HEADER_BYTES: u64 = 8192
+priv const MAX_SCRYPT_HASH_BYTES: u64 = 1024
+priv const MAX_SCRYPT_OUT_LEN: u64 = 64
+
+/// Resource access class corresponding to upstream `http::auth::Access`.
+@derive(Copy, Eq, Show)
+pub enum Access {
+    Shop
+    Backup
+    Admin
+}
+
+/// Per-user access permissions corresponding to upstream `auth::AuthRoles`.
+@derive(Copy, Eq, Show)
+pub struct AuthRoles {
+    pub admin_access: bool = false
+    pub shop_access: bool = true
+    pub backup_access: bool = false
+}
+
+/// Authenticated user record stored in `Config.users`.
+///
+/// Exactly one of `password` (plaintext) or `password_hash` (PHC or Werkzeug scrypt)
+/// must be non-empty; records with neither or both set fail closed.
+@derive(Eq)
+pub struct AuthUser {
+    pub username: str
+    pub password: str = ""
+    pub password_hash: str = ""
+    pub admin_access: bool = true
+    pub shop_access: bool = true
+    pub backup_access: bool = true
+}
+
+impl std.Show for AuthUser {
+    fn show(u: AuthUser, mut s: str) {
+        s.push("AuthUser { username: \"${u.username}\", admin_access: ${u.admin_access}, shop_access: ${u.shop_access}, backup_access: ${u.backup_access} }")
+    }
+}
+
+/// Constructs a plaintext-credential user with the given roles.
+pub fn AuthUser.plaintext(
+    username: str,
+    password: str,
+    roles: AuthRoles = .{ admin_access: true, shop_access: true, backup_access: true },
+) -> AuthUser {
+    AuthUser {
+        username: username.clone()
+        password: password.clone()
+        password_hash: ""
+        admin_access: roles.admin_access
+        shop_access: roles.shop_access
+        backup_access: roles.backup_access
+    }
+}
+
+/// Constructs a scrypt-hashed-credential user with the given roles.
+pub fn AuthUser.hashed(
+    username: str,
+    password_hash: str,
+    roles: AuthRoles = .{ admin_access: true, shop_access: true, backup_access: true },
+) -> AuthUser {
+    AuthUser {
+        username: username.clone()
+        password: ""
+        password_hash: password_hash.clone()
+        admin_access: roles.admin_access
+        shop_access: roles.shop_access
+        backup_access: roles.backup_access
+    }
+}
+
+/// Returns the role flags of `u`.
+pub fn AuthUser.roles(u: AuthUser) -> AuthRoles {
+    AuthRoles {
+        admin_access: u.admin_access
+        shop_access: u.shop_access
+        backup_access: u.backup_access
+    }
+}
+
+/// Whether `u` is permitted to perform `access`.
+pub fn AuthUser.has_access(u: AuthUser, access: Access) -> bool {
+    match access {
+        .Shop => u.shop_access || u.admin_access
+        .Backup => u.backup_access || u.admin_access
+        .Admin => u.admin_access
+    }
+}
+
+/// Validates that `u` has a legal username and exactly one well-formed credential.
+pub fn AuthUser.is_valid(u: AuthUser) -> bool {
+    if !is_valid_username(u.username) {
+        return false
+    }
+    let has_plain = !u.password.is_empty()
+    let has_hash = !u.password_hash.is_empty()
+    if has_plain && has_hash {
+        return false
+    }
+    if has_plain {
+        return !has_nul_byte(u.password)
+    }
+    if has_hash {
+        return is_valid_scrypt_hash(u.password_hash)
+    }
+    false
+}
+
+/// Pure shop authorization check (`Access.Shop`).
+///
+/// Allows anonymous shop access only when `cfg.public_shop` is true and auth configuration
+/// is valid. Otherwise requires valid HTTP Basic credentials for a user with shop or admin access.
+pub fn authorized(cfg: Config, authorization: str) -> bool {
+    check_access(cfg, authorization, .Shop)
+}
+
+/// Pure admin authorization check (`Access.Admin`).
+///
+/// Never allows unauthenticated admin access, even when `cfg.public_shop` is true or
+/// `cfg.users` is empty.
+pub fn is_admin(cfg: Config, authorization: str) -> bool {
+    check_access(cfg, authorization, .Admin)
+}
+
+/// Pure role-aware authorization check for `Shop`, `Backup`, or `Admin`.
+pub fn check_access(cfg: Config, authorization: str, access: Access) -> bool {
+    if cfg.auth_invalid {
+        return false
+    }
+    if access == .Shop && cfg.public_shop {
+        return true
+    }
+    let .Some(user) = authenticate_basic(cfg.users, authorization) else {
+        return false
+    }
+    user.has_access(access)
+}
+
+/// Authenticates an HTTP `Authorization` header value against `users`.
+///
+/// Duplicate usernames follow upstream last-wins semantics; if the winning record is
+/// malformed or empty, verification fails closed without falling back to earlier entries.
+pub fn authenticate_basic(users: Vec<AuthUser>, authorization: str) -> Option<AuthUser> {
+    let .Some(creds) = extract_basic_auth(authorization) else {
+        return .None
+    }
+    let username = creds.0
+    let password = creds.1
+    if !is_valid_username(username) || password.is_empty() || password.len() > MAX_AUTH_HEADER_BYTES {
+        return .None
+    }
+    let .Some(user) = find_last_user(users, username) else {
+        return .None
+    }
+    if verify_user_password(user, password) {
+        .Some(move user)
+    } else {
+        .None
+    }
+}
+
+/// Extracts `(username, password)` from an HTTP `Authorization: Basic ...` header value.
+pub fn extract_basic_auth(authorization: str) -> Option<(str, str)> {
+    if authorization.is_empty() || authorization.len() > MAX_AUTH_HEADER_BYTES {
+        return .None
+    }
+    if has_header_ctrl(authorization) {
+        return .None
+    }
+    let parts = split_ascii_ws(authorization)
+    if parts.len() != 2 {
+        return .None
+    }
+    let scheme = parts[0].clone()
+    let encoded = parts[1].clone()
+    if !std.text.eq_ignore_ascii_case(scheme, "basic") {
+        return .None
+    }
+    let raw_encoded = std.bytes.of_str(encoded)
+    let decoded = try {
+        std.enc.base64_decode_vec_with(raw_encoded.view_of(), std.enc.Base64.Standard, std.enc.Base64Mode.Strict)?
+    } catch {
+        std.Malformed { .. } => return .None
+    }
+    let credentials = try {
+        std.text.from_utf8(decoded)?
+    } catch {
+        std.Malformed { .. } => return .None
+    }
+    let pair = try {
+        std.text.split_once(credentials, ":")?
+    } catch {
+        NotFound { .. } => return .None
+    }
+    .Some((pair.before, pair.after))
+}
+
+/// Encodes `(username, password)` as an HTTP `Basic <base64>` header value.
+priv fn encode_basic_auth(username: str, password: str) -> str {
+    let raw = std.bytes.of_str("$username:$password")
+    let b64 = std.enc.base64_str(raw.view_of(), std.enc.Base64.Standard)
+    "Basic $b64"
+}
+
+/// Verifies `password` against `user`'s stored plaintext or scrypt credential.
+pub fn verify_user_password(user: AuthUser, password: str) -> bool {
+    if !is_valid_username(user.username) || password.is_empty() || password.len() > MAX_AUTH_HEADER_BYTES {
+        return false
+    }
+    if has_nul_byte(password) {
+        return false
+    }
+    let has_plain = !user.password.is_empty()
+    let has_hash = !user.password_hash.is_empty()
+    if has_plain && has_hash {
+        return false
+    }
+    if has_plain {
+        if has_nul_byte(user.password) {
+            return false
+        }
+        let given = std.bytes.of_str(password)
+        let known = std.bytes.of_str(user.password)
+        return std.crypto.ct_eq(given.view_of(), known.view_of())
+    }
+    if has_hash {
+        return verify_scrypt(password, user.password_hash)
+    }
+    false
+}
+
+/// Verifies `password` against a PHC (`$scrypt$...`) or Werkzeug (`scrypt:N:r:p$salt$hex`) hash.
+pub fn verify_scrypt(password: str, encoded: str) -> bool {
+    if password.is_empty() || password.len() > MAX_AUTH_HEADER_BYTES {
+        return false
+    }
+    if encoded.is_empty() || encoded.len() > MAX_SCRYPT_HASH_BYTES {
+        return false
+    }
+    verify_phc_scrypt(password, encoded) || verify_werkzeug_scrypt(password, encoded)
+}
+
+/// Checks whether `encoded` is a syntactically valid PHC or Werkzeug scrypt hash within safe bounds.
+pub fn is_valid_scrypt_hash(encoded: str) -> bool {
+    if encoded.is_empty() || encoded.len() > MAX_SCRYPT_HASH_BYTES {
+        return false
+    }
+    parse_phc_scrypt(encoded).is_some() || parse_werkzeug_scrypt(encoded).is_some()
+}
+
+/// Formats a deterministic PHC scrypt hash (`$scrypt$ln=...,r=...,p=...$<salt_b64>$<hash_b64>`).
+priv fn hash_scrypt_phc(
+    password: str,
+    salt: [u8],
+    params: std.crypto.ScryptParams,
+    out_len: u64 = 32,
+) -> str fails { std.crypto.ScryptError } {
+    let pw_bytes = std.bytes.of_str(password)
+    let derived = std.crypto.scrypt(pw_bytes.view_of(), salt, params, out_len)?
+    let salt_b64 = std.enc.base64_str(salt, std.enc.Base64.StandardNoPad)
+    let hash_b64 = std.enc.base64_str(derived.view_of(), std.enc.Base64.StandardNoPad)
+    let ln = params.log_n().to_u64()
+    let r = params.r().to_u64()
+    let p = params.p().to_u64()
+    "$$scrypt$$ln=$ln,r=$r,p=$p$$$salt_b64$$$hash_b64"
+}
+
+/// Formats a deterministic Werkzeug scrypt hash (`scrypt:<N>:<r>:<p>$<salt>$<hex>`).
+priv fn hash_scrypt_werkzeug(
+    password: str,
+    salt: str,
+    params: std.crypto.ScryptParams,
+    out_len: u64 = 64,
+) -> str fails { std.crypto.ScryptError } {
+    let pw_bytes = std.bytes.of_str(password)
+    let salt_bytes = std.bytes.of_str(salt)
+    let derived = std.crypto.scrypt(pw_bytes.view_of(), salt_bytes.view_of(), params, out_len)?
+    let digest_hex = std.enc.hex_str(derived.view_of())
+    let one: u64 = 1
+    let n: u64 = one << params.log_n().to_u64()
+    let r = params.r().to_u64()
+    let p = params.p().to_u64()
+    "scrypt:$n:$r:$p$$$salt$$$digest_hex"
+}
+
+/// Loads and validates users from a TOML auth file.
+///
+/// Fails with `std.sys.IoError` if the file is missing, unreadable, invalid UTF-8,
+/// malformed TOML, contains invalid credentials, or defines zero valid users.
+pub fn load_auth_file(path: str) -> Vec<AuthUser> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let raw = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.Malformed { .. } => fail std.sys.IoError { kind: .Invalid, path: path.clone() }
+        _ => ?
+    }
+    parse_auth_toml(path, raw)?
+}
+
+/// Pure parser for upstream-compatible `auth.toml` credentials.
+///
+/// Supports top-level `username`/`password` (or `password_hash`) and `[[users]]` tables
+/// with optional `admin_access`, `shop_access`, and `backup_access` booleans.
+pub fn parse_auth_toml(path: str, raw: str) -> Vec<AuthUser> fails { std.sys.IoError } {
+    let lines = split_lines_crlf(raw)
+    let top_user: Option<str> = .None
+    let top_pass: Option<str> = .None
+    let top_hash: Option<str> = .None
+    let top_admin: Option<bool> = .None
+    let top_shop: Option<bool> = .None
+    let top_backup: Option<bool> = .None
+
+    let in_users = false
+    let cur_user: Option<str> = .None
+    let cur_pass: Option<str> = .None
+    let cur_hash: Option<str> = .None
+    let cur_admin: bool = true
+    let cur_shop: bool = true
+    let cur_backup: bool = true
+
+    let raw_users: Vec<AuthUser> = []
+
+    let i: u64 = 0
+    while i < lines.len() {
+        let stripped = strip_toml_comment(lines[i]).trim()
+        if stripped.is_empty() {
+            i += 1
+            continue
+        }
+        if stripped.starts_with("[") {
+            if stripped == "[[users]]" {
+                if in_users {
+                    let built = build_auth_entry(
+                        path,
+                        cur_user,
+                        cur_pass,
+                        cur_hash,
+                        cur_admin,
+                        cur_shop,
+                        cur_backup,
+                        true,
+                    )?
+                    if built is .Some(u) {
+                        raw_users.push(move u)
+                    }
+                }
+                in_users = true
+                cur_user = .None
+                cur_pass = .None
+                cur_hash = .None
+                cur_admin = true
+                cur_shop = true
+                cur_backup = true
+                i += 1
+                continue
+            }
+            fail std.sys.IoError { kind: .Invalid, path: path.clone() }
+        }
+
+        let kv = parse_toml_kv_line(path, lines, i)?
+        let key = kv.0
+        let val = kv.1
+        i = kv.2
+
+        if !in_users {
+            match key {
+                "username" => {
+                    if top_user.is_some() {
+                        fail std.sys.IoError { kind: .Invalid, path: path.clone() }
+                    }
+                    top_user = .Some(expect_toml_str(path, val)?)
+                }
+                "password" => {
+                    if top_pass.is_some() {
+                        fail std.sys.IoError { kind: .Invalid, path: path.clone() }
+                    }
+                    top_pass = .Some(expect_toml_str(path, val)?)
+                }
+                "password_hash" => {
+                    if top_hash.is_some() {
+                        fail std.sys.IoError { kind: .Invalid, path: path.clone() }
+                    }
+                    top_hash = .Some(expect_toml_str(path, val)?)
+                }
+                "admin_access" => {
+                    if top_admin.is_some() {
+                        fail std.sys.IoError { kind: .Invalid, path: path.clone() }
+                    }
+                    top_admin = .Some(expect_toml_bool(path, val)?)
+                }
+                "shop_access" => {
+                    if top_shop.is_some() {
+                        fail std.sys.IoError { kind: .Invalid, path: path.clone() }
+                    }
+                    top_shop = .Some(expect_toml_bool(path, val)?)
+                }
+                "backup_access" => {
+                    if top_backup.is_some() {
+                        fail std.sys.IoError { kind: .Invalid, path: path.clone() }
+                    }
+                    top_backup = .Some(expect_toml_bool(path, val)?)
+                }
+                _ => fail std.sys.IoError { kind: .Invalid, path: path.clone() }
+            }
+        } else {
+            match key {
+                "username" => {
+                    if cur_user.is_some() {
+                        fail std.sys.IoError { kind: .Invalid, path: path.clone() }
+                    }
+                    cur_user = .Some(expect_toml_str(path, val)?)
+                }
+                "password" => {
+                    if cur_pass.is_some() {
+                        fail std.sys.IoError { kind: .Invalid, path: path.clone() }
+                    }
+                    cur_pass = .Some(expect_toml_str(path, val)?)
+                }
+                "password_hash" => {
+                    if cur_hash.is_some() {
+                        fail std.sys.IoError { kind: .Invalid, path: path.clone() }
+                    }
+                    cur_hash = .Some(expect_toml_str(path, val)?)
+                }
+                "admin_access" => cur_admin = expect_toml_bool(path, val)?
+                "shop_access" => cur_shop = expect_toml_bool(path, val)?
+                "backup_access" => cur_backup = expect_toml_bool(path, val)?
+                _ => fail std.sys.IoError { kind: .Invalid, path: path.clone() }
+            }
+        }
+    }
+
+    if in_users {
+        let built = build_auth_entry(
+            path,
+            cur_user,
+            cur_pass,
+            cur_hash,
+            cur_admin,
+            cur_shop,
+            cur_backup,
+            true,
+        )?
+        if built is .Some(u) {
+            raw_users.push(move u)
+        }
+    }
+
+    let ordered: Vec<AuthUser> = []
+    let has_any_top = top_user.is_some() || top_pass.is_some() || top_hash.is_some() || top_admin.is_some() || top_shop.is_some() || top_backup.is_some()
+    if has_any_top {
+        let built_top = build_auth_entry(
+            path,
+            top_user,
+            top_pass,
+            top_hash,
+            top_admin ?? true,
+            top_shop ?? true,
+            top_backup ?? true,
+            false,
+        )?
+        if built_top is .Some(u) {
+            ordered.push(move u)
+        }
+    }
+    for u in move raw_users {
+        ordered.push(move u)
+    }
+
+    let normalized = deduplicate_users(ordered)
+    if normalized.is_empty() {
+        fail std.sys.IoError { kind: .Invalid, path: path.clone() }
+    }
+    normalized
+}
+
+priv fn build_auth_entry(
+    path: str,
+    user_opt: Option<str>,
+    pass_opt: Option<str>,
+    hash_opt: Option<str>,
+    admin_access: bool,
+    shop_access: bool,
+    backup_access: bool,
+    require_fields: bool,
+) -> Option<AuthUser> fails { std.sys.IoError } {
+    if pass_opt.is_some() && hash_opt.is_some() {
+        fail std.sys.IoError { kind: .Invalid, path: path.clone() }
+    }
+    let has_cred = pass_opt.is_some() || hash_opt.is_some()
+    if require_fields {
+        if user_opt.is_none() || !has_cred {
+            fail std.sys.IoError { kind: .Invalid, path: path.clone() }
+        }
+    } else {
+        // Top-level: partial username without password/hash (or vice versa) fails closed.
+        if user_opt.is_some() != has_cred {
+            fail std.sys.IoError { kind: .Invalid, path: path.clone() }
+        }
+    }
+    let .Some(raw_user) = user_opt else {
+        return .None
+    }
+    let username = raw_user.trim()
+    if hash_opt is .Some(raw_hash) {
+        let hash = raw_hash.trim()
+        if !is_valid_username(username) || !is_valid_scrypt_hash(hash) {
+            fail std.sys.IoError { kind: .Invalid, path: path.clone() }
+        }
+        return .Some(AuthUser {
+            username
+            password: ""
+            password_hash: hash
+            admin_access
+            shop_access
+            backup_access
+        })
+    }
+    let .Some(raw_pass) = pass_opt else {
+        fail std.sys.IoError { kind: .Invalid, path: path.clone() }
+    }
+    let password = raw_pass.trim()
+    if username.is_empty() && password.is_empty() {
+        return .None
+    }
+    if !is_valid_username(username) || password.is_empty() || has_nul_byte(password) {
+        fail std.sys.IoError { kind: .Invalid, path: path.clone() }
+    }
+    .Some(AuthUser {
+        username
+        password
+        password_hash: ""
+        admin_access
+        shop_access
+        backup_access
+    })
+}
+
+priv fn deduplicate_users(users: Vec<AuthUser>) -> Vec<AuthUser> {
+    let out: Vec<AuthUser> = []
+    for u in users {
+        upsert_user(mut out, u.clone())
+    }
+    out.sort_by { (a: AuthUser, b: AuthUser) -> Ordering => cmp_str(a.username, b.username) }
+    out
+}
+
+priv fn upsert_user(mut users: Vec<AuthUser>, move user: AuthUser) {
+    let i: u64 = 0
+    while i < users.len() {
+        if users[i].username == user.username {
+            users[i] = move user
+            return
+        }
+        i += 1
+    }
+    users.push(move user)
+}
+
+priv fn has_any_admin(users: Vec<AuthUser>) -> bool {
+    for u in users {
+        if u.admin_access && u.is_valid() {
+            return true
+        }
+    }
+    false
+}
+
+priv fn find_last_user(users: Vec<AuthUser>, username: str) -> Option<AuthUser> {
+    let i = users.len()
+    while i > 0 {
+        i -= 1
+        if users[i].username == username {
+            return .Some(users[i].clone())
+        }
+    }
+    .None
+}
+
+priv fn is_valid_username(username: str) -> bool {
+    if username.is_empty() || username.len() > MAX_AUTH_HEADER_BYTES {
+        return false
+    }
+    let i: u64 = 0
+    while i < username.len() {
+        let b = username.byte(i)
+        if b == ':' || b == 0 || b == '\r' || b == '\n' {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn has_nul_byte(s: str) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == 0 {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn has_header_ctrl(s: str) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '\r' || b == '\n' || b == 0 {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn split_ascii_ws(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    let n = s.len()
+    while i < n {
+        while i < n && is_ascii_ws(s.byte(i)) {
+            i += 1
+        }
+        let start = i
+        while i < n && !is_ascii_ws(s.byte(i)) {
+            i += 1
+        }
+        if i > start {
+            out.push(s[start..i].clone())
+        }
+    }
+    out
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+priv struct ParsedPhcScrypt {
+    params: std.crypto.ScryptParams
+    salt: Vec<u8>
+    expected: Vec<u8>
+}
+
+priv fn parse_phc_scrypt(encoded: str) -> Option<ParsedPhcScrypt> {
+    if !encoded.starts_with("$$scrypt$$") {
+        return .None
+    }
+    let parts = encoded.split("$$")
+    if parts.len() != 5 {
+        return .None
+    }
+    if !parts[0].is_empty() || parts[1] != "scrypt" {
+        return .None
+    }
+    let param_items = parts[2].split(",")
+    if param_items.len() != 3 {
+        return .None
+    }
+    let ln_opt: Option<u8> = .None
+    let r_opt: Option<u32> = .None
+    let p_opt: Option<u32> = .None
+    for item in param_items {
+        let kv = try {
+            std.text.split_once(item, "=")?
+        } catch {
+            NotFound { .. } => return .None
+        }
+        let v = parse_strict_u64(kv.after)
+        let .Some(num) = v else {
+            return .None
+        }
+        match kv.before {
+            "ln" => {
+                if ln_opt.is_some() || num > 255 {
+                    return .None
+                }
+                ln_opt = .Some(num.to_u8())
+            }
+            "r" => {
+                if r_opt.is_some() || num > 4294967295 {
+                    return .None
+                }
+                r_opt = .Some(num.to_u32())
+            }
+            "p" => {
+                if p_opt.is_some() || num > 4294967295 {
+                    return .None
+                }
+                p_opt = .Some(num.to_u32())
+            }
+            _ => return .None
+        }
+    }
+    let .Some(ln) = ln_opt else { return .None }
+    let .Some(r) = r_opt else { return .None }
+    let .Some(p) = p_opt else { return .None }
+    let params = try {
+        std.crypto.ScryptParams.new(ln, r, p)?
+    } catch {
+        std.crypto.ScryptError.InvalidLogN
+        | std.crypto.ScryptError.InvalidBlockSize
+        | std.crypto.ScryptError.InvalidParallelism
+        | std.crypto.ScryptError.MemoryLimitExceeded
+        | std.crypto.ScryptError.EmptyOutput
+        | std.crypto.ScryptError.OutputTooLong => return .None
+    }
+    let salt_raw = std.bytes.of_str(parts[3])
+    let salt = try {
+        std.enc.base64_decode_vec_with(salt_raw.view_of(), std.enc.Base64.StandardNoPad, std.enc.Base64Mode.Strict)?
+    } catch {
+        std.Malformed { .. } => return .None
+    }
+    let hash_raw = std.bytes.of_str(parts[4])
+    let expected = try {
+        std.enc.base64_decode_vec_with(hash_raw.view_of(), std.enc.Base64.StandardNoPad, std.enc.Base64Mode.Strict)?
+    } catch {
+        std.Malformed { .. } => return .None
+    }
+    if expected.is_empty() || expected.len() > MAX_SCRYPT_OUT_LEN {
+        return .None
+    }
+    .Some(ParsedPhcScrypt { params, salt, expected })
+}
+
+priv fn verify_phc_scrypt(password: str, encoded: str) -> bool {
+    let .Some(parsed) = parse_phc_scrypt(encoded) else {
+        return false
+    }
+    let pw_bytes = std.bytes.of_str(password)
+    let derived = try {
+        std.crypto.scrypt(pw_bytes.view_of(), parsed.salt.view_of(), parsed.params, parsed.expected.len())?
+    } catch {
+        std.crypto.ScryptError.InvalidLogN
+        | std.crypto.ScryptError.InvalidBlockSize
+        | std.crypto.ScryptError.InvalidParallelism
+        | std.crypto.ScryptError.MemoryLimitExceeded
+        | std.crypto.ScryptError.EmptyOutput
+        | std.crypto.ScryptError.OutputTooLong => return false
+    }
+    std.crypto.ct_eq(derived.view_of(), parsed.expected.view_of())
+}
+
+priv struct ParsedWerkzeugScrypt {
+    params: std.crypto.ScryptParams
+    salt: str
+    expected_hex: str
+    out_len: u64
+}
+
+priv fn parse_werkzeug_scrypt(encoded: str) -> Option<ParsedWerkzeugScrypt> {
+    let parts = encoded.split("$$")
+    if parts.len() != 3 {
+        return .None
+    }
+    let method = parts[0].clone()
+    let salt = parts[1].clone()
+    let expected_hex = parts[2].clone()
+    if salt.is_empty() || expected_hex.is_empty() || (expected_hex.len() % 2) != 0 {
+        return .None
+    }
+    let out_len = expected_hex.len() / 2
+    if out_len == 0 || out_len > MAX_SCRYPT_OUT_LEN {
+        return .None
+    }
+    if !std.enc.is_lower_hex(expected_hex) {
+        return .None
+    }
+    let mp = method.split(":")
+    if mp.len() != 4 || mp[0] != "scrypt" {
+        return .None
+    }
+    let .Some(n) = parse_strict_u64(mp[1]) else { return .None }
+    let .Some(r) = parse_strict_u64(mp[2]) else { return .None }
+    let .Some(p) = parse_strict_u64(mp[3]) else { return .None }
+    if n < 2 || (n & (n - 1)) != 0 || r > 4294967295 || p > 4294967295 {
+        return .None
+    }
+    let log_n = ilog2_pow2(n)
+    let params = try {
+        std.crypto.ScryptParams.new(log_n, r.to_u32(), p.to_u32())?
+    } catch {
+        std.crypto.ScryptError.InvalidLogN
+        | std.crypto.ScryptError.InvalidBlockSize
+        | std.crypto.ScryptError.InvalidParallelism
+        | std.crypto.ScryptError.MemoryLimitExceeded
+        | std.crypto.ScryptError.EmptyOutput
+        | std.crypto.ScryptError.OutputTooLong => return .None
+    }
+    .Some(ParsedWerkzeugScrypt { params, salt, expected_hex, out_len })
+}
+
+priv fn verify_werkzeug_scrypt(password: str, encoded: str) -> bool {
+    let .Some(parsed) = parse_werkzeug_scrypt(encoded) else {
+        return false
+    }
+    let pw_bytes = std.bytes.of_str(password)
+    let salt_bytes = std.bytes.of_str(parsed.salt)
+    let derived = try {
+        std.crypto.scrypt(pw_bytes.view_of(), salt_bytes.view_of(), parsed.params, parsed.out_len)?
+    } catch {
+        std.crypto.ScryptError.InvalidLogN
+        | std.crypto.ScryptError.InvalidBlockSize
+        | std.crypto.ScryptError.InvalidParallelism
+        | std.crypto.ScryptError.MemoryLimitExceeded
+        | std.crypto.ScryptError.EmptyOutput
+        | std.crypto.ScryptError.OutputTooLong => return false
+    }
+    let actual_hex = std.enc.hex_str(derived.view_of())
+    let actual_bytes = std.bytes.of_str(actual_hex)
+    let expected_bytes = std.bytes.of_str(parsed.expected_hex)
+    std.crypto.ct_eq(actual_bytes.view_of(), expected_bytes.view_of())
+}
+
+priv fn ilog2_pow2(n: u64) -> u8 {
+    let k: u8 = 0
+    let v = n
+    while v > 1 {
+        v = v >> 1
+        k += 1
+    }
+    k
+}
+
+priv fn parse_strict_u64(s: str) -> Option<u64> {
+    if s.is_empty() {
+        return .None
+    }
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' {
+            return .None
+        }
+        i += 1
+    }
+    try {
+        .Some(std.num.parse_u64(s)?)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None
+    }
+}
+
+priv fn cmp_str(a: str, b: str) -> Ordering {
+    let ab = std.bytes.of_str(a)
+    let bb = std.bytes.of_str(b)
+    std.bytes.cmp(ab.view_of(), bb.view_of())
+}

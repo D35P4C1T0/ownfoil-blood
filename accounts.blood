@@ -1,0 +1,206 @@
+namespace ownfoil
+
+@derive(std.Json)
+priv struct LocalUser {
+    priv id: u64,
+    priv user: str,
+    priv password_hash: str,
+    priv admin_access: bool,
+    priv shop_access: bool,
+    priv backup_access: bool,
+}
+
+priv struct Session {
+    priv token: str,
+    priv username: str,
+    priv created: u64,
+}
+
+priv struct Accounts {
+    priv path: str,
+    priv local: Vec<LocalUser>,
+    priv sessions: Vec<Session> = [],
+    priv bootstrap: bool,
+}
+
+priv fn accounts(cfg: Config) -> Accounts needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.path.join(cfg.data_dir, "blood-users.json")
+    let local: Vec<LocalUser> = if std.sys.Fs.exists(path)? {
+        std.json.decode<Vec<LocalUser>>(read_state(path)?) ?? fail std.sys.io(.Invalid, path)
+    } else { [] }
+    let bootstrap = cfg.users.is_empty() && local.is_empty() && !std.sys.Fs.exists(cfg.db_path)?
+    Accounts { path, local, bootstrap }
+}
+
+priv fn user_by_name(cfg: Config, a: Accounts, name: str) -> Option<AuthUser> {
+    if find_last_user(cfg.users, name) is .Some(u) { return .Some(u) }
+    for u in a.local {
+        if u.user == name {
+            return .Some(AuthUser.hashed(name, u.password_hash, AuthRoles {
+                admin_access: u.admin_access, shop_access: u.shop_access, backup_access: u.backup_access
+            }))
+        }
+    }
+    .None
+}
+
+priv fn session_cookie(req: http.Request) -> str {
+    let cookies = req.header("cookie") ?? ""
+    for field in cookies.split(";") {
+        let pair = field.trim()
+        if pair.starts_with("ownfoil_session=") { return pair[16..pair.len()].clone() }
+    }
+    ""
+}
+
+priv fn session_user(cfg: Config, a: Accounts, req: http.Request) -> Option<AuthUser> needs { std.sys.Clock } {
+    let token = session_cookie(req)
+    if token.is_empty() { return .None }
+    let now = std.sys.Clock.now()
+    for s in a.sessions {
+        if now >= s.created && now - s.created < 86_400_000_000_000 && std.crypto.ct_eq(token, s.token) {
+            return user_by_name(cfg, a, s.username)
+        }
+    }
+    .None
+}
+
+priv fn allowed(cfg: Config, a: Accounts, req: http.Request, access: Access) -> bool needs { std.sys.Clock } {
+    if cfg.auth_invalid { return false }
+    if access == .Shop && cfg.public_shop { return true }
+    if session_user(cfg, a, req) is .Some(u) { return u.has_access(access) }
+    let auth = req.header("authorization") ?? ""
+    if a.local.is_empty() { return check_access(cfg, auth, access) }
+    let .Some(pair) = extract_basic_auth(auth) else { return false }
+    let .Some(u) = user_by_name(cfg, a, pair.0) else { return false }
+    u.has_access(access) && verify_user_password(u, pair.1)
+}
+
+priv fn same_origin(req: http.Request) -> bool {
+    let .Some(origin) = req.header("origin") else { return true }
+    let .Some(host) = req.header("host") else { return false }
+    !host.is_empty() && (std.text.eq_ignore_ascii_case(origin, "https://$host") || std.text.eq_ignore_ascii_case(origin, "http://$host"))
+}
+
+priv fn redirect(path: str) -> http.Response {
+    http.Response.empty(303).with_header("Location", path).with_header("Cache-Control", "no-store")
+}
+
+priv fn login(cfg: Config, mut a: Accounts, req: http.Request) -> http.Response needs { std.sys.Clock, std.sys.Random } {
+    if !same_origin(req) { return http.Response.empty(403) }
+    let form = std.text.from_utf8_slice(req.body_bytes()) ?? ""
+    let name = parse_query_param(form, "username") ?? parse_query_param(form, "user") ?? ""
+    let password = parse_query_param(form, "password") ?? ""
+    let .Some(u) = user_by_name(cfg, a, name) else { return redirect("/admin/login?error=1") }
+    if !verify_user_password(u, password) { return redirect("/admin/login?error=1") }
+    let uuid = std.Uuid.v4() ?? return http.Response.empty(500)
+    let token = uuid.text()
+    let now = std.sys.Clock.now()
+    if a.sessions.len() >= 4096 { let _ = a.sessions.remove(0) ?? return http.Response.empty(500) }
+    a.sessions.push(Session { token: token.clone(), username: name, created: now })
+    let cookie = "ownfoil_session=$token; Path=/; HttpOnly; SameSite=Lax"
+    if !cfg.insecure_admin_cookie { cookie.push("; Secure") }
+    if !(parse_query_param(form, "remember") ?? "").is_empty() { cookie.push("; Max-Age=86400") }
+    redirect(if u.admin_access { "/admin" } else { "/setup" }).with_header("Set-Cookie", cookie)
+}
+
+priv fn logout(mut a: Accounts, req: http.Request) -> http.Response {
+    let token = session_cookie(req)
+    a.sessions = a.sessions.filter { s => s.token != token }
+    redirect("/login").with_header("Set-Cookie", "ownfoil_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0")
+}
+
+@derive(std.Json)
+priv struct Signup {
+    priv user: str,
+    priv password: str,
+    priv admin_access: bool,
+    priv shop_access: Option<bool>,
+    priv backup_access: Option<bool>,
+}
+
+priv fn signup(cfg: Config, mut a: Accounts, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    if !a.bootstrap && !allowed(cfg, a, req, .Admin) { return challenge() }
+    if !same_origin(req) || !(req.header("content-type") ?? "").starts_with("application/json") {
+        return http.Response.empty(403)
+    }
+    let data = req.json<Signup>() ?? return http.Response.empty(400)
+    if a.bootstrap && !data.admin_access { return json(r#"{"success":false,"error":"The first account must be an administrator"}"#) }
+    if !is_valid_username(data.user) || has_header_ctrl(data.user) || data.password.is_empty() || has_header_ctrl(data.password) {
+        return json(r#"{"success":false,"error":"Invalid username or password"}"#)
+    }
+    for ch in ["@", "&", "/", "?", "#", "="] {
+        if data.password.contains(ch) { return json(r#"{"success":false,"error":"Password contains a reserved character"}"#) }
+    }
+    if user_by_name(cfg, a, data.user).is_some() { return json(r#"{"success":false,"error":"Username already exists"}"#) }
+    let salt = std.Uuid.v4() ?? return http.Response.empty(500)
+    let params = std.crypto.ScryptParams.new(15, 8, 1) ?? return http.Response.empty(500)
+    let hash = hash_scrypt_phc(data.password, salt.text(), params) ?? return http.Response.empty(500)
+    let users = a.local.clone()
+    let id: u64 = 1
+    for u in users { id = std.num.max(id, u.id + 1) }
+    users.push(LocalUser {
+        id, user: data.user.clone(), password_hash: hash, admin_access: data.admin_access,
+        shop_access: data.admin_access || (data.shop_access ?? false),
+        backup_access: data.admin_access || (data.backup_access ?? false)
+    })
+    std.sys.Fs.write_atomic(a.path, std.json.encode(users)) ?? return http.Response.empty(500)
+    a.local = move users
+    a.bootstrap = false
+    json(r#"{"success":true}"#)
+}
+
+@derive(std.Json)
+priv struct UserInfo {
+    priv id: u64,
+    priv user: str,
+    priv admin_access: bool,
+    priv shop_access: bool,
+    priv backup_access: bool,
+}
+
+priv fn user_list(cfg: Config, a: Accounts) -> http.Response {
+    let list: Vec<UserInfo> = []
+    for u in a.local {
+        if find_last_user(cfg.users, u.user).is_some() { continue }
+        list.push(UserInfo { id: u.id, user: u.user.clone(), admin_access: u.admin_access,
+            shop_access: u.shop_access, backup_access: u.backup_access })
+    }
+    // Reserve a separate range for externally managed accounts.
+    for i in 0..cfg.users.len() {
+        let u = cfg.users[i]
+        list.push(UserInfo { id: 4_294_967_296 + i, user: u.username.clone(), admin_access: u.admin_access,
+            shop_access: u.shop_access, backup_access: u.backup_access })
+    }
+    json(std.json.encode(list))
+}
+
+@derive(std.Json)
+priv struct DeleteUser { priv user_id: u64 }
+
+priv fn delete_user(cfg: Config, mut a: Accounts, req: http.Request) -> http.Response needs { std.sys.Fs } {
+    let body = req.json<DeleteUser>() ?? return http.Response.empty(400)
+    let users = a.local.filter { u => u.id != body.user_id }
+    let admin = has_any_admin(cfg.users)
+    for u in users {
+        if u.admin_access && find_last_user(cfg.users, u.user).is_none() { admin = true }
+    }
+    if !admin || users.len() == a.local.len() { return json(r#"{"success":false}"#) }
+    std.sys.Fs.write_atomic(a.path, std.json.encode(users)) ?? return http.Response.empty(500)
+    for u in a.local {
+        if u.id == body.user_id { a.sessions = a.sessions.filter { s => s.username != u.user } }
+    }
+    a.local = move users
+    json(r#"{"success":true}"#)
+}
+
+priv fn admin_api(cfg: Config, mut a: Accounts, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+    if !allowed(cfg, a, req, .Admin) { return challenge() }
+    if !same_origin(req) { return http.Response.empty(403) }
+    match req.route_id {
+        36 => user_list(cfg, a)
+        37 => delete_user(cfg, mut a, req)
+        38 => json("{\"success\":true,\"errors\":[],\"paths\":${std.json.encode(cfg.roots)},\"watcher\":false}")
+        _ => http.Response.empty(404)
+    }
+}

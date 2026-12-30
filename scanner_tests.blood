@@ -1,0 +1,268 @@
+namespace ownfoil
+
+test "supported_extensions_match_upstream" {
+    assert is_supported_content("game.nsp")
+    assert is_supported_content("game.xci")
+    assert is_supported_content("game.nsz")
+    assert is_supported_content("game.xcz")
+    assert is_supported_content("GAME.NSP")
+    assert is_supported_content("dir/Sub/Game.XcI")
+    assert is_supported_content("Game.NsZ")
+    assert is_supported_content("Game.XCZ")
+
+    assert !is_supported_content("game.zip")
+    assert !is_supported_content("game.nsp.bak")
+    assert !is_supported_content("nsp")
+    assert !is_supported_content(".nsp")
+    assert !is_supported_content("readme.txt")
+    assert !is_supported_content("")
+}
+
+test "scan_detects_dlc_and_nested_directories_in_memfs" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/lib/Some Game/DLC")?
+        std.sys.Fs.write(
+            "/lib/Some Game/DLC/my_dlc_[0100ABCD12341001][v0].nsp",
+            std.bytes.of_str("dummy"),
+        )?
+        std.sys.Fs.write("/lib/Some Game/notes.txt", std.bytes.of_str("ignore me"))?
+
+        let games = scan(["/lib"])?
+        assert games.len() == 1
+        let g = games[0]
+        assert g.id == 1
+        assert g.root == "/lib"
+        assert g.relative_path == "Some Game/DLC/my_dlc_[0100ABCD12341001][v0].nsp"
+        assert g.name == "my_dlc_[0100ABCD12341001][v0].nsp"
+        assert g.size == 5
+        assert g.title_id == Option.Some("0100ABCD12341001")
+        assert g.version == Option.Some(0u64)
+        assert g.kind == "dlc"
+    }
+}
+
+test "scan_parses_metadata_from_parent_dir_with_filename_precedence" {
+    provide { std.sys.MemFs } {
+        // Title ID and version only in parent directory path.
+        std.sys.Fs.make_dir_all("/lib/Game_[0100ABCD12340000] v65536/content")?
+        std.sys.Fs.write(
+            "/lib/Game_[0100ABCD12340000] v65536/content/file.nsp",
+            std.bytes.of_str("12345678"),
+        )?
+
+        // Filename metadata overrides parent directory metadata.
+        std.sys.Fs.make_dir_all("/lib/Parent_[0100111122220000][v0]")?
+        std.sys.Fs.write(
+            "/lib/Parent_[0100111122220000][v0]/Update_[0100111122220800][v131072].nsz",
+            std.bytes.of_str("abc"),
+        )?
+
+        let games = scan(["/lib"])?
+        assert games.len() == 2
+
+        assert games[0].title_id == Option.Some("0100111122220800")
+        assert games[0].version == Option.Some(131072u64)
+        assert games[0].kind == "update"
+        assert games[0].size == 3
+
+        assert games[1].title_id == Option.Some("0100ABCD12340000")
+        assert games[1].version == Option.Some(65536u64)
+        assert games[1].kind == "base"
+        assert games[1].size == 8
+    }
+}
+
+test "scan_skips_symlinks_and_cycles_in_memfs" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/lib/real")?
+        std.sys.Fs.make_dir_all("/outside")?
+        std.sys.Fs.write("/lib/real/base_[0100AAAA00000000][v0].xci", std.bytes.of_str("real"))?
+        std.sys.Fs.write("/outside/secret_[0100BBBB00000000][v0].nsp", std.bytes.of_str("outside"))?
+
+        // Symlinked file, symlinked directory, cyclic symlink, and dangling symlink.
+        std.sys.Fs.symlink("/outside/secret_[0100BBBB00000000][v0].nsp", "/lib/link_file.nsp")?
+        std.sys.Fs.symlink("/outside", "/lib/link_dir")?
+        std.sys.Fs.symlink("/lib", "/lib/real/loop")?
+        std.sys.Fs.symlink("/does/not/exist.nsp", "/lib/dangling.nsp")?
+        // Symlinked root itself must also be skipped.
+        std.sys.Fs.symlink("/outside", "/link_root")?
+
+        let games = scan(["/lib", "/link_root"])?
+        assert games.len() == 1
+        assert games[0].name == "base_[0100AAAA00000000][v0].xci"
+        assert games[0].title_id == Option.Some("0100AAAA00000000")
+        assert games[0].kind == "base"
+    }
+}
+
+test "scan_is_deterministic_across_root_order_and_deduplicates_roots" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/root_a/sub")?
+        std.sys.Fs.make_dir_all("/root_b")?
+        std.sys.Fs.write("/root_a/sub/z_[0100AAAA00000800][v65536].nsp", std.bytes.of_str("uu"))?
+        std.sys.Fs.write("/root_b/a_[0100AAAA00000000][v0].xcz", std.bytes.of_str("bbbb"))?
+        std.sys.Fs.write("/root_b/unknown.nsz", std.bytes.of_str("x"))?
+
+        let first = scan(["/root_a", "/root_b", "/root_a/"])?
+        let second = scan(["/root_b", "/root_a"])?
+
+        assert first == second
+        assert first.len() == 3
+        assert first[0].id == 1
+        assert first[0].title_id == .None
+        assert first[0].kind == "unknown"
+        assert first[1].id == 2
+        assert first[1].title_id == Option.Some("0100AAAA00000000")
+        assert first[1].kind == "base"
+        assert first[2].id == 3
+        assert first[2].title_id == Option.Some("0100AAAA00000800")
+        assert first[2].kind == "update"
+    }
+}
+
+test "scan_skips_missing_roots_while_scan_library_reports_not_found" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/present")?
+        std.sys.Fs.write("/present/demo_[0100CCCC00000000][v0].nsp", std.bytes.of_str("hi"))?
+
+        let games = scan(["/missing_root", "/present"])?
+        assert games.len() == 1
+        assert games[0].name == "demo_[0100CCCC00000000][v0].nsp"
+
+        let missing_res = try scan_library("/missing_root")
+        assert missing_res.is_err()
+        let is_not_found = match missing_res {
+            .Err(std.sys.IoError { kind: .NotFound, .. }) => true
+            _ => false
+        }
+        assert is_not_found
+
+        // Passing a regular file as a root fails with NotDir.
+        let not_dir = try scan(["/present/demo_[0100CCCC00000000][v0].nsp"])
+        let is_not_dir = match not_dir {
+            .Err(std.sys.IoError { kind: .NotDir, .. }) => true
+            _ => false
+        }
+        assert is_not_dir
+    }
+}
+
+test "scan_real_tempdir_with_symlinks_and_catalog_integration" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ownfoil_scan_")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let lib = tmp.join("lib")?
+        let nested = std.path.join(lib, "Switch/Updates")
+        let outside = tmp.join("outside")?
+        std.sys.Fs.make_dir_all(nested)?
+        std.sys.Fs.make_dir_all(outside)?
+
+        std.sys.Fs.write(
+            std.path.join(lib, "Base [0100DEF012340000][v0].nsp"),
+            std.bytes.of_str("base-bytes"),
+        )?
+        std.sys.Fs.write(
+            std.path.join(nested, "Patch [0100DEF012340800][v65536].nsz"),
+            std.bytes.of_str("patch"),
+        )?
+        std.sys.Fs.write(
+            std.path.join(lib, "ignored.zip"),
+            std.bytes.of_str("nope"),
+        )?
+        std.sys.Fs.write(
+            std.path.join(outside, "Outside [0100EEEE00000000][v0].xci"),
+            std.bytes.of_str("secret"),
+        )?
+
+        // Real OS symlinks: file symlink, dir symlink, and cyclic symlink.
+        std.sys.Fs.symlink(
+            std.path.join(outside, "Outside [0100EEEE00000000][v0].xci"),
+            std.path.join(lib, "symlink_file.xci"),
+        )?
+        std.sys.Fs.symlink(outside, std.path.join(lib, "symlink_dir"))?
+        std.sys.Fs.symlink(lib, std.path.join(nested, "cycle"))?
+
+        let games1 = scan([lib.clone()])?
+        let games2 = scan([lib.clone()])?
+        assert games1 == games2
+        assert games1.len() == 2
+
+        assert games1[0].id == 1
+        assert games1[0].name == "Base [0100DEF012340000][v0].nsp"
+        assert games1[0].relative_path == "Base [0100DEF012340000][v0].nsp"
+        assert games1[0].size == 10
+        assert games1[0].title_id == Option.Some("0100DEF012340000")
+        assert games1[0].version == Option.Some(0u64)
+        assert games1[0].kind == "base"
+
+        assert games1[1].id == 2
+        assert games1[1].name == "Patch [0100DEF012340800][v65536].nsz"
+        assert games1[1].relative_path == "Switch/Updates/Patch [0100DEF012340800][v65536].nsz"
+        assert games1[1].size == 5
+        assert games1[1].title_id == Option.Some("0100DEF012340800")
+        assert games1[1].version == Option.Some(65536u64)
+        assert games1[1].kind == "update"
+
+        let cat = Catalog.from_files(move games1)
+        let .Some(group) = cat.versions_by_base_title("0100DEF012340000") else {
+            assert false
+            return
+        }
+        assert group.files.len() == 2
+    }
+}
+
+priv layer DenySubdirFs: std.sys.Fs needs { std.sys.Fs } {
+    fn list(dir: str) -> Vec<std.sys.DirEntry> fails { std.sys.IoError } {
+        if dir == "/lib/restricted" {
+            fail std.sys.io(std.sys.IoKind.Denied, dir)
+        }
+        std.sys.Fs.list(dir)?
+    }
+    ..
+}
+
+test "scan_propagates_io_error_on_unreadable_nested_directory" {
+    provide { std.sys.MemFs, DenySubdirFs } {
+        std.sys.Fs.make_dir_all("/lib/restricted")?
+        std.sys.Fs.write("/lib/ok_[0100AAAA00000000][v0].nsp", std.bytes.of_str("ok"))?
+        std.sys.Fs.write("/lib/restricted/hidden.nsp", std.bytes.of_str("nope"))?
+
+        let res = try scan(["/lib"])
+        let is_denied = match res {
+            .Err(std.sys.IoError { kind: .Denied, path }) => path == "/lib/restricted"
+            _ => false
+        }
+        assert is_denied
+    }
+}
+
+test "scan_empty_roots_trailing_slashes_and_tiebreakers" {
+    provide { std.sys.MemFs } {
+        assert scan([])?.len() == 0
+        assert scan([""])?.len() == 0
+
+        std.sys.Fs.make_dir_all("/r1/b")?
+        std.sys.Fs.make_dir_all("/r1/a")?
+        std.sys.Fs.make_dir_all("/r2/a")?
+        std.sys.Fs.write("/r1/b/same.nsp", std.bytes.of_str("1"))?
+        std.sys.Fs.write("/r1/a/same.nsp", std.bytes.of_str("1"))?
+        std.sys.Fs.write("/r2/a/same.nsp", std.bytes.of_str("1"))?
+
+        let games = scan(["/r2/", "/r1/"])?
+        assert games.len() == 3
+        assert games[0].root == "/r1/"
+        assert games[0].relative_path == "a/same.nsp"
+        assert games[0].full_path() == "/r1/a/same.nsp"
+        assert games[0].id == 1
+
+        assert games[1].root == "/r2/"
+        assert games[1].relative_path == "a/same.nsp"
+        assert games[1].id == 2
+
+        assert games[2].root == "/r1/"
+        assert games[2].relative_path == "b/same.nsp"
+        assert games[2].id == 3
+    }
+}

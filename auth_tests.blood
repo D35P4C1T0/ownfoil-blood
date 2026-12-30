@@ -1,0 +1,287 @@
+namespace ownfoil
+
+test "extract_basic_auth parses valid headers case-insensitively" {
+    let hdr = encode_basic_auth("alice", "s3cr3t:with:colons")
+    let parsed = extract_basic_auth(hdr)
+    assert parsed == .Some(("alice", "s3cr3t:with:colons"))
+
+    let b64 = hdr[6..hdr.len()]
+    let lower = "basic $b64"
+    assert extract_basic_auth(lower) == .Some(("alice", "s3cr3t:with:colons"))
+
+    let tabbed = "  BaSiC\t\t$b64  "
+    assert extract_basic_auth(tabbed) == .Some(("alice", "s3cr3t:with:colons"))
+}
+
+test "extract_basic_auth rejects malformed headers" {
+    assert extract_basic_auth("") == .None
+    assert extract_basic_auth("Basic") == .None
+    assert extract_basic_auth("Basic ") == .None
+    assert extract_basic_auth("Bearer abcdef") == .None
+    assert extract_basic_auth("Basic YWxpY2U6cHc= extra") == .None
+    assert extract_basic_auth("Basic !!!not_base64!!!") == .None
+    // Missing colon in decoded payload ("alice" -> "YWxpY2U=")
+    assert extract_basic_auth("Basic YWxpY2U=") == .None
+    // Invalid UTF-8 bytes in base64 (0xff 0x3a 0xff -> "/zr/")
+    assert extract_basic_auth("Basic /zr/") == .None
+    // Control characters rejected
+    assert extract_basic_auth("Basic YWxpY2U6cHc=\r\n") == .None
+}
+
+test "authorized fails closed when private shop has no users" {
+    let cfg = Config {
+        roots: ["./library"]
+        host: "127.0.0.1"
+        port: 8465
+        motd: "Welcome"
+    }
+    assert !cfg.public_shop
+    assert !authorized(cfg, "")
+    assert !authorized(cfg, encode_basic_auth("admin", "admin"))
+    assert !is_admin(cfg, "")
+    assert !is_admin(cfg, encode_basic_auth("admin", "admin"))
+}
+
+test "public shop allows anonymous shop access but never unauthenticated admin" {
+    let cfg = Config {
+        roots: ["./library"]
+        host: "127.0.0.1"
+        port: 8465
+        motd: "Open"
+        public_shop: true
+        users: [
+            AuthUser.plaintext("admin", "adm-pass", .{ admin_access: true, shop_access: true, backup_access: true }),
+            AuthUser.plaintext("guest", "gst-pass", .{ admin_access: false, shop_access: true, backup_access: false }),
+        ]
+    }
+    assert authorized(cfg, "")
+    assert authorized(cfg, "Basic invalid")
+    assert !is_admin(cfg, "")
+    assert !is_admin(cfg, encode_basic_auth("guest", "gst-pass"))
+    assert !is_admin(cfg, encode_basic_auth("admin", "wrong"))
+    assert is_admin(cfg, encode_basic_auth("admin", "adm-pass"))
+    // Backup access also requires authentication even when shop is public.
+    assert !check_access(cfg, "", .Backup)
+    assert !check_access(cfg, encode_basic_auth("guest", "gst-pass"), .Backup)
+    assert check_access(cfg, encode_basic_auth("admin", "adm-pass"), .Backup)
+}
+
+test "private shop enforces credentials and roles" {
+    let cfg = Config {
+        roots: ["./library"]
+        host: "127.0.0.1"
+        port: 8465
+        motd: "Private"
+        public_shop: false
+        users: [
+            AuthUser.plaintext("admin", "adm-pass", .{ admin_access: true, shop_access: false, backup_access: false }),
+            AuthUser.plaintext("shopper", "shop-pass", .{ admin_access: false, shop_access: true, backup_access: false }),
+            AuthUser.plaintext("backup", "bak-pass", .{ admin_access: false, shop_access: false, backup_access: true }),
+            AuthUser.plaintext("disabled", "dis-pass", .{ admin_access: false, shop_access: false, backup_access: false }),
+        ]
+    }
+    // Admin implies shop and backup access (matches upstream http/auth.rs).
+    assert authorized(cfg, encode_basic_auth("admin", "adm-pass"))
+    assert is_admin(cfg, encode_basic_auth("admin", "adm-pass"))
+    assert check_access(cfg, encode_basic_auth("admin", "adm-pass"), .Backup)
+
+    // Shopper gets shop only.
+    assert authorized(cfg, encode_basic_auth("shopper", "shop-pass"))
+    assert !is_admin(cfg, encode_basic_auth("shopper", "shop-pass"))
+    assert !check_access(cfg, encode_basic_auth("shopper", "shop-pass"), .Backup)
+
+    // Backup-only user gets backup only.
+    assert !authorized(cfg, encode_basic_auth("backup", "bak-pass"))
+    assert !is_admin(cfg, encode_basic_auth("backup", "bak-pass"))
+    assert check_access(cfg, encode_basic_auth("backup", "bak-pass"), .Backup)
+
+    // Disabled user gets nothing.
+    assert !authorized(cfg, encode_basic_auth("disabled", "dis-pass"))
+    assert !is_admin(cfg, encode_basic_auth("disabled", "dis-pass"))
+
+    // Wrong password / unknown user / empty password fail closed.
+    assert !authorized(cfg, encode_basic_auth("shopper", "wrong"))
+    assert !authorized(cfg, encode_basic_auth("shopper", ""))
+    assert !authorized(cfg, encode_basic_auth("", "shop-pass"))
+    assert !authorized(cfg, encode_basic_auth("unknown", "shop-pass"))
+}
+
+test "duplicate users use last-wins and corrupt records fail closed" {
+    let cfg = Config {
+        roots: ["./library"]
+        host: "127.0.0.1"
+        port: 8465
+        motd: "Dup"
+        users: [
+            AuthUser.plaintext("alice", "pw1"),
+            AuthUser.plaintext("alice", "pw2"),
+            AuthUser { username: "corrupt", password: "pw", password_hash: "scrypt:16:8:1$$s$$00" },
+            AuthUser { username: "empty", password: "", password_hash: "" },
+        ]
+    }
+    assert !authorized(cfg, encode_basic_auth("alice", "pw1"))
+    assert authorized(cfg, encode_basic_auth("alice", "pw2"))
+    assert !authorized(cfg, encode_basic_auth("corrupt", "pw"))
+    assert !authorized(cfg, encode_basic_auth("empty", ""))
+    assert !authorized(cfg, encode_basic_auth("empty", "anything"))
+
+    let invalid_cfg = Config {
+        roots: ["./library"]
+        host: "127.0.0.1"
+        port: 8465
+        motd: "Bad"
+        public_shop: true
+        auth_invalid: true
+        users: [AuthUser.plaintext("admin", "pw")]
+    }
+    assert !authorized(invalid_cfg, "")
+    assert !authorized(invalid_cfg, encode_basic_auth("admin", "pw"))
+    assert !is_admin(invalid_cfg, encode_basic_auth("admin", "pw"))
+}
+
+test "scrypt PHC and Werkzeug hashes verify and reject wrong passwords" {
+    let params = std.crypto.ScryptParams.new(6, 8, 1)?
+    let salt = std.bytes.of_str("0123456789abcdef")
+    let phc = hash_scrypt_phc("correct horse", salt.view_of(), params, 32)?
+    assert is_valid_scrypt_hash(phc)
+    assert verify_scrypt("correct horse", phc)
+    assert !verify_scrypt("wrong horse", phc)
+    assert !verify_scrypt("", phc)
+
+    let wz = hash_scrypt_werkzeug("werkzeug-pw", "somesalt123", params, 32)?
+    assert is_valid_scrypt_hash(wz)
+    assert verify_scrypt("werkzeug-pw", wz)
+    assert !verify_scrypt("bad-pw", wz)
+
+    // Corrupt / unsupported scrypt hashes fail closed.
+    assert !is_valid_scrypt_hash("not-a-hash")
+    assert !is_valid_scrypt_hash("$$scrypt$$ln=99,r=8,p=1$$AAAA$$BBBB")
+    assert !is_valid_scrypt_hash("scrypt:3:8:1$$salt$$0011")
+    assert !verify_scrypt("pw", "$$scrypt$$ln=6,r=8,p=1$$bad!$$bad!")
+
+    let cfg = Config {
+        roots: ["./library"]
+        host: "127.0.0.1"
+        port: 8465
+        motd: "Hashed"
+        users: [
+            AuthUser.hashed("admin", phc, .{ admin_access: true, shop_access: true, backup_access: true }),
+            AuthUser.hashed("guest", wz, .{ admin_access: false, shop_access: true, backup_access: false }),
+        ]
+    }
+    assert is_admin(cfg, encode_basic_auth("admin", "correct horse"))
+    assert !is_admin(cfg, encode_basic_auth("admin", "wrong"))
+    assert authorized(cfg, encode_basic_auth("guest", "werkzeug-pw"))
+    assert !is_admin(cfg, encode_basic_auth("guest", "werkzeug-pw"))
+}
+
+test "parse_auth_toml parses flat and users list and merges duplicates" {
+    let raw = "username = \"alice\"\npassword = \"pw1\"\n\n[[users]]\nusername = \"bob\"\npassword = \"pw2\"\n\n[[users]]\nusername = \"alice\"\npassword = \"pw3\"\nadmin_access = false\n"
+    let users = parse_auth_toml("auth.toml", raw)?
+    assert users.len() == 2
+    assert users[0].username == "alice"
+    assert users[0].password == "pw3"
+    assert !users[0].admin_access
+    assert users[0].shop_access
+    assert users[1].username == "bob"
+    assert users[1].password == "pw2"
+    assert users[1].admin_access
+}
+
+test "parse_auth_toml fails closed on empty or malformed credentials" {
+    let empty_err = try {
+        let _ = parse_auth_toml("auth.toml", "")?
+        false
+    } catch {
+        std.sys.IoError { kind: .Invalid, .. } => true
+        std.sys.IoError { .. } => false
+    }
+    assert empty_err
+
+    let blank_err = try {
+        let _ = parse_auth_toml("auth.toml", "username = \"\"\npassword = \"\"\n")?
+        false
+    } catch {
+        std.sys.IoError { kind: .Invalid, .. } => true
+        std.sys.IoError { .. } => false
+    }
+    assert blank_err
+
+    let partial_err = try {
+        let _ = parse_auth_toml("auth.toml", "username = \"alice\"\n")?
+        false
+    } catch {
+        std.sys.IoError { kind: .Invalid, .. } => true
+        std.sys.IoError { .. } => false
+    }
+    assert partial_err
+
+    let bad_hash_err = try {
+        let _ = parse_auth_toml("auth.toml", "[[users]]\nusername = \"alice\"\npassword_hash = \"not-scrypt\"\n")?
+        false
+    } catch {
+        std.sys.IoError { kind: .Invalid, .. } => true
+        std.sys.IoError { .. } => false
+    }
+    assert bad_hash_err
+
+    let bad_toml_err = try {
+        let _ = parse_auth_toml("auth.toml", "[[unknown]]\nusername = \"alice\"\n")?
+        false
+    } catch {
+        std.sys.IoError { kind: .Invalid, .. } => true
+        std.sys.IoError { .. } => false
+    }
+    assert bad_toml_err
+}
+
+test "parse_auth_toml handles special characters, comments, CRLF, and scrypt hashes" {
+    let params = std.crypto.ScryptParams.new(6, 8, 1)?
+    let salt = std.bytes.of_str("abcdef0123456789")
+    let phc = hash_scrypt_phc("s3cr3t", salt.view_of(), params, 32)?
+    let raw = "# auth config\r\nusername = \"alice\"\r\npassword = \"p#ss=w:rd\\\"!\" # inline comment\r\n\r\n[[users]]\r\nusername = 'bob'\r\npassword_hash = \"$phc\"\r\nadmin_access = false\r\n"
+    let users = parse_auth_toml("auth.toml", raw)?
+    assert users.len() == 2
+    let cfg = Config {
+        roots: ["./library"]
+        host: "127.0.0.1"
+        port: 8465
+        motd: "Hi"
+        users
+    }
+    assert is_admin(cfg, encode_basic_auth("alice", "p#ss=w:rd\"!"))
+    assert authorized(cfg, encode_basic_auth("bob", "s3cr3t"))
+    assert !is_admin(cfg, encode_basic_auth("bob", "s3cr3t"))
+    assert !authorized(cfg, encode_basic_auth("bob", "wrong"))
+}
+
+test "load_auth_file reads from MemFs and fails closed on missing or invalid UTF-8 file" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/etc")?
+        std.sys.Fs.write_atomic("/etc/auth.toml", std.bytes.of_str("username = \"admin\"\npassword = \"secret\"\n").view_of())?
+        let users = load_auth_file("/etc/auth.toml")?
+        assert users.len() == 1
+        assert users[0].username == "admin"
+        assert users[0].password == "secret"
+
+        let bad_utf8: [u8; 3] = [255, 254, 65]
+        std.sys.Fs.write_atomic("/etc/bad.toml", bad_utf8)?
+        let invalid_utf8 = try {
+            let _ = load_auth_file("/etc/bad.toml")?
+            false
+        } catch {
+            std.sys.IoError { kind: .Invalid, .. } => true
+            std.sys.IoError { .. } => false
+        }
+        assert invalid_utf8
+
+        let missing = try {
+            let _ = load_auth_file("/etc/missing.toml")?
+            false
+        } catch {
+            std.sys.IoError { kind: .NotFound, .. } => true
+            std.sys.IoError { .. } => false
+        }
+        assert missing
+    }
+}

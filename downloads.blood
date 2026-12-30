@@ -1,0 +1,480 @@
+/// Ownfoil file download and HTTP byte-range serving.
+///
+/// Serves cataloged games for `/api/get_game/{id}`, `/download/{path}`, and
+/// `/api/download/{path}` over `pkg/http` (`http.open_static_file` / `http.StaticReply`),
+/// enforcing catalog membership, path-traversal rejection, symlink containment within each
+/// game's library root, and bounded buffering/streaming for large files.
+namespace ownfoil
+
+/// Default memory ceiling for buffered `GET` downloads returned via [[download]] (16 MiB).
+/// `HEAD` requests never buffer file bytes and are not capped by this limit.
+pub const DOWNLOAD_MAX_BUFFERED_BYTES: u64 = 16_777_216u64
+
+/// Default chunk size used by [[DownloadStream.next_chunk]] for bounded streaming (64 KiB).
+pub const DOWNLOAD_CHUNK_BYTES: u64 = 65_536u64
+
+priv enum DownloadTarget {
+    ById(u64),
+    ByPath(str),
+    InvalidPath,
+    NotFound,
+}
+
+priv enum PathSegmentsResult {
+    Ok { segs: Vec<str>, trailing_slash: bool },
+    Invalid,
+}
+
+/// Validates one decoded path segment for download requests and catalog entries.
+priv fn is_valid_download_segment(seg: str, is_first: bool) -> bool {
+    let b: [u8] = seg
+    let n: u64 = b.len()
+    if n == 0u64 { return false }
+    if seg == "." || seg == ".." { return false }
+    for i in 0u64..n {
+        let c: u8 = b[i]
+        if c < 0x20u8 || c == 0x7Fu8 || c == '/' || c == '\\' {
+            return false
+        }
+    }
+    if std.path.has_win_prefix(seg) { return false }
+    if is_first && n >= 2u64 && b[1u64] == ':' { return false }
+    true
+}
+
+/// Splits and percent-decodes `raw_path` once per segment, rejecting traversal (`..`),
+/// separators inside decoded segments (`%2f`, `%5c`), backslashes, control bytes, query/fragment
+/// markers, Windows drive prefixes, and empty paths.
+priv fn parse_download_segments(raw_path: str, percent_decode: bool) -> PathSegmentsResult {
+    let rb: [u8] = raw_path
+    let n: u64 = rb.len()
+    if n == 0u64 { return .Invalid }
+    for i in 0u64..n {
+        let c: u8 = rb[i]
+        if c < 0x20u8 || c == 0x7Fu8 || c == '?' || c == '#' {
+            return .Invalid
+        }
+        if percent_decode && c == '\\' {
+            return .Invalid
+        }
+    }
+    let trailing_slash: bool = rb[n - 1u64] == '/' || (!percent_decode && rb[n - 1u64] == '\\')
+    let segs: Vec<str> = []
+    let i: u64 = 0u64
+    while i < n {
+        let sep: u64 = i
+        while sep < n && rb[sep] != '/' && (percent_decode || rb[sep] != '\\') {
+            sep += 1u64
+        }
+        if sep > i {
+            let raw_seg: str = raw_path[i..sep]
+            let seg: str = if percent_decode {
+                let decoded: str = ""
+                try {
+                    std.url.decode_segment(raw_seg, mut decoded)?
+                } catch {
+                    std.Malformed { .. } => return .Invalid,
+                }
+                decoded
+            } else {
+                raw_seg.clone()
+            }
+            if seg == "." {
+                // Fold `.` segments unless nothing else remains.
+            } else {
+                if !is_valid_download_segment(seg, segs.is_empty()) {
+                    return .Invalid
+                }
+                segs.push(move seg)
+            }
+        }
+        i = if sep < n { sep + 1u64 } else { n }
+    }
+    if segs.is_empty() {
+        return .Invalid
+    }
+    .Ok { segs, trailing_slash }
+}
+
+priv fn join_segments(segs: [str]) -> str {
+    let out: str = ""
+    for i in 0u64..segs.len() {
+        if i > 0u64 {
+            out.push("/")
+        }
+        out.push(segs[i])
+    }
+    out
+}
+
+priv fn encode_segments_as_raw_path(segs: [str]) -> str {
+    let out: str = ""
+    for seg in segs {
+        out.push("/")
+        std.url.encode_component(mut out, seg)
+    }
+    out
+}
+
+/// Sanitizes a requested relative download path (percent-decoding each `/`-separated segment
+/// once), rejecting `..`, root/prefix escapes, backslashes, control bytes, and empty paths.
+/// Returns the canonical `/`-separated relative path.
+pub fn sanitize_relative_path(raw_path: str) -> str fails { std.Malformed } {
+    match parse_download_segments(raw_path, true) {
+        .Ok { segs, trailing_slash } => {
+            if trailing_slash {
+                fail std.Malformed { at: raw_path.len() }
+            }
+            join_segments(segs.view_of())
+        },
+        .Invalid => fail std.Malformed { at: 0u64 },
+    }
+}
+
+priv fn normalize_catalog_path(raw_path: str) -> Option<Vec<str>> {
+    match parse_download_segments(raw_path, false) {
+        .Ok { segs, trailing_slash } => {
+            if trailing_slash { .None } else { .Some(move segs) }
+        },
+        .Invalid => .None,
+    }
+}
+
+priv fn parse_decimal_id(raw: str) -> Option<u64> {
+    let b: [u8] = raw
+    let n: u64 = b.len()
+    if n == 0u64 { return .None }
+    for i in 0u64..n {
+        if b[i] < '0' || b[i] > '9' { return .None }
+    }
+    try {
+        .Some(std.num.parse_u64(raw)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+priv fn parse_download_target(req: http.Request) -> DownloadTarget {
+    let path_str: str = try {
+        std.text.from_utf8_slice(req.path())?
+    } catch {
+        std.Malformed { .. } => return .InvalidPath,
+    }
+
+    if path_str.starts_with("/api/get_game/") {
+        let rest: str = path_str[14u64..path_str.len()]
+        if rest.len() == 0u64 || rest.contains("/") {
+            return .NotFound
+        }
+        return match parse_decimal_id(rest) {
+            .Some(id) => if id == 0u64 { .NotFound } else { .ById(id) },
+            .None => .InvalidPath,
+        }
+    }
+
+    let raw_rel: Option<str> = if path_str.starts_with("/api/download/") {
+        .Some(path_str[14u64..path_str.len()].clone())
+    } else if path_str.starts_with("/download/") {
+        .Some(path_str[10u64..path_str.len()].clone())
+    } else {
+        .None
+    }
+
+    let .Some(rel) = raw_rel else { return .NotFound }
+    let rb: [u8] = rel
+    if rb.len() > 1u64 && rb[rb.len() - 1u64] == '/' {
+        return match parse_download_segments(rel, true) {
+            .Ok { .. } => .NotFound,
+            .Invalid => .InvalidPath,
+        }
+    }
+    try {
+        .ByPath(sanitize_relative_path(rel)?)
+    } catch {
+        std.Malformed { .. } => .InvalidPath,
+    }
+}
+
+priv fn find_game_by_id(games: [Game], id: u64) -> Option<u64> {
+    if id == 0u64 { return .None }
+    for i in 0u64..games.len() {
+        if games[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn find_game_by_path(games: [Game], normalized_rel: str) -> Option<u64> {
+    for i in 0u64..games.len() {
+        if normalize_catalog_path(games[i].relative_path) is .Some(segs) {
+            if join_segments(segs.view_of()) == normalized_rel {
+                return .Some(i)
+            }
+        }
+    }
+    .None
+}
+
+priv fn head_sized_response(move res: http.Response, is_head: bool) -> http.Response {
+    if !is_head { return res }
+    let http.Response { status, content_type, headers, body } = move res
+    let n: u64 = body.len()
+    let head_body: http.Body = if n > 0u64 { http.Body.SizedEmpty(n) } else { http.Body.Empty }
+    http.Response { status, content_type, headers, body: head_body }
+}
+
+priv fn status_reply(status: u16, is_head: bool) -> http.Response {
+    head_sized_response(http.Response.status(status), is_head)
+}
+
+/// Checks whether a cataloged file under `root` resolved outside `root` (e.g. via a symlink
+/// escaping the library root) so symlink escapes report `400 Bad Request` rather than `404`.
+priv fn is_symlink_escape(root: str, segs: [str]) -> bool needs { std.sys.Fs } {
+    let root_real: str = try {
+        std.sys.Fs.resolve(root)?
+    } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    let flavor: std.path.PathFlavor = std.path.host_flavor()
+    let cand: str = root_real.clone()
+    for seg in segs {
+        cand = std.path.join_in(flavor, cand, seg)
+    }
+    let exists_or_link: bool = try {
+        std.sys.Fs.exists(cand)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let resolved: str = try {
+        std.sys.Fs.resolve(cand)?
+    } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    if !std.path.is_under_in(flavor, resolved, root_real) && resolved != root_real {
+        // Distinguish a symlink escape (where `cand` or an intermediate symlink existed)
+        // from a plain missing path.
+        if exists_or_link { return true }
+        let cur: str = root_real.clone()
+        for seg in segs {
+            cur = std.path.join_in(flavor, cur, seg)
+            let st: Option<std.sys.Stat> = try {
+                .Some(std.sys.Fs.lstat(cur)?)
+            } catch {
+                std.sys.IoError { .. } => .None,
+            }
+            if st is .Some(s) && (s.kind is .Symlink) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Resolves and opens a cataloged game download for `req` (`/api/get_game/{id}`,
+/// `/download/{path}`, or `/api/download/{path}`), returning a linear [[http.StaticReply]]
+/// without buffering the file payload.
+///
+/// Use [[DownloadStream.from_file]] (with [[file_head_to_response_head]] and [[http.Outcome.Pull]])
+/// or [[http.StaticReply.write_head]] + `std.sys.Net.sendfile` to stream large files with bounded
+/// memory, or [[download]] / [[download_with_limit]] for bounded buffered [[http.Response]] replies.
+pub fn open_download(games: Vec<Game>, req: http.Request) -> http.StaticReply needs { std.sys.Fs } {
+    let target: DownloadTarget = parse_download_target(req)
+    let is_head: bool = match req.method() {
+        .Get => false,
+        .Head => true,
+        _ => {
+            if target is .NotFound {
+                return .Reply(http.Response.status(404u16))
+            }
+            return .Reply(http.Response.wrong_method("GET, HEAD"))
+        },
+    }
+
+    let game_idx: u64 = match target {
+        .ById(id) => match find_game_by_id(games.view_of(), id) {
+            .Some(idx) => idx,
+            .None => return .Reply(status_reply(404u16, is_head)),
+        },
+        .ByPath(rel) => match find_game_by_path(games.view_of(), rel) {
+            .Some(idx) => idx,
+            .None => return .Reply(status_reply(404u16, is_head)),
+        },
+        .InvalidPath => return .Reply(status_reply(400u16, is_head)),
+        .NotFound => return .Reply(status_reply(404u16, is_head)),
+    }
+
+    open_game(games[game_idx], req)
+}
+
+priv fn open_game(game: Game, req: http.Request) -> http.StaticReply needs { std.sys.Fs } {
+    let is_head = req.method() == .Head
+    let root_str: str = game.root.clone()
+    let root_os: std.path.OsPath = std.path.OsPath.from_str(root_str)
+    if root_os.is_empty() || root_os.has_nul() {
+        return .Reply(status_reply(400u16, is_head))
+    }
+
+    let .Some(segs) = normalize_catalog_path(game.relative_path) else {
+        return .Reply(status_reply(400u16, is_head))
+    }
+
+    let raw_rel: str = encode_segments_as_raw_path(segs.view_of())
+    let opts = http.FileOptions {
+        index: .None,
+        cache_control: .None,
+        symlinks: .WithinRoot,
+        dotfiles: .Forbid,
+        redirect_trailing_slash: false,
+        max_buffered_bytes: DOWNLOAD_MAX_BUFFERED_BYTES,
+        nosniff: true,
+        sniff_content_type: false,
+    }
+
+    let reply: http.StaticReply = http.open_static_file(root_os, raw_rel, req, opts)
+    match move reply {
+        .Reply(res) => {
+            if res.status == 404u16 && is_symlink_escape(root_str, segs.view_of()) {
+                .Reply(status_reply(400u16, is_head))
+            } else {
+                .Reply(res)
+            }
+        },
+        .File { head, file, offset, len } => .File { head, file, offset, len },
+    }
+}
+
+/// Handles `/api/get_game/{id}`, `/download/{path}`, and `/api/download/{path}` with a caller-set
+/// buffered body ceiling `max_buffered_bytes` on `GET` requests.
+///
+/// `HEAD` requests never read file bytes and return `200 OK` with `http.Body.SizedEmpty(total_len)`
+/// even when the file exceeds `max_buffered_bytes`. `GET` requests whose full or ranged byte count
+/// exceeds `max_buffered_bytes` return `413 Content Too Large` without buffering the file; use
+/// `Range` requests or [[open_download]] + [[DownloadStream]] to stream large files.
+pub fn download_with_limit(
+    games: Vec<Game>,
+    req: http.Request,
+    max_buffered_bytes: u64,
+) -> http.Response needs { std.sys.Fs } {
+    let reply: http.StaticReply = open_download(games, req)
+    match move reply {
+        .Reply(res) => res,
+        .File { head, file, offset, len } => {
+            let cap: u64 = if head.is_head { len } else { max_buffered_bytes }
+            http.StaticReply.into_response(
+                http.StaticReply.File { head, file, offset, len },
+                cap,
+            )
+        },
+    }
+}
+
+/// Handles `/api/get_game/{id}`, `/download/{path}`, and `/api/download/{path}` downloads
+/// (`GET`/`HEAD`, byte `Range` and conditional requests via `pkg/http`), enforcing traversal and
+/// symlink containment and bounding buffered `GET` responses to [[DOWNLOAD_MAX_BUFFERED_BYTES]].
+priv fn download(games: Vec<Game>, req: http.Request) -> http.Response needs { std.sys.Fs } {
+    download_with_limit(games, req, DOWNLOAD_MAX_BUFFERED_BYTES)
+}
+
+/// Converts an [[http.FileHead]] from [[open_download]] into an [[http.ResponseHead]] suitable for
+/// [[http.Outcome.Pull]] streaming on an [[http.Exchange]] server.
+pub fn file_head_to_response_head(head: http.FileHead) -> http.ResponseHead {
+    let out: http.ResponseHead = http.ResponseHead.new(head.status)
+    let ct: str = if head.content_type.len() > 0u64 {
+        head.content_type.clone()
+    } else {
+        "application/octet-stream"
+    }
+    try {
+        out.headers.set("Content-Type", ct)?
+        out.headers.set("Accept-Ranges", "bytes")?
+        if head.etag.len() > 0u64 {
+            out.headers.set("ETag", head.etag)?
+        }
+        if head.last_modified.len() > 0u64 {
+            out.headers.set("Last-Modified", head.last_modified)?
+        }
+        if head.range is .Some(r) && r.end > r.start {
+            out.headers.set("Content-Range", "bytes ${r.start}-${r.end - 1u64}/${head.total_len}")?
+        }
+        if head.cache_control is .Some(cc) && cc.len() > 0u64 {
+            out.headers.set("Cache-Control", cc)?
+        }
+        if head.nosniff {
+            out.headers.set("X-Content-Type-Options", "nosniff")?
+        }
+    } catch {
+        err => {
+            let _ = err
+        },
+    }
+    out
+}
+
+/// Linear bounded-memory file chunk streamer wrapping an open descriptor from [[open_download]].
+///
+/// Each [[DownloadStream.next_chunk]] call reads at most `chunk_size` bytes (default 64 KiB) via
+/// `std.sys.Fs.read_at` and returns an [[http.PullStep]] compatible with [[http.Exchange.pull]].
+/// Always consume with [[DownloadStream.close]] when finished or aborted.
+pub linear struct DownloadStream {
+    priv file: std.os.Fd,
+    priv offset: u64,
+    priv remaining: u64,
+    priv chunk_size: u64,
+}
+
+/// Creates a [[DownloadStream]] covering `[offset, offset + len)` of `file` in bounded chunks.
+pub fn DownloadStream.from_file(
+    move file: std.os.Fd,
+    offset: u64,
+    len: u64,
+    chunk_size: u64 = DOWNLOAD_CHUNK_BYTES,
+) -> DownloadStream {
+    let eff_chunk: u64 = if chunk_size == 0u64 { DOWNLOAD_CHUNK_BYTES } else { chunk_size }
+    DownloadStream {
+        file,
+        offset,
+        remaining: len,
+        chunk_size: eff_chunk,
+    }
+}
+
+/// Remaining unread bytes in `s`.
+pub fn DownloadStream.remaining(s: DownloadStream) -> u64 {
+    s.remaining
+}
+
+/// Appends the next bounded chunk (at most `s.chunk_size` bytes) into `out`.
+///
+/// Returns `PullStep.More` while bytes remain, `PullStep.Done` once the full range has been
+/// emitted, or `PullStep.Abort` on I/O error or unexpected EOF (e.g. file truncated mid-stream).
+pub fn DownloadStream.next_chunk(
+    mut s: DownloadStream,
+    mut out: std.bytes.Bytes,
+) -> http.PullStep needs { std.sys.Fs } {
+    if s.remaining == 0u64 {
+        return .Done
+    }
+    let want: u64 = if s.remaining < s.chunk_size { s.remaining } else { s.chunk_size }
+    if s.offset > std.sys.MAX_FILE_LEN || want > std.sys.MAX_FILE_LEN - s.offset {
+        return .Abort
+    }
+    let n: u64 = try {
+        std.sys.Fs.read_at(s.file, s.offset, want, mut out)?
+    } catch {
+        std.sys.IoError { .. } => return .Abort,
+    }
+    if n == 0u64 || n > want {
+        return .Abort
+    }
+    s.offset += n
+    s.remaining -= n
+    if s.remaining == 0u64 { .Done } else { .More }
+}
+
+/// Closes the underlying file descriptor held by `s`.
+pub fn DownloadStream.close(move s: DownloadStream) needs { std.sys.Fs } {
+    let DownloadStream { file, .. } = move s
+    std.sys.Fs.close_quiet(move file)
+}

@@ -1,0 +1,17 @@
+/plan.md
+/.local/
+.blood/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+/ownfoil
+/config/
+/data/
+/library/
+/auth.toml
+.env
+__pycache__/

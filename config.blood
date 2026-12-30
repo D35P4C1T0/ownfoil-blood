@@ -1,0 +1,1403 @@
+namespace ownfoil
+
+// Configuration loading, CLI/env/file merging, validation, and minimal std-only TOML/YAML parsing.
+//
+// Priority matches upstream ownfoil-rs:
+//   CLI flags > environment variables (where applicable) > runtime settings.toml > config.toml > settings.yaml > defaults
+// Security defaults:
+//   - Default bind host is loopback ("127.0.0.1"), port 8465
+//   - Default public_shop is false (fail closed)
+//   - Invalid CLI flags, env vars, config files, auth files, or partial bootstrap credentials fail with std.sys.IoError
+
+priv const DEFAULT_HOST: str = "127.0.0.1"
+priv const DEFAULT_PORT: u16 = 8465
+priv const DEFAULT_MOTD: str = "Welcome to your own shop!"
+priv const DEFAULT_TITLEDB_URL: str = "https://github.com/a1ex4/ownfoil/releases/download/titledb"
+
+/// Resolved Ownfoil configuration.
+///
+/// Required core fields (`roots`, `host`, `port`, `motd`) plus auth and shop/titledb fields.
+/// All non-core fields provide safe defaults so callers constructing `Config` literals only
+/// need to specify fields they care about.
+@derive(Eq)
+pub struct Config {
+    pub roots: Vec<str> = []
+    pub host: str = "127.0.0.1"
+    pub port: u16 = 8465
+    pub motd: str = "Welcome to your own shop!"
+    pub public_shop: bool = false
+    pub users: Vec<AuthUser> = []
+    pub auth_file: Option<str> = .None
+    pub auth_invalid: bool = false
+    pub scan_interval_seconds: u64 = 30
+    pub insecure_admin_cookie: bool = false
+    pub shop_encrypt: bool = true
+    pub tinfoil_only_mode: bool = false
+    pub shop_public_key: str = ""
+    pub data_dir: str = "./data"
+    pub config_dir: str = "./config"
+    pub settings_path: str = "./config/settings.yaml"
+    pub db_path: str = "./data/ownfoil.db"
+    pub keys_path: str = "./config/keys.txt"
+    pub titledb_enabled: bool = true
+    pub titledb_region: str = "US"
+    pub titledb_language: str = "en"
+    pub titledb_refresh_interval: str = "24h"
+    pub titledb_url_override: Option<str> = .Some("https://github.com/a1ex4/ownfoil/releases/download/titledb")
+}
+
+/// Whether shop encryption is effectively enabled (matches upstream `ShopConfig::effective_encrypt`).
+pub fn Config.effective_encrypt(cfg: Config) -> bool {
+    cfg.shop_encrypt || cfg.tinfoil_only_mode
+}
+
+/// Formats `cfg.host` and `cfg.port` as a `host:port` (or `[ipv6]:port`) bind string.
+pub fn Config.bind_addr(cfg: Config) -> str {
+    if cfg.host.contains(":") {
+        "[${cfg.host}]:${cfg.port}"
+    } else {
+        "${cfg.host}:${cfg.port}"
+    }
+}
+
+/// Loads, merges, and validates application configuration from CLI args, environment variables,
+/// optional TOML config file, optional runtime `data/settings.toml`, optional Ownfoil `settings.yaml`,
+/// and optional `auth.toml`.
+pub fn config() -> Config needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let args = read_cli_args()
+    let cli = parse_cli_args(args)?
+
+    let file_cfg = if cli.config_path is .Some(cp) {
+        read_toml_config_file(cp)?
+    } else {
+        FileConfig {}
+    }
+
+    let runtime_data_dir = resolve_runtime_data_dir(cli.config_path)
+    let runtime_path = std.path.join(runtime_data_dir, "settings.toml")
+    let runtime_cfg = if path_exists(runtime_path)? {
+        read_runtime_config_file(runtime_path)?
+    } else {
+        RuntimeConfig {}
+    }
+
+    let settings_path = resolve_settings_path(cli.settings_path)?
+    let settings_exists = path_exists(settings_path)?
+    let yaml_settings = if settings_exists {
+        read_yaml_settings_file(settings_path)?
+    } else {
+        YamlSettings {}
+    }
+
+    // Read and strictly validate environment variables.
+    let env_port: Option<u16> = if cli.bind.is_none() {
+        read_env_port("OWNFOIL_PORT")?
+    } else {
+        .None
+    }
+    let env_public_shop = read_env_bool_pair("OWNFOIL_PUBLIC", "OWNFOIL_SHOP_PUBLIC")?
+    let env_insecure_admin_cookie = read_env_bool("OWNFOIL_INSECURE_ADMIN_COOKIE")?
+    let env_shop_encrypt = read_env_bool_pair("OWNFOIL_SHOP_ENCRYPT", "AEROFOIL_SHOP_ENCRYPT")?
+    let env_tinfoil_only = read_env_bool_pair("OWNFOIL_TINFOIL_ONLY_MODE", "AEROFOIL_TINFOIL_ONLY_MODE")?
+    let env_shop_motd = read_env_str_pair("OWNFOIL_SHOP_MOTD", "AEROFOIL_SHOP_MOTD")?
+    let env_shop_public_key = read_env_str_pair("OWNFOIL_SHOP_PUBLIC_KEY", "AEROFOIL_SHOP_PUBLIC_KEY")?
+
+    let admin_boot = read_bootstrap_pair("USER_ADMIN_NAME", "USER_ADMIN_PASSWORD")?
+    let guest_boot = read_bootstrap_pair("USER_GUEST_NAME", "USER_GUEST_PASSWORD")?
+
+    // Resolve host and port (default: loopback 127.0.0.1:8465).
+    let host = DEFAULT_HOST
+    let port = DEFAULT_PORT
+    if file_cfg.bind is .Some(fb) {
+        host = fb.0.clone()
+        port = fb.1
+    }
+    if cli.bind is .Some(cb) {
+        host = cb.0.clone()
+        port = cb.1
+    } else if env_port is .Some(p) {
+        port = p
+    }
+
+    // Resolve library roots (CLI > config.toml > settings.yaml > /games if dir > ./library).
+    let roots: Vec<str> = if !cli.roots.is_empty() {
+        cli.roots.clone()
+    } else if !file_cfg.roots.is_empty() {
+        file_cfg.roots.clone()
+    } else if settings_exists && !yaml_settings.library_paths.is_empty() {
+        yaml_settings.library_paths.clone()
+    } else if is_dir_path("/games")? {
+        ["/games"]
+    } else {
+        ["./library"]
+    }
+
+    let auth_file: Option<str> = if cli.auth_file is .Some(p) {
+        .Some(p.clone())
+    } else {
+        file_cfg.auth_file.clone()
+    }
+
+    let public_shop = if env_public_shop is .Some(v) {
+        v
+    } else if file_cfg.public_shop is .Some(v) {
+        v
+    } else if yaml_settings.shop_public is .Some(v) {
+        v
+    } else {
+        false
+    }
+
+    let insecure_admin_cookie = if env_insecure_admin_cookie is .Some(v) {
+        v
+    } else if file_cfg.insecure_admin_cookie is .Some(v) {
+        v
+    } else {
+        false
+    }
+
+    let raw_scan = if cli.scan_interval_seconds is .Some(v) {
+        v
+    } else if file_cfg.scan_interval_seconds is .Some(v) {
+        v
+    } else {
+        30
+    }
+    let scan_interval_seconds: u64 = if raw_scan == 0 { 1 } else { raw_scan }
+
+    let config_dir = resolve_config_dir(settings_path)
+    let data_dir = if config_dir == "/app/config" {
+        "/app/data"
+    } else {
+        runtime_data_dir
+    }
+    let db_path = std.path.join(data_dir, "ownfoil.db")
+    let keys_path = std.path.join(config_dir, "keys.txt")
+
+    // Merge titledb settings.
+    let titledb_enabled = runtime_cfg.titledb_enabled ?? file_cfg.titledb_enabled ?? true
+    let titledb_region = yaml_settings.titles_region ?? runtime_cfg.titledb_region ?? file_cfg.titledb_region ?? "US"
+    let titledb_language = yaml_settings.titles_language ?? runtime_cfg.titledb_language ?? file_cfg.titledb_language ?? "en"
+    let titledb_refresh_interval = runtime_cfg.titledb_refresh_interval ?? file_cfg.titledb_refresh_interval ?? "24h"
+    let titledb_url_override: Option<str> = if runtime_cfg.titledb_url_override is .Some(u) {
+        .Some(u.clone())
+    } else if file_cfg.titledb_url_override is .Some(u) {
+        .Some(u.clone())
+    } else {
+        .Some(DEFAULT_TITLEDB_URL)
+    }
+
+    // Merge shop settings.
+    let motd = env_shop_motd ?? runtime_cfg.shop_motd ?? file_cfg.shop_motd ?? yaml_settings.shop_motd ?? DEFAULT_MOTD
+    let shop_encrypt = env_shop_encrypt ?? runtime_cfg.shop_encrypt ?? file_cfg.shop_encrypt ?? yaml_settings.shop_encrypt ?? true
+    let tinfoil_only_mode = env_tinfoil_only ?? runtime_cfg.tinfoil_only_mode ?? file_cfg.tinfoil_only_mode ?? false
+    let shop_public_key = env_shop_public_key ?? runtime_cfg.shop_public_key ?? file_cfg.shop_public_key ?? ""
+
+    // Validate roots and public key.
+    for root in roots {
+        validate_library_root(root)?
+    }
+    if !shop_public_key.trim().is_empty() && !is_valid_public_key_pem(shop_public_key) {
+        fail std.sys.IoError { kind: .Invalid, path: "shop.public_key" }
+    }
+
+    // Load auth credentials (fail closed on missing/invalid auth file or bad env credentials).
+    let users: Vec<AuthUser> = []
+    if auth_file is .Some(af) {
+        if !path_exists(af)? {
+            fail std.sys.IoError { kind: .NotFound, path: af.clone() }
+        }
+        let loaded = load_auth_file(af)?
+        for u in move loaded {
+            upsert_user(mut users, move u)
+        }
+    }
+    import_legacy(db_path, data_dir, mut users)?
+    if admin_boot is .Some(creds) {
+        upsert_user(
+            mut users,
+            AuthUser {
+                username: creds.0
+                password: creds.1
+                password_hash: ""
+                admin_access: true
+                shop_access: true
+                backup_access: true
+            },
+        )
+    }
+    if guest_boot is .Some(creds) {
+        // Match upstream main.rs: ignore guest bootstrap until an admin exists.
+        if has_any_admin(users) {
+            upsert_user(
+                mut users,
+                AuthUser {
+                    username: creds.0
+                    password: creds.1
+                    password_hash: ""
+                    admin_access: false
+                    shop_access: true
+                    backup_access: false
+                },
+            )
+        }
+    }
+
+    Config {
+        roots
+        host
+        port
+        motd
+        public_shop
+        users
+        auth_file
+        auth_invalid: false
+        scan_interval_seconds
+        insecure_admin_cookie
+        shop_encrypt
+        tinfoil_only_mode
+        shop_public_key
+        data_dir
+        config_dir
+        settings_path
+        db_path
+        keys_path
+        titledb_enabled
+        titledb_region
+        titledb_language
+        titledb_refresh_interval
+        titledb_url_override
+    }
+}
+
+/// Parses a `host:port` (IPv4 or bracketed IPv6 `[addr]:port`) bind address.
+pub fn parse_bind_addr(raw: str) -> (str, u16) fails { std.sys.IoError } {
+    let s = raw.trim()
+    if s.is_empty() {
+        fail std.sys.IoError { kind: .Invalid, path: raw.clone() }
+    }
+    if s.starts_with("[") {
+        let pair = try {
+            std.text.split_once(s[1..s.len()], "]:")?
+        } catch {
+            NotFound { .. } => fail std.sys.IoError { kind: .Invalid, path: raw.clone() }
+        }
+        if !is_valid_ipv6(pair.before) {
+            fail std.sys.IoError { kind: .Invalid, path: raw.clone() }
+        }
+        let port = parse_port_u16(pair.after, true, raw)?
+        return (pair.before, port)
+    }
+    let pair = try {
+        std.text.split_once(s, ":")?
+    } catch {
+        NotFound { .. } => fail std.sys.IoError { kind: .Invalid, path: raw.clone() }
+    }
+    if !is_valid_ipv4(pair.before) {
+        fail std.sys.IoError { kind: .Invalid, path: raw.clone() }
+    }
+    let port = parse_port_u16(pair.after, true, raw)?
+    (pair.before, port)
+}
+
+/// Parses a boolean string matching upstream `config::parse_bool_value`.
+///
+/// Accepts `1`/`true`/`yes`/`on` and `0`/`false`/`no`/`off` (ASCII case-insensitive, trimmed).
+pub fn parse_bool_value(key: str, raw: str) -> bool fails { std.sys.IoError } {
+    let norm = std.text.ascii_lower_str(raw.trim())
+    match norm {
+        "1" | "true" | "yes" | "on" => true
+        "0" | "false" | "no" | "off" => false
+        _ => fail std.sys.IoError { kind: .Invalid, path: key.clone() }
+    }
+}
+
+/// Validates a SubjectPublicKeyInfo RSA public key PEM block (envelope + base64 + ASN.1 SEQUENCE + RSA OID).
+pub fn is_valid_public_key_pem(raw: str) -> bool {
+    let trimmed = raw.trim()
+    let begin = "-----BEGIN PUBLIC KEY-----"
+    let end = "-----END PUBLIC KEY-----"
+    if !trimmed.starts_with(begin) || !trimmed.ends_with(end) {
+        return false
+    }
+    if trimmed.len() <= begin.len() + end.len() {
+        return false
+    }
+    let mid = trimmed[begin.len()..trimmed.len() - end.len()]
+    let cleaned = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < mid.len() {
+        let b = mid.byte(i)
+        if !is_ascii_ws(b) {
+            cleaned.push_byte(b)
+        }
+        i += 1
+    }
+    if cleaned.is_empty() {
+        return false
+    }
+    let der = try {
+        std.enc.base64_decode_vec_with(cleaned.view_of(), std.enc.Base64.Standard, std.enc.Base64Mode.Strict)?
+    } catch {
+        std.Malformed { .. } => return false
+    }
+    // Minimal DER SPKI check: must start with ASN.1 SEQUENCE (0x30), be >= 32 bytes,
+    // and contain the rsaEncryption OID 1.2.840.113549.1.1.1 (06 09 2a 86 48 86 f7 0d 01 01 01).
+    if der.len() < 32 || der[0] != 48 {
+        return false
+    }
+    let rsa_oid: [u8; 11] = [6, 9, 42, 134, 72, 134, 247, 13, 1, 1, 1]
+    let pos = std.bytes.find(der.view_of(), 0, der.len(), rsa_oid)
+    pos < der.len()
+}
+
+// --- CLI parsing ---
+
+priv struct CliArgs {
+    bind: Option<(str, u16)> = .None
+    roots: Vec<str> = []
+    auth_file: Option<str> = .None
+    scan_interval_seconds: Option<u64> = .None
+    config_path: Option<str> = .None
+    settings_path: Option<str> = .None
+}
+
+priv fn read_cli_args() -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while true {
+        let .Some(arg) = std.sys.Env.arg(i) else {
+            break
+        }
+        out.push(move arg)
+        i += 1
+    }
+    out
+}
+
+priv fn parse_cli_args(args: Vec<str>) -> CliArgs fails { std.sys.IoError } {
+    let cli = CliArgs {}
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i].clone()
+        let flag = arg.clone()
+        let inline_val: Option<str> = .None
+        if arg.starts_with("-") {
+            let split: Option<std.text.Pair> = try {
+                .Some(std.text.split_once(arg, "=")?)
+            } catch {
+                NotFound { .. } => .None
+            }
+            if split is .Some(pair) {
+                flag = pair.before
+                inline_val = .Some(pair.after)
+            }
+        }
+
+        match flag {
+            "--bind" => {
+                let v = take_flag_value(args, mut i, flag, inline_val)?
+                cli.bind = .Some(parse_bind_addr(v)?)
+            }
+            "--library-folder" | "--library-root" | "-l" => {
+                let v = take_flag_value(args, mut i, flag, inline_val)?
+                if v.is_empty() {
+                    fail std.sys.IoError { kind: .Invalid, path: flag }
+                }
+                cli.roots.push(move v)
+            }
+            "--auth-file" => {
+                let v = take_flag_value(args, mut i, flag, inline_val)?
+                if v.is_empty() {
+                    fail std.sys.IoError { kind: .Invalid, path: flag }
+                }
+                cli.auth_file = .Some(move v)
+            }
+            "--scan-interval-seconds" => {
+                let v = take_flag_value(args, mut i, flag, inline_val)?
+                let .Some(n) = parse_strict_u64(v.trim()) else {
+                    fail std.sys.IoError { kind: .Invalid, path: flag }
+                }
+                cli.scan_interval_seconds = .Some(n)
+            }
+            "--config" | "-c" => {
+                let v = take_flag_value(args, mut i, flag, inline_val)?
+                if v.is_empty() {
+                    fail std.sys.IoError { kind: .Invalid, path: flag }
+                }
+                cli.config_path = .Some(move v)
+            }
+            "--settings" => {
+                let v = take_flag_value(args, mut i, flag, inline_val)?
+                if v.is_empty() {
+                    fail std.sys.IoError { kind: .Invalid, path: flag }
+                }
+                cli.settings_path = .Some(move v)
+            }
+            _ => fail std.sys.IoError { kind: .Invalid, path: arg }
+        }
+        i += 1
+    }
+    cli
+}
+
+priv fn take_flag_value(
+    args: Vec<str>,
+    mut i: u64,
+    flag: str,
+    inline_val: Option<str>,
+) -> str fails { std.sys.IoError } {
+    if inline_val is .Some(v) {
+        return v.clone()
+    }
+    if i + 1 >= args.len() {
+        fail std.sys.IoError { kind: .Invalid, path: flag.clone() }
+    }
+    i += 1
+    args[i].clone()
+}
+
+// --- Environment helpers ---
+
+priv fn read_env_str(key: str) -> Option<str> needs { std.sys.Env } fails { std.sys.IoError } {
+    try {
+        std.sys.Env.var_strict(key)?
+    } catch {
+        std.Malformed { .. } => fail std.sys.IoError { kind: .Invalid, path: key.clone() }
+    }
+}
+
+priv fn read_env_str_pair(primary: str, fallback: str) -> Option<str> needs { std.sys.Env } fails { std.sys.IoError } {
+    let p = read_env_str(primary)?
+    if p is .Some(v) {
+        return .Some(move v)
+    }
+    read_env_str(fallback)?
+}
+
+priv fn read_env_bool(key: str) -> Option<bool> needs { std.sys.Env } fails { std.sys.IoError } {
+    let .Some(raw) = read_env_str(key)? else {
+        return .None
+    }
+    .Some(parse_bool_value(key, raw)?)
+}
+
+priv fn read_env_bool_pair(primary: str, fallback: str) -> Option<bool> needs { std.sys.Env } fails { std.sys.IoError } {
+    let p = read_env_bool(primary)?
+    if p is .Some(v) {
+        return .Some(v)
+    }
+    read_env_bool(fallback)?
+}
+
+priv fn read_env_port(key: str) -> Option<u16> needs { std.sys.Env } fails { std.sys.IoError } {
+    let .Some(raw) = read_env_str(key)? else {
+        return .None
+    }
+    .Some(parse_port_u16(raw.trim(), false, key)?)
+}
+
+priv fn read_bootstrap_pair(
+    name_key: str,
+    pass_key: str,
+) -> Option<(str, str)> needs { std.sys.Env } fails { std.sys.IoError } {
+    let name_opt = read_env_str(name_key)?
+    let pass_opt = read_env_str(pass_key)?
+    if name_opt.is_none() && pass_opt.is_none() {
+        return .None
+    }
+    // Fail closed if only one half of the credential pair is set or either is invalid/empty.
+    let .Some(name) = name_opt else {
+        fail std.sys.IoError { kind: .Invalid, path: name_key.clone() }
+    }
+    let .Some(pass) = pass_opt else {
+        fail std.sys.IoError { kind: .Invalid, path: pass_key.clone() }
+    }
+    if !is_valid_username(name) {
+        fail std.sys.IoError { kind: .Invalid, path: name_key.clone() }
+    }
+    if pass.is_empty() || has_nul_byte(pass) {
+        fail std.sys.IoError { kind: .Invalid, path: pass_key.clone() }
+    }
+    .Some((name, pass))
+}
+
+// --- Filesystem & path helpers ---
+
+priv fn resolve_runtime_data_dir(config_path: Option<str>) -> str {
+    let .Some(cp) = config_path else {
+        return "./data"
+    }
+    let parent = try {
+        std.path.parent(cp)?
+    } catch {
+        NotFound { .. } => return "./data"
+    }
+    if parent.is_empty() {
+        "./data"
+    } else {
+        std.path.join(parent, "data")
+    }
+}
+
+priv fn resolve_settings_path(cli_path: Option<str>) -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    if cli_path is .Some(p) {
+        return p.clone()
+    }
+    let env_opt = read_env_str("OWNFOIL_SETTINGS")?
+    if env_opt is .Some(env_p) {
+        if env_p.is_empty() {
+            fail std.sys.IoError { kind: .Invalid, path: "OWNFOIL_SETTINGS" }
+        }
+        return env_p
+    }
+    if is_dir_path("/app/config")? {
+        "/app/config/settings.yaml"
+    } else {
+        "./config/settings.yaml"
+    }
+}
+
+priv fn resolve_config_dir(settings_path: str) -> str {
+    let parent = try {
+        std.path.parent(settings_path)?
+    } catch {
+        NotFound { .. } => return "./config"
+    }
+    if parent.is_empty() {
+        "./config"
+    } else {
+        parent
+    }
+}
+
+priv fn path_exists(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    try {
+        let _ = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+        true
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => false
+        std.sys.IoError { kind: .NotDir, .. } => false
+        e => fail e
+    }
+}
+
+priv fn is_dir_path(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    try {
+        let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+        st.kind == .Dir
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => false
+        std.sys.IoError { kind: .NotDir, .. } => false
+        e => fail e
+    }
+}
+
+priv fn validate_library_root(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if root.is_empty() {
+        fail std.sys.IoError { kind: .Invalid, path: root.clone() }
+    }
+    let st_opt: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(root))?)
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => .None
+        e => fail e
+    }
+    if st_opt is .Some(st) {
+        if st.kind != .Dir {
+            fail std.sys.IoError { kind: .NotDir, path: root.clone() }
+        }
+    }
+}
+
+// --- Address & port validation ---
+
+priv fn parse_port_u16(raw: str, allow_zero: bool, label: str) -> u16 fails { std.sys.IoError } {
+    let .Some(n) = parse_strict_u64(raw) else {
+        fail std.sys.IoError { kind: .Invalid, path: label.clone() }
+    }
+    if n > 65535 || (!allow_zero && n == 0) {
+        fail std.sys.IoError { kind: .Invalid, path: label.clone() }
+    }
+    n.to_u16()
+}
+
+priv fn is_valid_ipv4(s: str) -> bool {
+    let parts = s.split(".")
+    if parts.len() != 4 {
+        return false
+    }
+    for part in parts {
+        if part.is_empty() || part.len() > 3 {
+            return false
+        }
+        if part.len() > 1 && part.byte(0) == '0' {
+            return false
+        }
+        let .Some(n) = parse_strict_u64(part) else {
+            return false
+        }
+        if n > 255 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_valid_ipv6(s: str) -> bool {
+    if s.is_empty() || s.len() > 45 {
+        return false
+    }
+    let has_double_colon = s.contains("::")
+    if has_double_colon {
+        let pair = try {
+            std.text.split_once(s, "::")?
+        } catch {
+            NotFound { .. } => return false
+        }
+        // Only one "::" allowed.
+        if pair.after.contains("::") {
+            return false
+        }
+        let left_count = count_ipv6_groups(pair.before)
+        let right_count = count_ipv6_groups(pair.after)
+        let .Some(lc) = left_count else { return false }
+        let .Some(rc) = right_count else { return false }
+        return lc + rc < 8
+    }
+    let count = count_ipv6_groups(s)
+    if count is .Some(c) {
+        c == 8
+    } else {
+        false
+    }
+}
+
+priv fn count_ipv6_groups(part: str) -> Option<u64> {
+    if part.is_empty() {
+        return .Some(0)
+    }
+    let groups = part.split(":")
+    let count: u64 = 0
+    for g in groups {
+        if g.is_empty() || g.len() > 4 {
+            return .None
+        }
+        let i: u64 = 0
+        while i < g.len() {
+            if !is_hex_char(g.byte(i)) {
+                return .None
+            }
+            i += 1
+        }
+        count += 1
+    }
+    .Some(count)
+}
+
+priv fn is_hex_char(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+// --- TOML config & runtime config parsing ---
+
+priv struct FileConfig {
+    bind: Option<(str, u16)> = .None
+    roots: Vec<str> = []
+    auth_file: Option<str> = .None
+    public_shop: Option<bool> = .None
+    insecure_admin_cookie: Option<bool> = .None
+    scan_interval_seconds: Option<u64> = .None
+    titledb_enabled: Option<bool> = .None
+    titledb_region: Option<str> = .None
+    titledb_language: Option<str> = .None
+    titledb_refresh_interval: Option<str> = .None
+    titledb_url_override: Option<str> = .None
+    shop_motd: Option<str> = .None
+    shop_encrypt: Option<bool> = .None
+    tinfoil_only_mode: Option<bool> = .None
+    shop_public_key: Option<str> = .None
+}
+
+priv struct RuntimeConfig {
+    titledb_enabled: Option<bool> = .None
+    titledb_region: Option<str> = .None
+    titledb_language: Option<str> = .None
+    titledb_refresh_interval: Option<str> = .None
+    titledb_url_override: Option<str> = .None
+    shop_motd: Option<str> = .None
+    shop_encrypt: Option<bool> = .None
+    tinfoil_only_mode: Option<bool> = .None
+    shop_public_key: Option<str> = .None
+}
+
+priv fn read_toml_config_file(path: str) -> FileConfig needs { std.sys.Fs } fails { std.sys.IoError } {
+    let raw = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.Malformed { .. } => fail std.sys.IoError { kind: .Invalid, path: path.clone() }
+        _ => ?
+    }
+    parse_file_config_toml(path, raw)?
+}
+
+priv fn read_runtime_config_file(path: str) -> RuntimeConfig needs { std.sys.Fs } fails { std.sys.IoError } {
+    let raw = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.Malformed { .. } => fail std.sys.IoError { kind: .Invalid, path: path.clone() }
+        _ => ?
+    }
+    parse_runtime_config_toml(path, raw)?
+}
+
+priv fn parse_file_config_toml(path: str, raw: str) -> FileConfig fails { std.sys.IoError } {
+    let cfg = FileConfig {}
+    let lines = split_lines_crlf(raw)
+    let section = ""
+    let i: u64 = 0
+    while i < lines.len() {
+        let stripped = strip_toml_comment(lines[i]).trim()
+        if stripped.is_empty() {
+            i += 1
+            continue
+        }
+        if stripped.starts_with("[") {
+            if stripped == "[titledb]" {
+                section = "titledb"
+                i += 1
+                continue
+            }
+            if stripped == "[shop]" {
+                section = "shop"
+                i += 1
+                continue
+            }
+            fail std.sys.IoError { kind: .Invalid, path: path.clone() }
+        }
+        let kv = parse_toml_kv_line(path, lines, i)?
+        let key = kv.0
+        let val = kv.1
+        i = kv.2
+
+        match section {
+            "" => match key {
+                "bind" => {
+                    let s = expect_toml_str(path, val)?
+                    cfg.bind = .Some(parse_bind_addr(s)?)
+                }
+                "library_root" | "library_folder" => {
+                    let s = expect_toml_str(path, val)?
+                    if s.is_empty() {
+                        fail std.sys.IoError { kind: .Invalid, path: path.clone() }
+                    }
+                    cfg.roots = [s]
+                }
+                "auth_file" => {
+                    let s = expect_toml_str(path, val)?
+                    if s.is_empty() {
+                        fail std.sys.IoError { kind: .Invalid, path: path.clone() }
+                    }
+                    cfg.auth_file = .Some(move s)
+                }
+                "public_shop" => cfg.public_shop = .Some(expect_toml_bool(path, val)?)
+                "insecure_admin_cookie" => cfg.insecure_admin_cookie = .Some(expect_toml_bool(path, val)?)
+                "scan_interval_seconds" => cfg.scan_interval_seconds = .Some(expect_toml_u64(path, val)?)
+                _ => fail std.sys.IoError { kind: .Invalid, path: path.clone() }
+            }
+            "titledb" => match key {
+                "enabled" => cfg.titledb_enabled = .Some(expect_toml_bool(path, val)?)
+                "region" => cfg.titledb_region = .Some(expect_toml_str(path, val)?)
+                "language" => cfg.titledb_language = .Some(expect_toml_str(path, val)?)
+                "refresh_interval" => cfg.titledb_refresh_interval = .Some(expect_toml_str(path, val)?)
+                "url_override" => cfg.titledb_url_override = .Some(expect_toml_str(path, val)?)
+                _ => fail std.sys.IoError { kind: .Invalid, path: path.clone() }
+            }
+            "shop" => match key {
+                "motd" => cfg.shop_motd = .Some(expect_toml_str(path, val)?)
+                "encrypt" => cfg.shop_encrypt = .Some(expect_toml_bool(path, val)?)
+                "tinfoil_only_mode" => cfg.tinfoil_only_mode = .Some(expect_toml_bool(path, val)?)
+                "public_key" => cfg.shop_public_key = .Some(expect_toml_str(path, val)?)
+                _ => fail std.sys.IoError { kind: .Invalid, path: path.clone() }
+            }
+            _ => fail std.sys.IoError { kind: .Invalid, path: path.clone() }
+        }
+    }
+    cfg
+}
+
+priv fn parse_runtime_config_toml(path: str, raw: str) -> RuntimeConfig fails { std.sys.IoError } {
+    let cfg = RuntimeConfig {}
+    let lines = split_lines_crlf(raw)
+    let section = ""
+    let i: u64 = 0
+    while i < lines.len() {
+        let stripped = strip_toml_comment(lines[i]).trim()
+        if stripped.is_empty() {
+            i += 1
+            continue
+        }
+        if stripped.starts_with("[") {
+            if stripped == "[titledb]" {
+                section = "titledb"
+                i += 1
+                continue
+            }
+            if stripped == "[shop]" {
+                section = "shop"
+                i += 1
+                continue
+            }
+            fail std.sys.IoError { kind: .Invalid, path: path.clone() }
+        }
+        let kv = parse_toml_kv_line(path, lines, i)?
+        let key = kv.0
+        let val = kv.1
+        i = kv.2
+
+        match section {
+            "titledb" => match key {
+                "enabled" => cfg.titledb_enabled = .Some(expect_toml_bool(path, val)?)
+                "region" => cfg.titledb_region = .Some(expect_toml_str(path, val)?)
+                "language" => cfg.titledb_language = .Some(expect_toml_str(path, val)?)
+                "refresh_interval" => cfg.titledb_refresh_interval = .Some(expect_toml_str(path, val)?)
+                "url_override" => cfg.titledb_url_override = .Some(expect_toml_str(path, val)?)
+                _ => fail std.sys.IoError { kind: .Invalid, path: path.clone() }
+            }
+            "shop" => match key {
+                "motd" => cfg.shop_motd = .Some(expect_toml_str(path, val)?)
+                "encrypt" => cfg.shop_encrypt = .Some(expect_toml_bool(path, val)?)
+                "tinfoil_only_mode" => cfg.tinfoil_only_mode = .Some(expect_toml_bool(path, val)?)
+                "public_key" => cfg.shop_public_key = .Some(expect_toml_str(path, val)?)
+                _ => fail std.sys.IoError { kind: .Invalid, path: path.clone() }
+            }
+            _ => fail std.sys.IoError { kind: .Invalid, path: path.clone() }
+        }
+    }
+    cfg
+}
+
+// --- Shared minimal TOML primitives (used by config.blood and auth.blood) ---
+
+priv enum TomlValue {
+    Str(str)
+    Bool(bool)
+    Int(u64)
+}
+
+priv fn expect_toml_str(path: str, v: TomlValue) -> str fails { std.sys.IoError } {
+    match v {
+        .Str(s) => s.clone()
+        _ => fail std.sys.IoError { kind: .Invalid, path: path.clone() }
+    }
+}
+
+priv fn expect_toml_bool(path: str, v: TomlValue) -> bool fails { std.sys.IoError } {
+    match v {
+        .Bool(b) => b
+        _ => fail std.sys.IoError { kind: .Invalid, path: path.clone() }
+    }
+}
+
+priv fn expect_toml_u64(path: str, v: TomlValue) -> u64 fails { std.sys.IoError } {
+    match v {
+        .Int(n) => n
+        _ => fail std.sys.IoError { kind: .Invalid, path: path.clone() }
+    }
+}
+
+priv fn split_lines_crlf(raw: str) -> Vec<str> {
+    let text = if raw.len() >= 3 && raw.byte(0) == 239 && raw.byte(1) == 187 && raw.byte(2) == 191 {
+        raw[3..raw.len()].clone()
+    } else {
+        raw.clone()
+    }
+    let out: Vec<str> = []
+    let lines = text.split("\n")
+    for line in lines {
+        if line.ends_with("\r") {
+            out.push(line[0..line.len() - 1].clone())
+        } else {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+priv fn strip_toml_comment(line: str) -> str {
+    let in_double = false
+    let in_single = false
+    let escaped = false
+    let i: u64 = 0
+    while i < line.len() {
+        let b = line.byte(i)
+        if in_double {
+            if escaped {
+                escaped = false
+            } else if b == '\\' {
+                escaped = true
+            } else if b == '"' {
+                in_double = false
+            }
+        } else if in_single {
+            if b == '\'' {
+                in_single = false
+            }
+        } else {
+            if b == '"' {
+                in_double = true
+            } else if b == '\'' {
+                in_single = true
+            } else if b == '#' {
+                return line[0..i].clone()
+            }
+        }
+        i += 1
+    }
+    line.clone()
+}
+
+priv fn parse_toml_kv_line(
+    path: str,
+    lines: Vec<str>,
+    start_idx: u64,
+) -> (str, TomlValue, u64) fails { std.sys.IoError } {
+    let line = lines[start_idx]
+    let pair = try {
+        std.text.split_once(line, "=")?
+    } catch {
+        NotFound { .. } => fail std.sys.IoError { kind: .Invalid, path: path.clone() }
+    }
+    let key = pair.before.trim()
+    if !is_valid_toml_key(key) {
+        fail std.sys.IoError { kind: .Invalid, path: path.clone() }
+    }
+    let rhs = pair.after.trim()
+    if rhs.starts_with("\"\"\"") {
+        let parsed = parse_toml_multiline_basic(path, lines, start_idx, rhs[3..rhs.len()])?
+        return (key, .Str(parsed.0), parsed.1)
+    }
+    if rhs.starts_with("'''") {
+        let parsed = parse_toml_multiline_literal(path, lines, start_idx, rhs[3..rhs.len()])?
+        return (key, .Str(parsed.0), parsed.1)
+    }
+    let clean_rhs = strip_toml_comment(rhs).trim()
+    let val = parse_toml_scalar(path, clean_rhs)?
+    (key, move val, start_idx + 1)
+}
+
+priv fn is_valid_toml_key(key: str) -> bool {
+    if key.is_empty() {
+        return false
+    }
+    let i: u64 = 0
+    while i < key.len() {
+        let b = key.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+        if !ok {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn parse_toml_scalar(path: str, raw: str) -> TomlValue fails { std.sys.IoError } {
+    if raw.is_empty() {
+        fail std.sys.IoError { kind: .Invalid, path: path.clone() }
+    }
+    if raw.starts_with("\"") {
+        let s = parse_toml_basic_string(path, raw)?
+        return .Str(move s)
+    }
+    if raw.starts_with("'") {
+        if raw.len() < 2 || !raw.ends_with("'") {
+            fail std.sys.IoError { kind: .Invalid, path: path.clone() }
+        }
+        let inner = raw[1..raw.len() - 1].clone()
+        if inner.contains("'") {
+            fail std.sys.IoError { kind: .Invalid, path: path.clone() }
+        }
+        return .Str(move inner)
+    }
+    if raw == "true" {
+        return .Bool(true)
+    }
+    if raw == "false" {
+        return .Bool(false)
+    }
+    // Unsigned integer (with optional `_` separators).
+    let digits = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b == '_' {
+            if i == 0 || i + 1 == raw.len() {
+                fail std.sys.IoError { kind: .Invalid, path: path.clone() }
+            }
+        } else if b >= '0' && b <= '9' {
+            digits.push_byte(b)
+        } else {
+            fail std.sys.IoError { kind: .Invalid, path: path.clone() }
+        }
+        i += 1
+    }
+    let digit_str = try {
+        digits.to_str()?
+    } catch {
+        std.Malformed { .. } => fail std.sys.IoError { kind: .Invalid, path: path.clone() }
+    }
+    let .Some(n) = parse_strict_u64(digit_str) else {
+        fail std.sys.IoError { kind: .Invalid, path: path.clone() }
+    }
+    .Int(n)
+}
+
+priv fn parse_toml_basic_string(path: str, raw: str) -> str fails { std.sys.IoError } {
+    if raw.len() < 2 || raw.byte(0) != '"' {
+        fail std.sys.IoError { kind: .Invalid, path: path.clone() }
+    }
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 1
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b == '"' {
+            if i + 1 != raw.len() {
+                fail std.sys.IoError { kind: .Invalid, path: path.clone() }
+            }
+            return try {
+                out.to_str()?
+            } catch {
+                std.Malformed { .. } => fail std.sys.IoError { kind: .Invalid, path: path.clone() }
+            }
+        }
+        if b == '\\' {
+            if i + 1 >= raw.len() {
+                fail std.sys.IoError { kind: .Invalid, path: path.clone() }
+            }
+            let esc = raw.byte(i + 1)
+            match esc {
+                '"' => out.push_byte('"')
+                '\\' => out.push_byte('\\')
+                'n' => out.push_byte('\n')
+                'r' => out.push_byte('\r')
+                't' => out.push_byte('\t')
+                'b' => out.push_byte(8)
+                'f' => out.push_byte(12)
+                _ => fail std.sys.IoError { kind: .Invalid, path: path.clone() }
+            }
+            i += 2
+            continue
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    fail std.sys.IoError { kind: .Invalid, path: path.clone() }
+}
+
+priv fn parse_toml_multiline_basic(
+    path: str,
+    lines: Vec<str>,
+    start_idx: u64,
+    first_rest: str,
+) -> (str, u64) fails { std.sys.IoError } {
+    let body = ""
+    let idx = start_idx
+    // Check if closing """ is on the same line.
+    let same: Option<std.text.Pair> = try {
+        .Some(std.text.split_once(first_rest, "\"\"\"")?)
+    } catch {
+        NotFound { .. } => .None
+    }
+    if same is .Some(pair) {
+        if !strip_toml_comment(pair.after).trim().is_empty() {
+            fail std.sys.IoError { kind: .Invalid, path: path.clone() }
+        }
+        let decoded = unescape_toml_multiline(path, pair.before)?
+        return (decoded, start_idx + 1)
+    }
+    // Trim immediate newline after opening """ (per TOML spec).
+    if !first_rest.is_empty() {
+        body.push(first_rest)
+        body.push("\n")
+    }
+    idx += 1
+    while idx < lines.len() {
+        let line = lines[idx]
+        let close: Option<std.text.Pair> = try {
+            .Some(std.text.split_once(line, "\"\"\"")?)
+        } catch {
+            NotFound { .. } => .None
+        }
+        if close is .Some(pair) {
+            if !strip_toml_comment(pair.after).trim().is_empty() {
+                fail std.sys.IoError { kind: .Invalid, path: path.clone() }
+            }
+            body.push(pair.before)
+            let decoded = unescape_toml_multiline(path, body)?
+            return (decoded, idx + 1)
+        }
+        body.push(line)
+        body.push("\n")
+        idx += 1
+    }
+    fail std.sys.IoError { kind: .Invalid, path: path.clone() }
+}
+
+priv fn unescape_toml_multiline(path: str, raw: str) -> str fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b == '\\' {
+            if i + 1 >= raw.len() {
+                fail std.sys.IoError { kind: .Invalid, path: path.clone() }
+            }
+            let esc = raw.byte(i + 1)
+            match esc {
+                '"' => out.push_byte('"')
+                '\\' => out.push_byte('\\')
+                'n' => out.push_byte('\n')
+                'r' => out.push_byte('\r')
+                't' => out.push_byte('\t')
+                'b' => out.push_byte(8)
+                'f' => out.push_byte(12)
+                _ => fail std.sys.IoError { kind: .Invalid, path: path.clone() }
+            }
+            i += 2
+            continue
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => fail std.sys.IoError { kind: .Invalid, path: path.clone() }
+    }
+}
+
+priv fn parse_toml_multiline_literal(
+    path: str,
+    lines: Vec<str>,
+    start_idx: u64,
+    first_rest: str,
+) -> (str, u64) fails { std.sys.IoError } {
+    let body = ""
+    let same: Option<std.text.Pair> = try {
+        .Some(std.text.split_once(first_rest, "'''")?)
+    } catch {
+        NotFound { .. } => .None
+    }
+    if same is .Some(pair) {
+        if !strip_toml_comment(pair.after).trim().is_empty() {
+            fail std.sys.IoError { kind: .Invalid, path: path.clone() }
+        }
+        return (pair.before, start_idx + 1)
+    }
+    if !first_rest.is_empty() {
+        body.push(first_rest)
+        body.push("\n")
+    }
+    let idx = start_idx + 1
+    while idx < lines.len() {
+        let line = lines[idx]
+        let close: Option<std.text.Pair> = try {
+            .Some(std.text.split_once(line, "'''")?)
+        } catch {
+            NotFound { .. } => .None
+        }
+        if close is .Some(pair) {
+            if !strip_toml_comment(pair.after).trim().is_empty() {
+                fail std.sys.IoError { kind: .Invalid, path: path.clone() }
+            }
+            body.push(pair.before)
+            return (body, idx + 1)
+        }
+        body.push(line)
+        body.push("\n")
+        idx += 1
+    }
+    fail std.sys.IoError { kind: .Invalid, path: path.clone() }
+}
+
+// --- Minimal Ownfoil YAML settings subset reader ---
+
+priv struct YamlSettings {
+    library_paths: Vec<str> = []
+    titles_region: Option<str> = .None
+    titles_language: Option<str> = .None
+    shop_public: Option<bool> = .None
+    shop_motd: Option<str> = .None
+    shop_encrypt: Option<bool> = .None
+}
+
+priv fn read_yaml_settings_file(path: str) -> YamlSettings needs { std.sys.Fs } fails { std.sys.IoError } {
+    let raw = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.Malformed { .. } => fail std.sys.IoError { kind: .Invalid, path: path.clone() }
+        _ => ?
+    }
+    parse_yaml_settings(path, raw)?
+}
+
+priv fn parse_yaml_settings(path: str, raw: str) -> YamlSettings fails { std.sys.IoError } {
+    let out = YamlSettings {}
+    let lines = split_lines_crlf(raw)
+    let indents: Vec<u64> = []
+    let keys: Vec<str> = []
+
+    for line in lines {
+        let clean = strip_yaml_comment(line)
+        let trimmed = clean.trim()
+        if trimmed.is_empty() || trimmed == "---" || trimmed == "..." {
+            continue
+        }
+        let indent = leading_spaces(clean)
+
+        if trimmed.starts_with("-") {
+            // Pop sections strictly deeper than this sequence item (keep parent key at same or shallower indent).
+            while !indents.is_empty() && indents[indents.len() - 1] > indent {
+                let _ = indents.pop() catch { NotFound { .. } => break }
+                let _ = keys.pop() catch { NotFound { .. } => break }
+            }
+            if yaml_path_is2(keys, "library", "paths") {
+                let item = trimmed[1..trimmed.len()].trim()
+                if item.starts_with("path:") {
+                    let p = parse_yaml_scalar(path, item[5..item.len()].trim())?
+                    if !p.is_empty() {
+                        out.library_paths.push(move p)
+                    }
+                } else if !item.is_empty() {
+                    let p = parse_yaml_scalar(path, item)?
+                    if !p.is_empty() {
+                        out.library_paths.push(move p)
+                    }
+                }
+            }
+            continue
+        }
+
+        while !indents.is_empty() && indents[indents.len() - 1] >= indent {
+            let _ = indents.pop() catch { NotFound { .. } => break }
+            let _ = keys.pop() catch { NotFound { .. } => break }
+        }
+
+        let pair = try {
+            std.text.split_once(trimmed, ":")?
+        } catch {
+            NotFound { .. } => {
+                if indent == 0 {
+                    fail std.sys.IoError { kind: .Invalid, path: path.clone() }
+                }
+                continue
+            }
+        }
+        let key = pair.before.trim()
+        let val = pair.after.trim()
+
+        if val.is_empty() {
+            indents.push(indent)
+            keys.push(move key)
+            continue
+        }
+
+        if keys.len() == 1 {
+            let top = keys[0].clone()
+            if top == "library" && key == "paths" && val.starts_with("[") && val.ends_with("]") {
+                let inner = val[1..val.len() - 1].trim()
+                if !inner.is_empty() {
+                    for elem in inner.split(",") {
+                        let p = parse_yaml_scalar(path, elem.trim())?
+                        if !p.is_empty() {
+                            out.library_paths.push(move p)
+                        }
+                    }
+                }
+            } else if top == "titles" && key == "region" {
+                out.titles_region = .Some(parse_yaml_scalar(path, val)?)
+            } else if top == "titles" && key == "language" {
+                out.titles_language = .Some(parse_yaml_scalar(path, val)?)
+            } else if top == "shop" && key == "public" {
+                out.shop_public = .Some(parse_bool_value("shop.public", parse_yaml_scalar(path, val)?)?)
+            } else if top == "shop" && key == "motd" {
+                out.shop_motd = .Some(parse_yaml_scalar(path, val)?)
+            } else if top == "shop" && key == "encrypt" {
+                // Legacy flat shop.encrypt migration (matches upstream migrate_legacy_shop).
+                out.shop_encrypt = .Some(parse_bool_value("shop.encrypt", parse_yaml_scalar(path, val)?)?)
+            }
+        } else if keys.len() == 2 {
+            if yaml_path_is2(keys, "library", "paths") && key == "path" {
+                let p = parse_yaml_scalar(path, val)?
+                if !p.is_empty() {
+                    out.library_paths.push(move p)
+                }
+            }
+        } else if keys.len() == 3 {
+            if keys[0] == "shop" && keys[1] == "clients" && keys[2] == "tinfoil" && key == "encrypt" {
+                out.shop_encrypt = .Some(parse_bool_value("shop.clients.tinfoil.encrypt", parse_yaml_scalar(path, val)?)?)
+            }
+        }
+    }
+    out
+}
+
+priv fn yaml_path_is2(keys: Vec<str>, k0: str, k1: str) -> bool {
+    keys.len() == 2 && keys[0] == k0 && keys[1] == k1
+}
+
+priv fn leading_spaces(line: str) -> u64 {
+    let i: u64 = 0
+    while i < line.len() && line.byte(i) == ' ' {
+        i += 1
+    }
+    i
+}
+
+priv fn strip_yaml_comment(line: str) -> str {
+    let in_double = false
+    let in_single = false
+    let escaped = false
+    let i: u64 = 0
+    while i < line.len() {
+        let b = line.byte(i)
+        if in_double {
+            if escaped {
+                escaped = false
+            } else if b == '\\' {
+                escaped = true
+            } else if b == '"' {
+                in_double = false
+            }
+        } else if in_single {
+            if b == '\'' {
+                in_single = false
+            }
+        } else {
+            if b == '"' {
+                in_double = true
+            } else if b == '\'' {
+                in_single = true
+            } else if b == '#' && (i == 0 || is_ascii_ws(line.byte(i - 1))) {
+                return line[0..i].clone()
+            }
+        }
+        i += 1
+    }
+    line.clone()
+}
+
+priv fn parse_yaml_scalar(path: str, raw: str) -> str fails { std.sys.IoError } {
+    if raw.starts_with("\"") {
+        return parse_toml_basic_string(path, raw)?
+    }
+    if raw.starts_with("'") {
+        if raw.len() < 2 || !raw.ends_with("'") {
+            fail std.sys.IoError { kind: .Invalid, path: path.clone() }
+        }
+        let inner = raw[1..raw.len() - 1].clone()
+        return inner.replace("''", "'")
+    }
+    raw.clone()
+}

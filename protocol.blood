@@ -1,0 +1,54 @@
+namespace ownfoil
+
+priv fn handshake(cfg: Config, uid: str) -> http.Response {
+    let motd = std.json.encode(cfg.motd)
+    let id = std.json.encode(uid)
+    let visible = authorized(cfg, "")
+    json("{\"uid\":$id,\"name\":\"Ownfoil\",\"version\":\"0.1.0\",\"protocol_version\":1,\"motd\":$motd,\"public\":$visible,\"remote\":\"\",\"features\":{\"shop\":true,\"resumable_download\":true,\"dumps_upload\":false,\"save_backup\":false,\"resumable_upload\":false}}")
+}
+
+// The version endpoint exposes relative paths but never library roots.
+@derive(std.Json)
+priv struct VersionFile {
+    priv id: u64,
+    priv relative_path: str,
+    priv name: str,
+    priv size: u64,
+    priv title_id: str,
+    priv version: Option<u64>,
+    priv kind: str,
+}
+
+priv fn versions_response(games: Vec<Game>, arg: str) -> http.Response {
+    let key = std.text.ascii_upper_str(arg)
+    let files: Vec<VersionFile> = []
+    for g in games {
+        if g.title_id is .Some(id) && id == key {
+            files.push(VersionFile {
+                id: g.id, relative_path: g.relative_path.clone(), name: g.name.clone(),
+                size: g.size, title_id: id.clone(), version: g.version, kind: g.kind.clone()
+            })
+        }
+    }
+    if files.is_empty() { return http.Response.text(404, r#"{"error":"title not found"}"#).with_content_type("application/json") }
+    json("{\"title_id\":${std.json.encode(key)},\"files\":${std.json.encode(files)}}")
+}
+
+priv fn setup_json(cfg: Config) -> str {
+    let visible = cfg.public_shop
+    let other = !cfg.tinfoil_only_mode
+    "{\"host\":\"\",\"external_ip\":null,\"public\":$visible,\"clients\":{\"tinfoil\":true,\"cyberfoil\":$other,\"sphaira\":$other},\"filters\":[\"base\",\"update\",\"dlc\",\"multi\"]}"
+}
+
+priv fn native_target(games: Vec<Game>, req: http.Request) -> Option<u64> {
+    let raw = std.text.from_utf8_slice(req.path()) ?? return .None
+    let path = sanitize_relative_path(raw) ?? return .None
+    let parts = path.split("/")
+    let first = parts[0].clone()
+    let filtered = first == "base" || first == "update" || first == "dlc" || first == "multi"
+    let rel = if filtered && parts.len() > 1 { path[first.len() + 1..path.len()].clone() } else { path.clone() }
+    for i in 0..games.len() {
+        if (!filtered || games[i].kind == first) && games[i].relative_path == rel { return .Some(i) }
+    }
+    .None
+}

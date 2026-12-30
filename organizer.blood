@@ -1,0 +1,31 @@
+namespace ownfoil
+
+@derive(std.Json)
+priv struct MovePreview {
+    priv source: str,
+    priv destination: str,
+}
+
+// Preview only. The default upstream templates for a single base, update or
+// DLC all use the same filename-derived title and application names.
+priv fn preview_moves(games: Vec<Game>) -> Vec<MovePreview> {
+    let moves: Vec<MovePreview> = []
+    for g in games {
+        let .Some(id) = g.title_id else { continue }
+        let .Some(ext) = std.path.extension_view(g.name) else { continue }
+        if ext.len() + 1 >= g.name.len() { continue }
+        let stem: str = g.name[0..g.name.len() - ext.len() - 1].clone()
+        let label = stem.split("[")[0].trim()
+        let title = if label.is_empty() { "Unknown" } else { label.clone() }
+        if title == "." || title == ".." || title.contains("/") || title.contains("\\") { continue }
+        let version = g.version ?? 0
+        let destination = "$title/$title [$id][v$version].$ext"
+        if destination != g.relative_path {
+            moves.push(MovePreview { source: g.relative_path.clone(), destination })
+        }
+    }
+    move moves
+}
+
+@derive(std.Json)
+priv struct ScanRequest { priv path: Option<str> }

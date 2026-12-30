@@ -1,0 +1,30 @@
+namespace ownfoil
+
+priv fn discovery_socket(addr: u32) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let bind = if addr >> 24 == 127 { http.LOOPBACK } else { http.ANY_ADDR }
+    let socket = std.sys.bind_udp(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(bind), 8465))?
+    errdefer std.sys.Net.close_quiet(move socket)
+    std.sys.Net.set_nonblocking(socket, true)?
+    move socket
+}
+
+priv fn discovery_payload(cfg: Config, uid: str) -> str {
+    let id = std.json.encode(uid)
+    let visible = authorized(cfg, "")
+    "{\"magic\":\"OWNFOIL\",\"uid\":$id,\"name\":\"Ownfoil\",\"version\":\"0.1.0\",\"port\":${cfg.port},\"remote\":\"\",\"public\":$visible}"
+}
+
+priv layer Discover(socket: std.os.Fd, move payload: str): http.Ticker needs { std.sys.Net } {
+    fn on_tick(_now: u64) -> http.TickAction {
+        // Bound discovery work per reactor turn so downloads keep making progress.
+        let buf = std.bytes.Bytes.with_capacity(1024)
+        for _ in 0..8 {
+            buf.clear()
+            let .Ok(packet) = try std.sys.Net.recv_from(socket, mut buf, 1024) else { break }
+            if (buf.to_str() ?? "").trim() == "OWNFOIL_DISCOVER" {
+                let _ = std.sys.Net.send_to(socket, packet.addr, payload) ?? 0
+            }
+        }
+        .Continue
+    }
+}

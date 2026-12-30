@@ -1,0 +1,351 @@
+namespace ownfoil
+
+priv fn mk_game(
+    id: u64,
+    rel: str,
+    name: str,
+    size: u64,
+    title_id: Option<str>,
+    version: Option<u64>,
+    kind: str,
+) -> Game {
+    Game {
+        id: id
+        root: "/library"
+        relative_path: rel.clone()
+        name: name.clone()
+        size: size
+        title_id: title_id.clone()
+        version: version
+        kind: kind.clone()
+    }
+}
+
+test "derive_base_title_id handles base, update, dlc, and invalid inputs" {
+    assert derive_base_title_id("base", .Some("0100abcd12340000")) == .Some("0100ABCD12340000")
+    assert derive_base_title_id("unknown", .Some("0100abcd12340000")) == .Some("0100ABCD12340000")
+    assert derive_base_title_id("update", .Some("0100ABCD12340800")) == .Some("0100ABCD12340000")
+    assert derive_base_title_id("dlc", .Some("0100ABCD12341001")) == .Some("0100ABCD12340000")
+    assert derive_base_title_id("dlc", .Some("0100000000001000")) == .Some("0100000000000000")
+    assert derive_base_title_id("dlc", .Some("0000000000000001")) == .None
+    assert derive_base_title_id("base", .Some("short")) == .None
+    assert derive_base_title_id("base", .Some("0100GGGG12340000")) == .None
+    assert derive_base_title_id("base", .None) == .None
+}
+
+test "encode_path_segments matches upstream PATH_SEGMENT_ENCODE_SET" {
+    assert encode_path_segments("dir/My Game [v0]#1%?{a}.nsp") == "dir/My%20Game%20[v0]%231%25%3F%7Ba%7D.nsp"
+    assert encode_path_segments("café/game.nsp") == "caf%C3%A9/game.nsp"
+}
+
+test "shop_json matches upstream ShopRootResponse wire format" {
+    let games: Vec<Game> = [
+        mk_game(0, "demo.nsp", "demo.nsp", 10, .Some("0100000000000000"), .Some(0), "base")
+        mk_game(42, "sub/mario.nsp", "mario.nsp", 2048, .Some("0100111122220000"), .Some(0), "base")
+    ]
+    let raw = shop_json(games, "ok")
+    assert raw == "{\"success\":\"ok\",\"files\":[{\"url\":\"/api/get_game/1#demo.nsp\",\"size\":10},{\"url\":\"/api/get_game/42#mario.nsp\",\"size\":2048}]}"
+
+    let with_ref = shop_json_with_referrer(games, "Welcome", .Some("https://shop.local/"))
+    assert with_ref.contains("\"referrer\":\"https://shop.local/\"")
+    assert with_ref.contains("\"success\":\"Welcome\"")
+
+    let empty: Vec<Game> = []
+    assert shop_json(empty, "ok") == "{\"success\":\"ok\",\"files\":[]}"
+}
+
+test "catalog_json matches upstream CatalogResponse wire format" {
+    let games: Vec<Game> = [
+        mk_game(0, "sub/My Game #1.nsp", "My Game #1.nsp", 500, .None, .None, "unknown")
+        mk_game(7, "zelda.nsp", "zelda.nsp", 9000, .Some("0100ABCD12340000"), .Some(65536), "update")
+    ]
+    let raw = catalog_json(games)
+    let raw_bytes = std.bytes.of_str(raw)
+    let root = std.json.Cursor.new(raw_bytes)
+    assert root.field("total")?.as_u64()? == 2
+    assert root.field("success")?.as_str()? == "ok"
+    assert root.field("directories")?.raw()?.len() == 2
+
+    let entries = root.field("entries")?
+    let e0 = entries.index(0)?
+    assert e0.field("id")?.as_str()? == "sub/My Game #1.nsp"
+    assert e0.field("url")?.as_str()? == "/download/sub/My%20Game%20%231.nsp"
+    e0.field("title_id")?.as_null()?
+    e0.field("version")?.as_null()?
+    assert e0.opt_field("titleid")?.is_none()
+    assert e0.opt_field("titleId")?.is_none()
+    assert e0.opt_field("ver")?.is_none()
+    assert e0.field("kind")?.as_str()? == "unknown"
+    assert e0.field("type")?.as_str()? == "unknown"
+
+    let e1 = entries.index(1)?
+    assert e1.field("id")?.as_str()? == "7"
+    assert e1.field("url")?.as_str()? == "/api/get_game/7#zelda.nsp"
+    assert e1.field("title_id")?.as_str()? == "0100ABCD12340000"
+    assert e1.field("titleid")?.as_str()? == "0100ABCD12340000"
+    assert e1.field("titleId")?.as_str()? == "0100ABCD12340000"
+    assert e1.field("version")?.as_u64()? == 65536
+    assert e1.field("ver")?.as_u64()? == 65536
+    assert e1.field("kind")?.as_str()? == "update"
+    assert e1.field("type")?.as_str()? == "update"
+
+    let files = root.field("files")?
+    let f1 = files.index(1)?
+    assert f1.field("id")?.as_str()? == "7"
+    assert f1.field("url")?.as_str()? == "/api/get_game/7#zelda.nsp"
+    assert f1.field("titleId")?.as_str()? == "0100ABCD12340000"
+    assert f1.field("ver")?.as_u64()? == 65536
+
+    let sections = root.field("sections")?
+    assert sections.index(0)?.field("id")?.as_str()? == "new"
+    assert sections.index(0)?.field("label")?.as_str()? == "New"
+    assert sections.index(4)?.field("id")?.as_str()? == "all"
+    assert sections.index(4)?.field("label")?.as_str()? == "All"
+}
+
+test "sections_json deduplicates updates/dlc, sorts, applies limit, and preserves wire fields" {
+    let games: Vec<Game> = [
+        mk_game(10, "zeta.nsp", "Zeta.nsp", 100, .Some("0100AAAA00000000"), .Some(0), "base")
+        mk_game(20, "alpha.nsp", "alpha.nsp", 200, .Some("0100BBBB00000000"), .Some(0), "base")
+        mk_game(0, "upd-old.nsp", "upd-old.nsp", 50, .Some("0100ABCD12340800"), .Some(65536), "update")
+        mk_game(0, "upd-new.nsp", "upd-new.nsp", 60, .Some("0100ABCD12340800"), .Some(131072), "update")
+        mk_game(0, "dlc.nsp", "dlc.nsp", 30, .Some("0100ABCD12341001"), .Some(0), "dlc")
+    ]
+    let raw = sections_json(games, "foo=1&limit=1")
+    let raw_bytes = std.bytes.of_str(raw)
+    let root = std.json.Cursor.new(raw_bytes)
+    let secs = root.field("sections")?
+
+    // Section 0: new (base sorted by file_id desc => 20 before 10, limited to 1)
+    let s_new = secs.index(0)?
+    assert s_new.field("id")?.as_str()? == "new"
+    assert s_new.field("title")?.as_str()? == "New"
+    assert s_new.opt_field("total")?.is_none()
+    assert s_new.opt_field("truncated")?.is_none()
+    let new_item = s_new.field("items")?.index(0)?
+    assert new_item.field("file_id")?.as_u64()? == 20
+    assert new_item.field("name")?.as_str()? == "alpha.nsp"
+    assert new_item.field("icon_url")?.as_str()? == "/api/shop/icon/0100BBBB00000000.png"
+    assert new_item.field("iconUrl")?.as_str()? == "/api/shop/icon/0100BBBB00000000.png"
+    let second_new = try s_new.field("items")?.index(1)
+    assert second_new.is_err()
+
+    // Section 1: recommended
+    let s_rec = secs.index(1)?
+    assert s_rec.field("id")?.as_str()? == "recommended"
+    assert s_rec.field("items")?.index(0)?.field("file_id")?.as_u64()? == 20
+
+    // Section 2: updates (only latest version 131072 kept, base title_id derived)
+    let s_upd = secs.index(2)?
+    assert s_upd.field("id")?.as_str()? == "updates"
+    let upd_item = s_upd.field("items")?.index(0)?
+    assert upd_item.field("title_id")?.as_str()? == "0100ABCD12340000"
+    assert upd_item.field("app_id")?.as_str()? == "0100ABCD12340800"
+    assert upd_item.field("app_version")?.as_str()? == "131072"
+    assert upd_item.field("app_type")?.as_str()? == "UPDATE"
+    assert upd_item.field("url")?.as_str()? == "/api/get_game/4#upd-new.nsp"
+
+    // Section 3: dlc (derived base title_id)
+    let s_dlc = secs.index(3)?
+    assert s_dlc.field("id")?.as_str()? == "dlc"
+    let dlc_item = s_dlc.field("items")?.index(0)?
+    assert dlc_item.field("title_id")?.as_str()? == "0100ABCD12340000"
+    assert dlc_item.field("app_id")?.as_str()? == "0100ABCD12341001"
+    assert dlc_item.field("app_type")?.as_str()? == "DLC"
+
+    // Section 4: all (untruncated: 2 base + 1 latest update + 1 dlc = 4, sorted case-insensitively)
+    let s_all = secs.index(4)?
+    assert s_all.field("id")?.as_str()? == "all"
+    assert s_all.field("total")?.as_u64()? == 4
+    assert !s_all.field("truncated")?.as_bool()?
+    assert s_all.field("items")?.index(0)?.field("name")?.as_str()? == "alpha.nsp"
+    assert s_all.field("items")?.index(1)?.field("name")?.as_str()? == "dlc.nsp"
+    assert s_all.field("items")?.index(2)?.field("name")?.as_str()? == "upd-new.nsp"
+    assert s_all.field("items")?.index(3)?.field("name")?.as_str()? == "Zeta.nsp"
+}
+
+test "sections_json new falls back to all when no base items and clamps limit=0" {
+    let games: Vec<Game> = [
+        mk_game(0, "update.nsp", "update.nsp", 10, .Some("0100000000000800"), .Some(65536), "update")
+    ]
+    let raw = sections_json(games, "limit=0")
+    let raw_bytes = std.bytes.of_str(raw)
+    let root = std.json.Cursor.new(raw_bytes)
+    let secs = root.field("sections")?
+    assert secs.index(0)?.field("items")?.index(0)?.field("name")?.as_str()? == "update.nsp"
+    assert secs.index(1)?.field("items")?.index(0)?.field("name")?.as_str()? == "update.nsp"
+
+    let empty_raw = sections_json([], "")
+    let empty_bytes = std.bytes.of_str(empty_raw)
+    let empty_root = std.json.Cursor.new(empty_bytes)
+    let empty_all = empty_root.field("sections")?.index(4)?
+    assert empty_all.field("total")?.as_u64()? == 0
+    assert !empty_all.field("truncated")?.as_bool()?
+}
+
+test "titles_json builds owned games, update versions, and synthetic unowned BASE" {
+    let games: Vec<Game> = [
+        // Game A: base + 2 updates (with duplicate version)
+        mk_game(1, "zelda.nsp", "Zelda Base.nsp", 1000, .Some("0100AAAA00000000"), .Some(0), "base")
+        mk_game(2, "zelda-u2.nsp", "Zelda Upd2.nsp", 200, .Some("0100AAAA00000800"), .Some(131072), "update")
+        mk_game(3, "zelda-u1.nsp", "Zelda Upd1.nsp", 100, .Some("0100AAAA00000800"), .Some(65536), "update")
+        mk_game(4, "zelda-u1-dup.nsp", "Zelda Upd1b.nsp", 100, .Some("0100AAAA00000800"), .Some(65536), "update")
+        // Game B: update-only + dlc (no base) => should synthesize unowned BASE + owned DLC
+        mk_game(5, "orphan-u.nsp", "Orphan Upd.nsp", 50, .Some("0100BBBB00000800"), .Some(65536), "update")
+        mk_game(6, "orphan-dlc.nsp", "Alpha DLC.nsp", 25, .Some("0100BBBB00001001"), .Some(0), "dlc")
+    ]
+
+    let raw = titles_json(games)
+    let raw_bytes = std.bytes.of_str(raw)
+    let root = std.json.Cursor.new(raw_bytes)
+    assert root.field("total")?.as_u64()? == 3
+
+    // Sorted by title_id_name ascending: "Alpha DLC.nsp", "Unrecognized", "Zelda Base.nsp"
+    let list = root.field("games")?
+
+    let g0 = list.index(0)?
+    assert g0.field("name")?.as_str()? == "Alpha DLC.nsp"
+    assert g0.field("app_type")?.as_str()? == "DLC"
+    assert g0.field("title_id")?.as_str()? == "0100BBBB00000000"
+    assert g0.field("app_id")?.as_str()? == "0100BBBB00001001"
+    assert g0.field("owned")?.as_bool()?
+    assert !g0.field("has_base")?.as_bool()?
+    assert g0.field("has_latest_version")?.as_bool()?
+    assert g0.field("bannerUrl")?.as_str()? == "//placehold.it/400x200"
+    assert g0.field("iconUrl")?.as_str()? == ""
+
+    let g1 = list.index(1)?
+    assert g1.field("name")?.as_str()? == "Unrecognized"
+    assert g1.field("title_id_name")?.as_str()? == "Unrecognized"
+    assert g1.field("title_id")?.as_str()? == "0100BBBB00000000"
+    assert g1.field("app_type")?.as_str()? == "BASE"
+    assert !g1.field("owned")?.as_bool()?
+    assert !g1.field("has_base")?.as_bool()?
+    assert !g1.field("has_latest_version")?.as_bool()?
+    assert g1.field("has_all_dlcs")?.as_bool()?
+    assert g1.field("version")?.index(0)?.field("version")?.as_u64()? == 65536
+    assert g1.field("version")?.index(0)?.field("owned")?.as_bool()?
+    assert g1.field("version")?.index(0)?.field("release_date")?.as_str()? == "Unknown"
+
+    let g2 = list.index(2)?
+    assert g2.field("name")?.as_str()? == "Zelda Base.nsp"
+    assert g2.field("app_type")?.as_str()? == "BASE"
+    assert g2.field("owned")?.as_bool()?
+    assert g2.field("has_base")?.as_bool()?
+    assert g2.field("has_latest_version")?.as_bool()?
+    assert g2.field("version")?.index(0)?.field("version")?.as_u64()? == 65536
+    assert g2.field("version")?.index(1)?.field("version")?.as_u64()? == 131072
+}
+
+test "search_json decodes raw URL query and matches name or title_id case-insensitively" {
+    let games: Vec<Game> = [
+        mk_game(1, "mario.nsp", "Super Mario Odyssey.nsp", 5000, .Some("0100000000010000"), .Some(0), "base")
+        mk_game(2, "zelda.nsp", "Zelda Breath.nsp", 12000, .Some("01007EF00011E000"), .Some(0), "base")
+        mk_game(3, "cafe.nsp", "Café Racer.nsp", 300, .None, .None, "base")
+    ]
+
+    // Plus-encoded space
+    let r1 = search_json(games, "q=super+mario")
+    let b1 = std.bytes.of_str(r1)
+    let c1 = std.json.Cursor.new(b1)
+    assert c1.field("query")?.as_str()? == "super mario"
+    assert c1.field("success")?.as_str()? == "ok"
+    assert c1.field("entries")?.index(0)?.field("name")?.as_str()? == "Super Mario Odyssey.nsp"
+    assert c1.field("files")?.index(0)?.field("id")?.as_str()? == "1"
+
+    // Match by title_id with percent-encoding and other params
+    let r2 = search_json(games, "foo=bar&q=7ef00011e")
+    let b2 = std.bytes.of_str(r2)
+    let c2 = std.json.Cursor.new(b2)
+    assert c2.field("query")?.as_str()? == "7ef00011e"
+    assert c2.field("entries")?.index(0)?.field("name")?.as_str()? == "Zelda Breath.nsp"
+
+    // UTF-8 percent-encoded query
+    let r3 = search_json(games, "q=Caf%C3%A9%20Racer")
+    let b3 = std.bytes.of_str(r3)
+    let c3 = std.json.Cursor.new(b3)
+    assert c3.field("query")?.as_str()? == "Café Racer"
+    assert c3.field("entries")?.index(0)?.field("id")?.as_str()? == "3"
+
+    // Missing q returns all entries with query ""
+    let r4 = search_json(games, "")
+    let b4 = std.bytes.of_str(r4)
+    let c4 = std.json.Cursor.new(b4)
+    assert c4.field("query")?.as_str()? == ""
+    assert c4.field("entries")?.index(2)?.field("id")?.as_str()? == "3"
+
+    // Malformed percent escape does not trap
+    let r5 = search_json(games, "bad=%ZZ&q=100%ZZ")
+    let b5 = std.bytes.of_str(r5)
+    let c5 = std.json.Cursor.new(b5)
+    assert c5.field("query")?.as_str()? == "100%ZZ"
+}
+
+test "extra response helpers match upstream wire shapes" {
+    assert health_json(.None) == "{\"status\":\"ok\"}"
+    assert health_json(.Some(5)) == "{\"status\":\"ok\",\"catalog_files\":5}"
+    assert saves_list_json() == "{\"success\":true,\"saves\":[]}"
+    assert sections_list_json().contains("\"label\":\"Updates\"")
+    assert placeholder_svg().starts_with("<svg ")
+
+    let games: Vec<Game> = [
+        mk_game(1, "a.nsp", "a.nsp", 10, .Some("0100000000000000"), .Some(0), "base")
+        mk_game(2, "b.nsp", "b.nsp", 20, .Some("0100000000000800"), .Some(65536), "update")
+    ]
+    assert section_entries_json(games, "updates").contains("\"total\":1")
+    assert section_entries_json(games, "unknown-section").contains("\"total\":0")
+}
+
+test "json escaping and edge cases across all 5 endpoints" {
+    let tricky: Vec<Game> = [
+        mk_game(1, "a/b.nsp", "Game \"Quoted\" \\ Test.nsp", 42, .Some("0100ABCD12340000"), .Some(0), "base")
+        mk_game(2, "a/b2.nsp", "Game \"Quoted\" v1.nsp", 43, .Some("0100ABCD12340000"), .Some(65536), "base")
+        mk_game(3, "a/d1.nsp", "DLC Pack v0.nsp", 10, .Some("0100ABCD12341001"), .Some(0), "dlc")
+        mk_game(4, "a/d2.nsp", "DLC Pack v1.nsp", 12, .Some("0100ABCD12341001"), .Some(65536), "dlc")
+    ]
+
+    // Verify all 5 produce valid JSON even with quotes and backslashes
+    let s1 = shop_json(tricky, "Hi \"Tinfoil\" \\ OK")
+    let b1 = std.bytes.of_str(s1)
+    let c1 = std.json.Cursor.new(b1)
+    assert c1.field("success")?.as_str()? == "Hi \"Tinfoil\" \\ OK"
+    assert c1.field("files")?.index(0)?.field("url")?.as_str()? == "/api/get_game/1#Game \"Quoted\" \\ Test.nsp"
+
+    let s2 = catalog_json(tricky)
+    let b2 = std.bytes.of_str(s2)
+    let c2 = std.json.Cursor.new(b2)
+    assert c2.field("total")?.as_u64()? == 4
+    assert c2.field("entries")?.index(0)?.field("name")?.as_str()? == "Game \"Quoted\" \\ Test.nsp"
+
+    let s3 = sections_json(tricky, "limit=50")
+    let b3 = std.bytes.of_str(s3)
+    let c3 = std.json.Cursor.new(b3)
+    // DLC section deduplicated to latest version (65536)
+    let dlc_sec = c3.field("sections")?.index(3)?
+    assert dlc_sec.field("items")?.index(0)?.field("app_version")?.as_str()? == "65536"
+    let second_dlc = try dlc_sec.field("items")?.index(1)
+    assert second_dlc.is_err()
+
+    let s4 = titles_json(tricky)
+    let b4 = std.bytes.of_str(s4)
+    let c4 = std.json.Cursor.new(b4)
+    // 1 base (highest version 65536 selected) + 1 dlc (has_base == true, 2 versions)
+    assert c4.field("total")?.as_u64()? == 2
+    let t0 = c4.field("games")?.index(0)?
+    assert t0.field("app_type")?.as_str()? == "DLC"
+    assert t0.field("app_version")?.as_u64()? == 65536
+    assert t0.field("has_base")?.as_bool()?
+    assert t0.field("version")?.index(0)?.field("version")?.as_u64()? == 0
+    assert t0.field("version")?.index(1)?.field("version")?.as_u64()? == 65536
+    let t1 = c4.field("games")?.index(1)?
+    assert t1.field("app_type")?.as_str()? == "BASE"
+    assert t1.field("app_version")?.as_u64()? == 65536
+
+    let s5 = search_json(tricky, "q=quoted")
+    let b5 = std.bytes.of_str(s5)
+    let c5 = std.json.Cursor.new(b5)
+    assert c5.field("entries")?.index(1)?.field("id")?.as_str()? == "2"
+
+    // Empty titles_json
+    assert titles_json([]) == "{\"total\":0,\"games\":[]}"
+}

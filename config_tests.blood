@@ -1,0 +1,363 @@
+namespace ownfoil
+
+priv const SAMPLE_VALID_PEM: str = "-----BEGIN PUBLIC KEY-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAvPdrJigQ0rZAy+jla7hS\njwen8gkF0gjtl+lZGY59KatNd9Kj2gfY7dTMM+5M2tU4Wr3nk8KWr5qKm3hzo/2C\nGbc55im3tlRl6yuFxWQ+c/I2SM5L3xp6eiLUcumMsEo0B7ELmtnHTGCCNAIzTFzV\n4XcWGVbkZj83rTFxpLsa1oArTdcz5CG6qgyVe7KbPsft76DAEkV8KaWgnQiG0Dps\nINFy4vISmf6L1TgAryJ8l2K4y8QbymyLeMsABdlEI3yRHAm78PSezU57XtQpHW5I\naupup8Es6bcDZQKkRsbOeR9T74tkj+k44QrjZo8xpX9tlJAKEEmwDlyAg0O5CLX3\nCQIDAQAB\n-----END PUBLIC KEY-----"
+
+test "config defaults use loopback host, port 8465, private shop, and ./library" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        let cfg = config()?
+        assert cfg.host == "127.0.0.1"
+        assert cfg.port == 8465
+        assert cfg.roots == ["./library"]
+        assert cfg.motd == "Welcome to your own shop!"
+        assert !cfg.public_shop
+        assert cfg.users.is_empty()
+        assert cfg.auth_file.is_none()
+        assert cfg.scan_interval_seconds == 30
+        assert cfg.shop_encrypt
+        assert !cfg.tinfoil_only_mode
+        assert cfg.effective_encrypt()
+        assert cfg.bind_addr() == "127.0.0.1:8465"
+        assert !authorized(cfg, "")
+        assert !is_admin(cfg, "")
+    }
+}
+
+test "config uses /games when /games directory exists and no explicit root is set" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/games")?
+        let cfg = config()?
+        assert cfg.roots == ["/games"]
+    }
+}
+
+test "config CLI flags override config.toml and env" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/srv/games")?
+        std.sys.Fs.make_dir_all("/srv/cli-games")?
+        std.sys.Fs.write_atomic(
+            "/srv/config.toml",
+            std.bytes.of_str("bind = \"0.0.0.0:9000\"\nlibrary_folder = \"/srv/games\"\npublic_shop = true\nscan_interval_seconds = 120\n\n[shop]\nmotd = \"From file\"\nencrypt = false\n").view_of(),
+        )?
+        std.sys.Fs.write_atomic(
+            "/srv/auth.toml",
+            std.bytes.of_str("username = \"admin\"\npassword = \"secret\"\n").view_of(),
+        )?
+
+        std.sys.Env.Test.set("OWNFOIL_PORT", "7777")
+        std.sys.Env.Test.set("OWNFOIL_SHOP_MOTD", "From env")
+        std.sys.Env.Test.push_arg("-c")
+        std.sys.Env.Test.push_arg("/srv/config.toml")
+        std.sys.Env.Test.push_arg("--bind")
+        std.sys.Env.Test.push_arg("[::1]:8888")
+        std.sys.Env.Test.push_arg("-l")
+        std.sys.Env.Test.push_arg("/srv/cli-games")
+        std.sys.Env.Test.push_arg("--auth-file=/srv/auth.toml")
+        std.sys.Env.Test.push_arg("--scan-interval-seconds=0")
+
+        let cfg = config()?
+        // CLI --bind wins over file bind and OWNFOIL_PORT.
+        assert cfg.host == "::1"
+        assert cfg.port == 8888
+        assert cfg.bind_addr() == "[::1]:8888"
+        // CLI -l wins over config.toml library_folder.
+        assert cfg.roots == ["/srv/cli-games"]
+        // Env OWNFOIL_SHOP_MOTD wins over config.toml [shop].motd.
+        assert cfg.motd == "From env"
+        // File public_shop = true preserved since OWNFOIL_PUBLIC not set.
+        assert cfg.public_shop
+        assert !cfg.shop_encrypt
+        // scan_interval_seconds clamped to >= 1.
+        assert cfg.scan_interval_seconds == 1
+        assert cfg.auth_file == .Some("/srv/auth.toml")
+        assert cfg.users.len() == 1
+        assert is_admin(cfg, encode_basic_auth("admin", "secret"))
+        assert !is_admin(cfg, "")
+        assert authorized(cfg, "")
+    }
+}
+
+test "config OWNFOIL_PORT overrides default and file bind port when CLI --bind is absent" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Fs.write_atomic(
+            "/cfg.toml",
+            std.bytes.of_str("bind = \"0.0.0.0:8465\"\n").view_of(),
+        )?
+        std.sys.Env.Test.set("OWNFOIL_PORT", "9090")
+        std.sys.Env.Test.push_arg("--config=/cfg.toml")
+
+        let cfg = config()?
+        assert cfg.host == "0.0.0.0"
+        assert cfg.port == 9090
+    }
+}
+
+test "config reads settings.yaml and runtime data/settings.toml with proper precedence" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/app/config")?
+        std.sys.Fs.make_dir_all("/lib1")?
+        std.sys.Fs.make_dir_all("/lib2")?
+        std.sys.Fs.write_atomic(
+            "/app/config/settings.yaml",
+            std.bytes.of_str("library:\n  paths:\n    - /lib1\n    - /lib2\ntitles:\n  region: EU\n  language: fr\nshop:\n  public: true\n  motd: \"YAML MOTD\"\n  clients:\n    tinfoil:\n      encrypt: false\n").view_of(),
+        )?
+        std.sys.Fs.make_dir_all("./data")?
+        std.sys.Fs.write_atomic(
+            "./data/settings.toml",
+            std.bytes.of_str("[shop]\nmotd = \"Runtime MOTD\"\ntinfoil_only_mode = true\n").view_of(),
+        )?
+
+        let cfg = config()?
+        assert cfg.settings_path == "/app/config/settings.yaml"
+        assert cfg.config_dir == "/app/config"
+        assert cfg.data_dir == "/app/data"
+        assert cfg.roots == ["/lib1", "/lib2"]
+        assert cfg.titledb_region == "EU"
+        assert cfg.titledb_language == "fr"
+        assert cfg.public_shop
+        assert cfg.motd == "Runtime MOTD"
+        assert cfg.tinfoil_only_mode
+        assert cfg.effective_encrypt()
+    }
+}
+
+test "config env aliases AEROFOIL_* and OWNFOIL_* work with OWNFOIL priority" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("OWNFOIL_SHOP_PUBLIC", "yes")
+        std.sys.Env.Test.set("AEROFOIL_SHOP_MOTD", "Aero MOTD")
+        std.sys.Env.Test.set("AEROFOIL_SHOP_ENCRYPT", "off")
+        std.sys.Env.Test.set("AEROFOIL_TINFOIL_ONLY_MODE", "on")
+        std.sys.Env.Test.set("OWNFOIL_INSECURE_ADMIN_COOKIE", "1")
+        std.sys.Env.Test.set("AEROFOIL_SHOP_PUBLIC_KEY", SAMPLE_VALID_PEM)
+
+        let cfg = config()?
+        assert cfg.public_shop
+        assert cfg.motd == "Aero MOTD"
+        assert !cfg.shop_encrypt
+        assert cfg.tinfoil_only_mode
+        assert cfg.effective_encrypt()
+        assert cfg.insecure_admin_cookie
+        assert cfg.shop_public_key == SAMPLE_VALID_PEM
+
+        // OWNFOIL_PUBLIC takes precedence over OWNFOIL_SHOP_PUBLIC, OWNFOIL_SHOP_MOTD over AEROFOIL_SHOP_MOTD.
+        std.sys.Env.Test.set("OWNFOIL_PUBLIC", "false")
+        std.sys.Env.Test.set("OWNFOIL_SHOP_MOTD", "Ownfoil MOTD")
+        let cfg2 = config()?
+        assert !cfg2.public_shop
+        assert cfg2.motd == "Ownfoil MOTD"
+    }
+}
+
+test "config bootstrap env users require admin before guest and fail closed on partial creds" {
+    // Guest alone without admin is ignored (no unauthenticated or guest-only bootstrap).
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("USER_GUEST_NAME", "guest")
+        std.sys.Env.Test.set("USER_GUEST_PASSWORD", "guestpw")
+        let cfg = config()?
+        assert cfg.users.is_empty()
+        assert !authorized(cfg, encode_basic_auth("guest", "guestpw"))
+        assert !is_admin(cfg, encode_basic_auth("guest", "guestpw"))
+    }
+
+    // Admin + Guest both present: admin gets full access, guest gets shop only.
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("USER_ADMIN_NAME", "boss")
+        std.sys.Env.Test.set("USER_ADMIN_PASSWORD", "bosspw")
+        std.sys.Env.Test.set("USER_GUEST_NAME", "guest")
+        std.sys.Env.Test.set("USER_GUEST_PASSWORD", "guestpw")
+        let cfg = config()?
+        assert cfg.users.len() == 2
+        assert is_admin(cfg, encode_basic_auth("boss", "bosspw"))
+        assert authorized(cfg, encode_basic_auth("boss", "bosspw"))
+        assert authorized(cfg, encode_basic_auth("guest", "guestpw"))
+        assert !is_admin(cfg, encode_basic_auth("guest", "guestpw"))
+        assert !check_access(cfg, encode_basic_auth("guest", "guestpw"), .Backup)
+    }
+
+    // Guest is accepted when an admin exists from auth.toml.
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/etc")?
+        std.sys.Fs.write_atomic("/etc/auth.toml", std.bytes.of_str("username = \"fileadmin\"\npassword = \"filepw\"\n").view_of())?
+        std.sys.Env.Test.push_arg("--auth-file")
+        std.sys.Env.Test.push_arg("/etc/auth.toml")
+        std.sys.Env.Test.set("USER_GUEST_NAME", "guest")
+        std.sys.Env.Test.set("USER_GUEST_PASSWORD", "guestpw")
+        let cfg = config()?
+        assert cfg.users.len() == 2
+        assert is_admin(cfg, encode_basic_auth("fileadmin", "filepw"))
+        assert authorized(cfg, encode_basic_auth("guest", "guestpw"))
+        assert !is_admin(cfg, encode_basic_auth("guest", "guestpw"))
+    }
+
+    // Partial admin env fails closed.
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("USER_ADMIN_NAME", "boss")
+        let failed = try {
+            let _ = config()?
+            false
+        } catch {
+            std.sys.IoError { kind: .Invalid, .. } => true
+            std.sys.IoError { .. } => false
+        }
+        assert failed
+    }
+}
+
+test "config supports multiline PEM in config.toml, multiple -l roots, and OWNFOIL_SETTINGS" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/custom")?
+        std.sys.Fs.make_dir_all("/r1")?
+        std.sys.Fs.make_dir_all("/r2")?
+        std.sys.Fs.write_atomic(
+            "/custom/my-settings.yaml",
+            std.bytes.of_str("library:\n  paths:\n    - path: /r1\nshop:\n  encrypt: false\n  motd: 'Legacy YAML'\n").view_of(),
+        )?
+        std.sys.Fs.write_atomic(
+            "/custom/ownfoil.toml",
+            std.bytes.of_str("[shop]\npublic_key = \"\"\"\n$SAMPLE_VALID_PEM\n\"\"\"\n").view_of(),
+        )?
+        std.sys.Env.Test.set("OWNFOIL_SETTINGS", "/custom/my-settings.yaml")
+        std.sys.Env.Test.push_arg("-c")
+        std.sys.Env.Test.push_arg("/custom/ownfoil.toml")
+        std.sys.Env.Test.push_arg("-l")
+        std.sys.Env.Test.push_arg("/r1")
+        std.sys.Env.Test.push_arg("--library-root=/r2")
+
+        let cfg = config()?
+        assert cfg.settings_path == "/custom/my-settings.yaml"
+        assert cfg.roots == ["/r1", "/r2"]
+        assert cfg.motd == "Legacy YAML"
+        assert !cfg.shop_encrypt
+        assert cfg.shop_public_key.trim() == SAMPLE_VALID_PEM
+    }
+}
+
+test "config validation rejects invalid port, bool, non-UTF8 env, library file, missing auth file, bad PEM, unknown flag" {
+    // Port 0 rejected for OWNFOIL_PORT.
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("OWNFOIL_PORT", "0")
+        let failed = try {
+            let _ = config()?
+            false
+        } catch {
+            std.sys.IoError { kind: .Invalid, .. } => true
+            std.sys.IoError { .. } => false
+        }
+        assert failed
+    }
+
+    // Invalid boolean env rejected.
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("OWNFOIL_PUBLIC", "maybe")
+        let failed = try {
+            let _ = config()?
+            false
+        } catch {
+            std.sys.IoError { kind: .Invalid, .. } => true
+            std.sys.IoError { .. } => false
+        }
+        assert failed
+    }
+
+    // Non-UTF-8 env var fails closed.
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        let bad_bytes: [u8; 2] = [255, 254]
+        std.sys.Env.Test.set_bytes("OWNFOIL_PUBLIC", bad_bytes)?
+        let failed = try {
+            let _ = config()?
+            false
+        } catch {
+            std.sys.IoError { kind: .Invalid, .. } => true
+            std.sys.IoError { .. } => false
+        }
+        assert failed
+    }
+
+    // Library root pointing to a regular file fails NotDir.
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Fs.write_atomic("/not-a-dir", std.bytes.of_str("hi").view_of())?
+        std.sys.Env.Test.push_arg("--library-root")
+        std.sys.Env.Test.push_arg("/not-a-dir")
+        let failed = try {
+            let _ = config()?
+            false
+        } catch {
+            std.sys.IoError { kind: .NotDir, .. } => true
+            std.sys.IoError { .. } => false
+        }
+        assert failed
+    }
+
+    // Missing auth file fails NotFound.
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.push_arg("--auth-file")
+        std.sys.Env.Test.push_arg("/nope.toml")
+        let failed = try {
+            let _ = config()?
+            false
+        } catch {
+            std.sys.IoError { kind: .NotFound, .. } => true
+            std.sys.IoError { .. } => false
+        }
+        assert failed
+    }
+
+    // Invalid PEM public key fails Invalid.
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("OWNFOIL_SHOP_PUBLIC_KEY", "not-a-pem-key")
+        let failed = try {
+            let _ = config()?
+            false
+        } catch {
+            std.sys.IoError { kind: .Invalid, .. } => true
+            std.sys.IoError { .. } => false
+        }
+        assert failed
+    }
+
+    // Unknown CLI flag fails closed.
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.push_arg("--unknown-flag")
+        let failed = try {
+            let _ = config()?
+            false
+        } catch {
+            std.sys.IoError { kind: .Invalid, .. } => true
+            std.sys.IoError { .. } => false
+        }
+        assert failed
+    }
+}
+
+test "parse_bool_value and parse_bind_addr unit cases" {
+    assert parse_bool_value("K", "true")?
+    assert parse_bool_value("K", "1")?
+    assert parse_bool_value("K", "YES")?
+    assert parse_bool_value("K", " on ")?
+    assert !parse_bool_value("K", "false")?
+    assert !parse_bool_value("K", "0")?
+    assert !parse_bool_value("K", "NO")?
+    assert !parse_bool_value("K", " off ")?
+
+    assert parse_bind_addr("127.0.0.1:8465")? == ("127.0.0.1", 8465)
+    assert parse_bind_addr("0.0.0.0:0")? == ("0.0.0.0", 0)
+    assert parse_bind_addr("[::1]:8465")? == ("::1", 8465)
+    assert parse_bind_addr("[::]:8465")? == ("::", 8465)
+
+    let bad_ip = try {
+        let _ = parse_bind_addr("999.0.0.1:8465")?
+        false
+    } catch {
+        std.sys.IoError { kind: .Invalid, .. } => true
+        std.sys.IoError { .. } => false
+    }
+    assert bad_ip
+
+    let bad_ipv6 = try {
+        let _ = parse_bind_addr("[::1::2]:8465")?
+        false
+    } catch {
+        std.sys.IoError { kind: .Invalid, .. } => true
+        std.sys.IoError { .. } => false
+    }
+    assert bad_ipv6
+}
