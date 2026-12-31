@@ -1,0 +1,292 @@
+namespace ownfoil
+
+// Cohesive browser Tasks page backed by GET /api/tasks and POST /api/tasks/{id}/cancel.
+priv fn tasks_page() -> str {
+    let content = r###"<div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+<div class="status-bar">
+  <p id="status" role="status" aria-live="polite">Loading background tasks…</p>
+  <button type="button" id="refresh" class="secondary">Refresh</button>
+</div>
+<div id="tasks-error" class="notice error" role="alert" hidden></div>
+
+<section>
+  <h2>Overview</h2>
+  <dl id="task-summary" class="stat-grid">
+    <div><dt>Total tasks</dt><dd>…</dd></div>
+  </dl>
+</section>
+
+<section>
+  <div class="section-head">
+    <h2>Background tasks</h2>
+    <div class="inline-actions">
+      <label class="sr-only" for="status-filter">Filter by status</label>
+      <select id="status-filter" class="filter-select">
+        <option value="">All statuses</option>
+        <option value="active">Active</option>
+        <option value="completed">Completed</option>
+        <option value="failed">Failed</option>
+        <option value="cancelled">Cancelled</option>
+      </select>
+      <button type="button" id="scan">Scan library</button>
+    </div>
+  </div>
+  <div class="table-wrap">
+    <table>
+      <thead><tr><th>ID</th><th>Task</th><th>Status</th><th>Details</th><th>Action</th></tr></thead>
+      <tbody id="tasks"><tr><td colspan="5" class="muted">Loading tasks…</td></tr></tbody>
+    </table>
+  </div>
+</section>"###
+
+    let script = r###"(()=>{
+'use strict';
+const byId=id=>document.getElementById(id);
+const ACTIVE=new Set(['pending','running','queued','waiting_for_children']);
+const DONE=new Set(['completed','succeeded','done','ok']);
+const FAILED=new Set(['failed','error']);
+const CANCELLED=new Set(['cancelled','canceled']);
+let currentTasks=[];
+let toastTimer;
+function showToast(msg,isError=false){
+  const el=byId('toast');
+  clearTimeout(toastTimer);
+  el.textContent=msg;
+  el.classList.toggle('error',isError);
+  el.setAttribute('role',isError?'alert':'status');
+  el.hidden=false;
+  toastTimer=setTimeout(()=>{el.hidden=true;},3500);
+}
+function formatErrors(data,fallback){
+  if(data&&typeof data.error==='string'&&data.error)return data.error;
+  if(data&&Array.isArray(data.errors)&&data.errors.length){
+    return data.errors.map(item=>typeof item==='string'?item:(item&&item.error?item.error:JSON.stringify(item))).join('; ');
+  }
+  return fallback;
+}
+function normStatus(s){
+  return String(s||'unknown').trim().toLowerCase();
+}
+function statusGroup(s){
+  const n=normStatus(s);
+  if(ACTIVE.has(n))return 'active';
+  if(DONE.has(n))return 'completed';
+  if(FAILED.has(n))return 'failed';
+  if(CANCELLED.has(n))return 'cancelled';
+  return 'other';
+}
+function badgeClass(s){
+  const g=statusGroup(s);
+  if(g==='active')return 'badge warn';
+  if(g==='completed')return 'badge ok';
+  if(g==='failed')return 'badge err';
+  return 'badge';
+}
+function renderSummary(rows){
+  let active=0, completed=0, failed=0, cancelled=0;
+  for(const t of rows){
+    const g=statusGroup(t.status);
+    if(g==='active')active++;
+    else if(g==='completed')completed++;
+    else if(g==='failed')failed++;
+    else if(g==='cancelled')cancelled++;
+  }
+  const cards=[
+    ['Total tasks',rows.length.toLocaleString()],
+    ['Active',active.toLocaleString()],
+    ['Completed',completed.toLocaleString()],
+    ['Failed',failed.toLocaleString()],
+    ['Cancelled',cancelled.toLocaleString()]
+  ];
+  const frag=document.createDocumentFragment();
+  for(const [label,val] of cards){
+    const div=document.createElement('div');
+    const dt=document.createElement('dt');
+    dt.textContent=label;
+    const dd=document.createElement('dd');
+    dd.textContent=val;
+    div.append(dt,dd);
+    frag.append(div);
+  }
+  byId('task-summary').replaceChildren(frag);
+}
+async function cancelTask(id,btn){
+  btn.disabled=true;
+  try{
+    const res=await fetch('/api/tasks/'+encodeURIComponent(String(id))+'/cancel',{
+      method:'POST',
+      credentials:'same-origin',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({})
+    });
+    if(res.status===401){location.href='/login';return;}
+    const text=await res.text();
+    let data=null;
+    if(text){try{data=JSON.parse(text);}catch(_){}}
+    if(!res.ok)throw Error(formatErrors(data,text||'Cancel failed ('+res.status+').'));
+    if(data&&data.success===false)throw Error(formatErrors(data,'Unable to cancel task.'));
+    showToast('Task '+String(id)+' cancellation requested.');
+    await load();
+  }catch(err){
+    showToast(err&&err.message?err.message:'Unable to cancel task.',true);
+    btn.disabled=false;
+  }
+}
+function renderTasks(){
+  const filter=byId('status-filter').value;
+  const rows=filter?currentTasks.filter(t=>statusGroup(t.status)===filter):currentTasks;
+  const tbody=byId('tasks');
+  const frag=document.createDocumentFragment();
+  if(!rows.length){
+    const tr=document.createElement('tr');
+    const td=document.createElement('td');
+    td.colSpan=5;
+    td.className='muted';
+    td.textContent=currentTasks.length?'No tasks match this status filter.':'No background tasks.';
+    tr.append(td);
+    frag.append(tr);
+    tbody.replaceChildren(frag);
+    return;
+  }
+  for(const t of rows){
+    const tr=document.createElement('tr');
+    const tdId=document.createElement('td');
+    const code=document.createElement('code');
+    code.textContent=String(t.id??'—');
+    tdId.append(code);
+
+    const tdName=document.createElement('td');
+    tdName.textContent=String(t.displayName||t.name||'Unnamed task');
+
+    const tdStatus=document.createElement('td');
+    const badge=document.createElement('span');
+    badge.className=badgeClass(t.status);
+    badge.textContent=normStatus(t.status);
+    tdStatus.append(badge);
+
+    const tdDetails=document.createElement('td');
+    const pct=t.completionPct!=null?Number(t.completionPct):(t.progress!=null?Number(t.progress):NaN);
+    const errText=t.errorMessage||t.error||'';
+    if(Number.isFinite(pct)){
+      const clamped=Math.max(0,Math.min(100,pct));
+      const prog=document.createElement('progress');
+      prog.max=100;
+      prog.value=clamped;
+      tdDetails.append(prog,' '+Math.round(clamped)+'%');
+    }else if(errText){
+      tdDetails.textContent=String(errText);
+    }else{
+      tdDetails.className='muted';
+      tdDetails.textContent='—';
+    }
+
+    const tdAct=document.createElement('td');
+    if(ACTIVE.has(normStatus(t.status))&&t.id!=null){
+      const btn=document.createElement('button');
+      btn.type='button';
+      btn.className='secondary';
+      btn.textContent='Cancel';
+      btn.addEventListener('click',()=>cancelTask(t.id,btn));
+      tdAct.append(btn);
+    }
+    tr.append(tdId,tdName,tdStatus,tdDetails,tdAct);
+    frag.append(tr);
+  }
+  tbody.replaceChildren(frag);
+}
+let loading=false;
+async function load(){
+  if(loading)return;
+  loading=true;
+  const errBox=byId('tasks-error');
+  const refreshBtn=byId('refresh');
+  refreshBtn.disabled=true;
+  try{
+    const res=await fetch('/api/tasks',{credentials:'same-origin'});
+    if(res.status===401){location.href='/login';return;}
+    if(!res.ok)throw Error('Unable to load tasks ('+res.status+').');
+    const data=await res.json();
+    currentTasks=Array.isArray(data&&data.tasks)?data.tasks:(Array.isArray(data)?data:[]);
+    renderSummary(currentTasks);
+    renderTasks();
+    errBox.hidden=true;
+    byId('status').textContent='Updated '+new Date().toLocaleTimeString()+' · Auto-refresh every 5s';
+  }catch(err){
+    errBox.textContent=err&&err.message?err.message:'Unable to load tasks.';
+    errBox.hidden=false;
+    byId('status').textContent='Unable to refresh tasks.';
+  }finally{
+    loading=false;
+    refreshBtn.disabled=false;
+  }
+}
+byId('status-filter').addEventListener('change',renderTasks);
+byId('refresh').addEventListener('click',load);
+byId('scan').addEventListener('click',async event=>{
+  const btn=event.currentTarget;
+  btn.disabled=true;
+  try{
+    const res=await fetch('/api/tasks/scan',{
+      method:'POST',
+      credentials:'same-origin',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({})
+    });
+    if(res.status===401){location.href='/login';return;}
+    const text=await res.text();
+    let data=null;
+    if(text){try{data=JSON.parse(text);}catch(_){}}
+    if(!res.ok)throw Error(formatErrors(data,text||'Scan failed ('+res.status+').'));
+    if(data&&data.success===false)throw Error(formatErrors(data,'Scan already running or unavailable.'));
+    showToast('Library scan started.');
+    await load();
+  }catch(err){
+    showToast(err&&err.message?err.message:'Unable to start library scan.',true);
+  }finally{
+    btn.disabled=false;
+  }
+});
+load();
+// Keep polling as a fallback for proxies without WebSocket upgrade support.
+let socket;
+if(typeof WebSocket==='function'){
+  const url=new URL('/ws/realtime?topics=tasks',location.href);
+  url.protocol=url.protocol==='https:'?'wss:':'ws:';
+  try{
+    socket=new WebSocket(url.href);
+    socket.onmessage=event=>{
+      let msg;
+      try{msg=JSON.parse(event.data);}catch{return;}
+      if(msg.topic!=='tasks')return;
+      if(msg.type==='snapshot'&&Array.isArray(msg.data)){
+        currentTasks=msg.data;
+      }else if(msg.data&&msg.data.id!=null){
+        const index=currentTasks.findIndex(task=>String(task.id)===String(msg.data.id));
+        if(msg.type==='remove'){
+          if(index>=0)currentTasks.splice(index,1);
+        }else if(msg.type==='add'||msg.type==='update'){
+          if(index>=0)currentTasks[index]=msg.data;
+          else currentTasks.push(msg.data);
+        }
+      }
+      renderSummary(currentTasks);
+      renderTasks();
+      byId('status').textContent='Live · '+new Date().toLocaleTimeString();
+    };
+    socket.onclose=event=>{if(event.code===1008)location.href='/login';};
+  }catch{socket=null;}
+}
+const timer=setInterval(()=>{if(!document.hidden)load();},5000);
+addEventListener('beforeunload',()=>{clearInterval(timer);if(socket)socket.close();});
+})();"###
+
+    render_browser_page(BrowserPage {
+        title: "Tasks",
+        heading: "Tasks",
+        subtitle: "Monitor background activity and manage active jobs",
+        active: "tasks",
+        main_class: "shell dashboard",
+        content,
+        script,
+    })
+}

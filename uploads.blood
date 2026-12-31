@@ -1,0 +1,820 @@
+/// Bounded, secret-safe `POST /api/upload` handler and `keys.txt` validator matching
+/// upstream `ownfoil-rs` (`http/handlers.rs::upload_post` and `keys.rs`).
+///
+/// Integration notes for lead (`main.blood`):
+/// - Register `POST /api/upload` with `http.RoutePolicy { max_body: .Some(UPLOAD_MAX_BODY_BYTES) }`
+///   (2 MiB, matching Axum's default multipart body limit) so exact 1 MiB key files plus
+///   multipart framing pass the pre-body HTTP limit while oversized requests fail fast with `413`.
+/// - Enforce `Access.Admin` auth and `same_origin(req)` before calling [[upload_reply]] (or
+///   [[upload_reply_with_status]] when enqueueing `process_library` on `result.valid_keys`).
+namespace ownfoil
+
+/// Maximum decoded `keys.txt` / `.keys` file payload size (1 MiB, matching upstream `MAX_KEYS_SIZE`).
+priv const UPLOAD_MAX_KEYS_BYTES: u64 = 1_048_576u64
+
+/// Maximum total `multipart/form-data` HTTP request body accepted by `/api/upload` (2 MiB,
+/// matching Axum's default body limit so a 1 MiB key file plus multipart framing is accepted).
+priv const UPLOAD_MAX_BODY_BYTES: u64 = 2_097_152u64
+
+/// Maximum multipart parts scanned before rejecting a crafted multipart payload.
+priv const UPLOAD_MAX_PARTS: u64 = 64u64
+
+/// Maximum header bytes permitted in any single multipart part.
+priv const UPLOAD_MAX_PART_HEADER_BYTES: u64 = 8_192u64
+
+/// Maximum header lines permitted in any single multipart part.
+priv const UPLOAD_MAX_PART_HEADERS: u64 = 64u64
+
+/// Maximum RFC 2046 multipart boundary length in bytes.
+priv const UPLOAD_MAX_BOUNDARY_LEN: u64 = 70u64
+
+/// Maximum accepted upload filename length in bytes.
+priv const UPLOAD_MAX_FILENAME_BYTES: u64 = 255u64
+
+/// Restrictive POSIX permissions (`0600`, owner read/write only) for written console keys.
+priv const UPLOAD_KEYS_FILE_MODE: u32 = 384u32
+
+/// Highest Switch master key revision tracked by upstream `keys.rs` (`0x00..=0x16`).
+priv const LATEST_MASTER_KEY_REVISION: u64 = 22u64
+
+/// Secret-safe validation summary matching upstream `keys::KeyStatus`.
+@derive(Eq, Show, std.Json)
+priv struct KeyStatus {
+    priv valid_keys: Option<bool>
+    priv missing_keys: Vec<str>
+    priv corrupt_keys: Vec<str>
+}
+
+@derive(Copy, Eq, Show, std.Json)
+priv struct UploadEmptyData {}
+
+@derive(Eq, Show, std.Json)
+priv struct UploadErrorBody {
+    priv success: bool
+    priv errors: Vec<str>
+    priv data: UploadEmptyData
+}
+
+@derive(Eq, Show, std.Json)
+priv struct UploadSuccessBody {
+    priv success: bool
+    priv errors: Vec<str>
+    priv data: KeyStatus
+}
+
+/// Companion result returning both the HTTP response and whether uploaded keys validated cleanly,
+/// allowing callers with task storage to enqueue `process_library` without re-parsing JSON.
+priv struct UploadReplyResult {
+    priv response: http.Response
+    priv valid_keys: bool
+}
+
+priv enum MultipartFileScan {
+    Found { filename: str, start: u64, end: u64 }
+    MissingFile
+    Malformed
+}
+
+priv struct PartDisposition {
+    priv name: str
+    priv filename: Option<str>
+}
+
+/// Builds the canonical list of expected master key names (`master_key_00` .. `master_key_16`).
+priv fn upload_master_key_names() -> Vec<str> {
+    let hex_digits = "0123456789abcdef"
+    let out: Vec<str> = Vec.with_capacity(LATEST_MASTER_KEY_REVISION + 1u64)
+    for rev in 0u64..=LATEST_MASTER_KEY_REVISION {
+        let hi = rev / 16u64
+        let lo = rev % 16u64
+        let name = "master_key_"
+        name.push(hex_digits[hi..hi + 1u64])
+        name.push(hex_digits[lo..lo + 1u64])
+        out.push(move name)
+    }
+    out
+}
+
+priv fn upload_is_ascii_hex(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+priv fn upload_all_ascii_hex(s: str) -> bool {
+    let raw: [u8] = s
+    for i in 0u64..raw.len() {
+        if !upload_is_ascii_hex(raw[i]) {
+            return false
+        }
+    }
+    true
+}
+
+/// Splits UTF-8 text into lines matching Rust `str::lines()` (strips trailing `\r`, omits
+/// trailing empty segment after a final `\n`).
+priv fn upload_split_lines(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let raw: [u8] = text
+    let n = raw.len()
+    let start: u64 = 0u64
+    while start < n {
+        let nl = std.bytes.find_byte(raw, start, n, '\n')
+        let end = if nl > start && raw[nl - 1u64] == '\r' { nl - 1u64 } else { nl }
+        out.push(text[start..end].clone())
+        if nl >= n {
+            break
+        }
+        start = nl + 1u64
+    }
+    out
+}
+
+/// Secret-safe validation of console key bytes matching upstream `keys::inspect_bytes`.
+/// Never echoes raw key values in `missing_keys` or `corrupt_keys`.
+priv fn inspect_keys_bytes(bytes: [u8]) -> KeyStatus {
+    let text = try {
+        std.text.from_utf8_slice(bytes)?
+    } catch {
+        std.Malformed { .. } => {
+            return KeyStatus {
+                valid_keys: .Some(false),
+                missing_keys: [],
+                corrupt_keys: ["invalid_utf8"],
+            }
+        }
+    }
+    let seen: Set<str> = Set.new()
+    let corrupt: Vec<str> = []
+    let lines = upload_split_lines(text)
+    for idx in 0u64..lines.len() {
+        let line = lines[idx].trim()
+        if line.is_empty() || line.starts_with("#") {
+            continue
+        }
+        let line_no = idx + 1u64
+        let eq = try {
+            std.text.split_once(line, "=")?
+        } catch {
+            NotFound { .. } => {
+                corrupt.push("line_${line_no}")
+                continue
+            }
+        }
+        let name = std.text.ascii_lower_str(eq.before.trim())
+        let value = eq.after.trim()
+        if name.is_empty()
+            || value.is_empty()
+            || (value.len() % 2u64) != 0u64
+            || !upload_all_ascii_hex(value)
+        {
+            if name.is_empty() {
+                corrupt.push("line_${line_no}")
+            } else {
+                corrupt.push(move name)
+            }
+            continue
+        }
+        if name.starts_with("master_key_") && value.len() != 32u64 {
+            corrupt.push(name.clone())
+        }
+        let _ = seen.insert(move name)
+    }
+    let missing: Vec<str> = []
+    for expected in move upload_master_key_names() {
+        if !seen.contains(expected) {
+            missing.push(move expected)
+        }
+    }
+    corrupt.sort()
+    let deduped: Vec<str> = []
+    for item in move corrupt {
+        if deduped.is_empty() || deduped[deduped.len() - 1u64] != item {
+            deduped.push(move item)
+        }
+    }
+    KeyStatus {
+        valid_keys: .Some(!seen.is_empty() && deduped.is_empty()),
+        missing_keys: move missing,
+        corrupt_keys: move deduped,
+    }
+}
+
+/// Reads and inspects `keys_path` bounded to [[UPLOAD_MAX_KEYS_BYTES]], matching upstream
+/// `keys::inspect` when missing or unreadable.
+priv fn inspect_keys_file(path: str) -> KeyStatus needs { std.sys.Fs } {
+    if path.is_empty() || has_nul_byte(path) {
+        return KeyStatus {
+            valid_keys: .None,
+            missing_keys: upload_master_key_names(),
+            corrupt_keys: [],
+        }
+    }
+    let raw = try {
+        std.sys.Fs.read_regular_bounded_nofollow(path, UPLOAD_MAX_KEYS_BYTES)?
+    } catch {
+        std.sys.IoError { .. } => {
+            return KeyStatus {
+                valid_keys: .None,
+                missing_keys: upload_master_key_names(),
+                corrupt_keys: [],
+            }
+        }
+    }
+    inspect_keys_bytes(raw.view_of())
+}
+
+priv fn upload_is_ows(b: u8) -> bool {
+    b == ' ' || b == '\t'
+}
+
+priv fn upload_skip_ows(raw: [u8], mut at: u64) -> u64 {
+    while at < raw.len() && upload_is_ows(raw[at]) {
+        at += 1u64
+    }
+    at
+}
+
+/// Parses an RFC 2046 / RFC 7578 parameter value (quoted-string or token) starting at `at`,
+/// advancing `at` to the next `;` or end of slice.
+priv fn upload_parse_param_value(raw: [u8], s: str, mut at: u64) -> Option<str> {
+    let n = raw.len()
+    at = upload_skip_ows(raw, mut at)
+    if at >= n {
+        return .None
+    }
+    if raw[at] == '"' {
+        at += 1u64
+        let out: std.bytes.Bytes = std.bytes.Bytes.new()
+        while at < n {
+            let c = raw[at]
+            if c == '"' {
+                at += 1u64
+                at = upload_skip_ows(raw, mut at)
+                if at < n && raw[at] != ';' {
+                    return .None
+                }
+                return try { .Some(out.to_str()?) } catch { std.Malformed { .. } => .None }
+            }
+            if c == '\r' || c == '\n' || c == 0u8 {
+                return .None
+            }
+            if c == '\\' {
+                at += 1u64
+                if at >= n {
+                    return .None
+                }
+                let esc = raw[at]
+                if esc == '\r' || esc == '\n' || esc == 0u8 {
+                    return .None
+                }
+                out.push_byte(esc)
+                at += 1u64
+            } else {
+                out.push_byte(c)
+                at += 1u64
+            }
+        }
+        return .None
+    }
+    let start = at
+    while at < n && raw[at] != ';' {
+        let c = raw[at]
+        if c < 0x20u8 || c == 0x7Fu8 || c == '"' {
+            return .None
+        }
+        at += 1u64
+    }
+    let end = at
+    while end > start && upload_is_ows(raw[end - 1u64]) {
+        end -= 1u64
+    }
+    if end == start {
+        return .None
+    }
+    .Some(s[start..end].clone())
+}
+
+/// Extracts and validates the `boundary` parameter from a `multipart/form-data` Content-Type.
+priv fn extract_multipart_boundary(content_type: str) -> Option<str> {
+    let raw: [u8] = content_type
+    let n = raw.len()
+    let at: u64 = 0u64
+    at = upload_skip_ows(raw, mut at)
+    let semi = std.bytes.find_byte(raw, at, n, ';')
+    let media = content_type[at..semi].trim()
+    if !std.text.eq_ignore_ascii_case(media, "multipart/form-data") {
+        return .None
+    }
+    let found: Option<str> = .None
+    at = semi
+    while at < n {
+        if raw[at] != ';' {
+            return .None
+        }
+        at += 1u64
+        at = upload_skip_ows(raw, mut at)
+        if at >= n {
+            break
+        }
+        let eq = std.bytes.find_byte(raw, at, n, '=')
+        let next_semi = std.bytes.find_byte(raw, at, n, ';')
+        if eq >= next_semi {
+            return .None
+        }
+        let pname = content_type[at..eq].trim()
+        at = eq + 1u64
+        let .Some(val) = upload_parse_param_value(raw, content_type, mut at) else {
+            return .None
+        }
+        if std.text.eq_ignore_ascii_case(pname, "boundary") {
+            if found.is_some() {
+                // Reject duplicate boundary parameters (multipart smuggling defense).
+                return .None
+            }
+            if val.is_empty() || val.len() > UPLOAD_MAX_BOUNDARY_LEN {
+                return .None
+            }
+            let vb: [u8] = val
+            for i in 0u64..vb.len() {
+                let c = vb[i]
+                if c < 0x20u8 || c == 0x7Fu8 {
+                    return .None
+                }
+            }
+            found = .Some(move val)
+        }
+    }
+    found
+}
+
+/// Parses a single `Content-Disposition: form-data; ...` value.
+priv fn parse_content_disposition(value: str) -> Option<PartDisposition> {
+    let raw: [u8] = value
+    let n = raw.len()
+    let at: u64 = 0u64
+    at = upload_skip_ows(raw, mut at)
+    let semi = std.bytes.find_byte(raw, at, n, ';')
+    let disp = value[at..semi].trim()
+    if !std.text.eq_ignore_ascii_case(disp, "form-data") {
+        return .None
+    }
+    let name: Option<str> = .None
+    let filename: Option<str> = .None
+    at = semi
+    while at < n {
+        if raw[at] != ';' {
+            return .None
+        }
+        at += 1u64
+        at = upload_skip_ows(raw, mut at)
+        if at >= n {
+            break
+        }
+        let eq = std.bytes.find_byte(raw, at, n, '=')
+        let next_semi = std.bytes.find_byte(raw, at, n, ';')
+        if eq >= next_semi {
+            return .None
+        }
+        let pname = value[at..eq].trim()
+        at = eq + 1u64
+        let .Some(val) = upload_parse_param_value(raw, value, mut at) else {
+            return .None
+        }
+        if std.text.eq_ignore_ascii_case(pname, "name") {
+            if name.is_some() {
+                return .None
+            }
+            name = .Some(move val)
+        } else if std.text.eq_ignore_ascii_case(pname, "filename") {
+            if filename.is_some() {
+                return .None
+            }
+            filename = .Some(move val)
+        }
+    }
+    let .Some(field_name) = name else { return .None }
+    .Some(PartDisposition { name: move field_name, filename: move filename })
+}
+
+priv fn upload_bytes_match_at(hay: [u8], pos: u64, needle: [u8]) -> bool {
+    let nlen = needle.len()
+    if pos > hay.len() || nlen > hay.len() - pos {
+        return false
+    }
+    for i in 0u64..nlen {
+        if hay[pos + i] != needle[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// Checks bytes immediately after `--boundary` at `after_delim`.
+/// Returns:
+/// - `0`: not a valid delimiter terminator
+/// - `1`: closing delimiter (`--boundary--` + optional OWS + optional EOL/EOF)
+/// - `2`: part delimiter (`--boundary` + optional OWS + CRLF or LF), setting `next_pos` past EOL
+priv fn upload_classify_delim_tail(body: [u8], after_delim: u64, mut next_pos: u64) -> u8 {
+    let n = body.len()
+    if after_delim + 2u64 <= n && body[after_delim] == '-' && body[after_delim + 1u64] == '-' {
+        let p = after_delim + 2u64
+        while p < n && upload_is_ows(body[p]) {
+            p += 1u64
+        }
+        if p == n {
+            next_pos = p
+            return 1u8
+        }
+        if body[p] == '\r' && p + 1u64 < n && body[p + 1u64] == '\n' {
+            next_pos = p + 2u64
+            return 1u8
+        }
+        if body[p] == '\n' {
+            next_pos = p + 1u64
+            return 1u8
+        }
+        return 0u8
+    }
+    let p = after_delim
+    while p < n && upload_is_ows(body[p]) {
+        p += 1u64
+    }
+    if p + 1u64 < n && body[p] == '\r' && body[p + 1u64] == '\n' {
+        next_pos = p + 2u64
+        return 2u8
+    }
+    if p < n && body[p] == '\n' {
+        next_pos = p + 1u64
+        return 2u8
+    }
+    0u8
+}
+
+/// Scans `body` starting at `from` for the next valid boundary delimiter (`\r\n--boundary` or
+/// `\n--boundary`). Returns `(kind, part_end, next_pos)` where `kind` is `1` (closing),
+/// `2` (another part follows), or `0` (not found / truncated).
+priv fn upload_find_next_boundary(body: [u8], from: u64, delim: [u8]) -> (u8, u64, u64) {
+    let n = body.len()
+    let dlen = delim.len()
+    let pos = from
+    while pos < n {
+        let hit = std.bytes.find_byte2(body, pos, n, '\r', '\n')
+        if hit >= n {
+            return (0u8, 0u64, 0u64)
+        }
+        let after_eol = if body[hit] == '\r' {
+            if hit + 1u64 < n && body[hit + 1u64] == '\n' {
+                hit + 2u64
+            } else {
+                pos = hit + 1u64
+                continue
+            }
+        } else {
+            hit + 1u64
+        }
+        if upload_bytes_match_at(body, after_eol, delim) {
+            let next_pos: u64 = 0u64
+            let kind = upload_classify_delim_tail(body, after_eol + dlen, mut next_pos)
+            if kind != 0u8 {
+                return (kind, hit, next_pos)
+            }
+        }
+        pos = hit + 1u64
+    }
+    (0u8, 0u64, 0u64)
+}
+
+/// Parses bounded RFC 7578 part headers starting at `pos`, returning `(disposition, body_start)`.
+priv fn upload_parse_part_headers(body: [u8], pos: u64) -> Option<(PartDisposition, u64)> {
+    let n = body.len()
+    let limit = if pos + UPLOAD_MAX_PART_HEADER_BYTES < n {
+        pos + UPLOAD_MAX_PART_HEADER_BYTES
+    } else {
+        n
+    }
+    let at = pos
+    let lines: u64 = 0u64
+    let disp: Option<PartDisposition> = .None
+    while at < limit {
+        // Blank line terminates part headers.
+        if body[at] == '\r' {
+            if at + 1u64 < n && body[at + 1u64] == '\n' {
+                let .Some(d) = disp else { return .None }
+                return .Some((move d, at + 2u64))
+            }
+            return .None
+        }
+        if body[at] == '\n' {
+            let .Some(d) = disp else { return .None }
+            return .Some((move d, at + 1u64))
+        }
+        lines += 1u64
+        if lines > UPLOAD_MAX_PART_HEADERS {
+            return .None
+        }
+        let eol = std.bytes.find_byte2(body, at, limit, '\r', '\n')
+        if eol >= limit {
+            return .None
+        }
+        let next_line = if body[eol] == '\r' {
+            if eol + 1u64 < n && body[eol + 1u64] == '\n' {
+                eol + 2u64
+            } else {
+                return .None
+            }
+        } else {
+            eol + 1u64
+        }
+        let colon = std.bytes.find_byte(body, at, eol, ':')
+        if colon >= eol || colon == at {
+            return .None
+        }
+        let hname = try {
+            std.text.from_utf8_slice(body[at..colon])?
+        } catch {
+            std.Malformed { .. } => return .None,
+        }
+        if std.text.eq_ignore_ascii_case(hname.trim(), "content-disposition") {
+            if disp.is_some() {
+                return .None
+            }
+            let hval = try {
+                std.text.from_utf8_slice(body[colon + 1u64..eol])?
+            } catch {
+                std.Malformed { .. } => return .None,
+            }
+            let .Some(parsed) = parse_content_disposition(hval) else {
+                return .None
+            }
+            disp = .Some(move parsed)
+        }
+        at = next_line
+    }
+    .None
+}
+
+/// Scans a bounded `multipart/form-data` payload for the first `name="file"` part without
+/// copying the payload bytes. Requires intact boundary framing (rejects truncated uploads).
+priv fn scan_multipart_file_part(body: [u8], boundary: str) -> MultipartFileScan {
+    let delim_str = "--${boundary}"
+    let delim: [u8] = delim_str
+    let dlen = delim.len()
+    let pos: u64 = 0u64
+
+    // Locate initial delimiter (either at byte 0 or after an optional preamble line break).
+    if upload_bytes_match_at(body, 0u64, delim) {
+        let next_pos: u64 = 0u64
+        let kind = upload_classify_delim_tail(body, dlen, mut next_pos)
+        if kind == 1u8 {
+            return .MissingFile
+        }
+        if kind != 2u8 {
+            return .Malformed
+        }
+        pos = next_pos
+    } else {
+        let (kind, _preamble_end, next_pos) = upload_find_next_boundary(body, 0u64, delim)
+        if kind == 0u8 {
+            return .Malformed
+        }
+        if kind == 1u8 {
+            return .MissingFile
+        }
+        pos = next_pos
+    }
+
+    let parts: u64 = 0u64
+    while parts < UPLOAD_MAX_PARTS {
+        parts += 1u64
+        let .Some((disp, data_start)) = upload_parse_part_headers(body, pos) else {
+            return .Malformed
+        }
+        let (kind, data_end, next_pos) = upload_find_next_boundary(body, data_start, delim)
+        if kind == 0u8 {
+            return .Malformed
+        }
+        if disp.name == "file" {
+            let filename = disp.filename ?? ""
+            return .Found { filename, start: data_start, end: data_end }
+        }
+        if kind == 1u8 {
+            return .MissingFile
+        }
+        pos = next_pos
+    }
+    .Malformed
+}
+
+/// Validates an uploaded keys filename: non-empty basename, no control bytes or path
+/// separators / traversal markers, and `.txt` or `.keys` extension (case-insensitive) with a
+/// non-empty stem (matching Rust `Path::extension()` semantics on `.txt` / `.keys`).
+priv fn is_valid_keys_filename(filename: str) -> bool {
+    let raw: [u8] = filename
+    let n = raw.len()
+    if n == 0u64 || n > UPLOAD_MAX_FILENAME_BYTES {
+        return false
+    }
+    if filename.contains("..") {
+        return false
+    }
+    let last_dot: Option<u64> = .None
+    for i in 0u64..n {
+        let c = raw[i]
+        if c < 0x20u8 || c == 0x7Fu8 || c == '/' || c == '\\' {
+            return false
+        }
+        if c == '.' {
+            last_dot = .Some(i)
+        }
+    }
+    let .Some(dot) = last_dot else { return false }
+    if dot == 0u64 || dot + 1u64 >= n {
+        return false
+    }
+    let ext = filename[dot + 1u64..n]
+    std.text.eq_ignore_ascii_case(ext, "txt") || std.text.eq_ignore_ascii_case(ext, "keys")
+}
+
+priv fn upload_bytes_to_hex(bytes: [u8]) -> str {
+    let digits = "0123456789abcdef"
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(bytes.len() * 2u64)
+    for i in 0u64..bytes.len() {
+        let b = bytes[i].to_u64()
+        let hi = b / 16u64
+        let lo = b % 16u64
+        out.push_byte(digits.byte(hi))
+        out.push_byte(digits.byte(lo))
+    }
+    out.to_str() ?? ""
+}
+
+priv fn upload_target_is_forbidden_existing(keys_path: str) -> bool needs { std.sys.Fs } {
+    let st_res: Result<std.sys.Stat, std.sys.IoError> = try { std.sys.Fs.lstat(keys_path)? }
+    match st_res {
+        .Ok(st) => st.kind != .File,
+        .Err(err) => err.kind != .NotFound,
+    }
+}
+
+/// Atomically writes `bytes` to `keys_path` with mode `0600` using a randomized `O_CREAT|O_EXCL`
+/// sibling temp file. Refuses symlink or directory targets and removes any temp file on failure.
+priv fn write_keys_file_atomic(keys_path: str, bytes: [u8]) needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    if keys_path.is_empty() || has_nul_byte(keys_path) {
+        fail std.sys.io(.Invalid, keys_path)
+    }
+    let kp: [u8] = keys_path
+    let last = kp[kp.len() - 1u64]
+    if last == '/' || last == '\\' {
+        fail std.sys.io(.Invalid, keys_path)
+    }
+
+    let parent = try {
+        let p = std.path.parent(keys_path)?
+        if p.is_empty() { "." } else { p }
+    } catch {
+        NotFound { .. } => ".",
+    }
+    if !std.sys.Fs.exists(parent)? {
+        std.sys.Fs.make_dir_all(parent)?
+    }
+    let parent_stat = std.sys.Fs.stat(parent)?
+    if parent_stat.kind != .Dir {
+        fail std.sys.io(.NotDir, parent)
+    }
+    if upload_target_is_forbidden_existing(keys_path) {
+        fail std.sys.io(.Invalid, keys_path)
+    }
+
+    let nonce = try {
+        std.sys.Random.bytes(16u64)?
+    } catch {
+        std.os.Errno { .. } => fail std.sys.io(.Invalid, keys_path),
+    }
+    let suffix = upload_bytes_to_hex(nonce.view_of())
+    let tmp_path = std.path.join(parent, ".keys.tmp.${suffix}")
+    let tmp_os = std.path.OsPath.from_str(tmp_path)
+    let dst_os = std.path.OsPath.from_str(keys_path)
+
+    let fd = std.sys.Fs.open_mode_os(tmp_os, .CreateNew, UPLOAD_KEYS_FILE_MODE)?
+    let committed = false
+    defer {
+        if !committed {
+            let _ = try std.sys.Fs.remove_os(tmp_os)
+        }
+    }
+
+    let write_res: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.write_all(fd, bytes)?
+    }
+    let close_res: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.close(move fd)?
+    }
+    if write_res is .Err(e) {
+        fail e
+    }
+    if close_res is .Err(e) {
+        fail e
+    }
+    if upload_target_is_forbidden_existing(keys_path) {
+        fail std.sys.io(.Invalid, keys_path)
+    }
+    std.sys.Fs.rename_os(tmp_os, dst_os)?
+    committed = true
+}
+
+priv fn upload_json_ok(move body: str) -> http.Response {
+    http.Response.ok(move body)
+        .with_content_type("application/json")
+        .with_header("Cache-Control", "private, no-store")
+}
+
+priv fn upload_soft_error(message: str) -> UploadReplyResult {
+    let payload = std.json.encode(UploadErrorBody {
+        success: false,
+        errors: [message.clone()],
+        data: UploadEmptyData {},
+    })
+    UploadReplyResult {
+        response: upload_json_ok(move payload),
+        valid_keys: false,
+    }
+}
+
+/// Handles post-auth, post-same-origin `POST /api/upload` and returns both the HTTP response
+/// and `valid_keys` so callers can enqueue a `process_library` task when keys validate cleanly.
+priv fn upload_reply_with_status(cfg: Config, req: http.Request) -> UploadReplyResult needs { std.sys.Fs, std.sys.Random } {
+    if req.method() != .Post {
+        return UploadReplyResult {
+            response: http.Response.empty(405u16)
+                .with_header("Allow", "POST")
+                .with_header("Cache-Control", "private, no-store"),
+            valid_keys: false,
+        }
+    }
+    let body = req.body_bytes()
+    if body.len() > UPLOAD_MAX_BODY_BYTES {
+        return UploadReplyResult {
+            response: api_error_reply(413u16, "content too large", false)
+                .with_header("Cache-Control", "private, no-store"),
+            valid_keys: false,
+        }
+    }
+    let .Some(ct) = req.header("content-type") else {
+        return UploadReplyResult {
+            response: api_error_reply(400u16, "invalid path", false)
+                .with_header("Cache-Control", "private, no-store"),
+            valid_keys: false,
+        }
+    }
+    let .Some(boundary) = extract_multipart_boundary(ct) else {
+        return UploadReplyResult {
+            response: api_error_reply(400u16, "invalid path", false)
+                .with_header("Cache-Control", "private, no-store"),
+            valid_keys: false,
+        }
+    }
+    let (filename, start, end): (str, u64, u64) = match scan_multipart_file_part(body, boundary) {
+        .Found { filename, start, end } => (move filename, start, end),
+        .MissingFile => return upload_soft_error("Missing multipart file field"),
+        .Malformed => {
+            return UploadReplyResult {
+                response: api_error_reply(400u16, "invalid path", false)
+                    .with_header("Cache-Control", "private, no-store"),
+                valid_keys: false,
+            }
+        }
+    }
+    if !is_valid_keys_filename(filename) {
+        return upload_soft_error("Unsupported keys file extension")
+    }
+    let file_len = end - start
+    if file_len == 0u64 || file_len > UPLOAD_MAX_KEYS_BYTES {
+        return upload_soft_error("Keys file is empty or too large")
+    }
+    let file_bytes = body[start..end]
+    let status = inspect_keys_bytes(file_bytes)
+    let write_res: Result<(), std.sys.IoError> = try {
+        write_keys_file_atomic(cfg.keys_path, file_bytes)?
+    }
+    if write_res is .Err(_) {
+        return UploadReplyResult {
+            response: api_error_reply(500u16, "internal server error", false)
+                .with_header("Cache-Control", "private, no-store"),
+            valid_keys: false,
+        }
+    }
+    let is_valid = status.valid_keys == .Some(true)
+    let payload = std.json.encode(UploadSuccessBody {
+        success: true,
+        errors: [],
+        data: move status,
+    })
+    UploadReplyResult {
+        response: upload_json_ok(move payload),
+        valid_keys: is_valid,
+    }
+}
+
+/// Handles post-auth, post-same-origin `POST /api/upload` (console keys upload).
+priv fn upload_reply(cfg: Config, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Random } {
+    upload_reply_with_status(cfg, req).response
+}

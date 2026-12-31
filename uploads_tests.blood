@@ -1,0 +1,334 @@
+namespace ownfoil
+
+priv fn upload_test_multipart(boundary: str, parts: Vec<(str, Option<str>, Vec<u8>)>) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for p in parts {
+        out.push_str("--${boundary}\r\n")
+        match p.1 {
+            .Some(fname) => out.push_str("Content-Disposition: form-data; name=\"${p.0}\"; filename=\"${fname}\"\r\nContent-Type: text/plain\r\n\r\n"),
+            .None => out.push_str("Content-Disposition: form-data; name=\"${p.0}\"\r\n\r\n"),
+        }
+        out.push_bytes(p.2.view_of())
+        out.push_str("\r\n")
+    }
+    out.push_str("--${boundary}--\r\n")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn upload_test_cfg(keys_path: str) -> Config {
+    Config { keys_path: keys_path.clone() }
+}
+
+priv layer UploadTestExchange(cfg: Config, last_valid: std.sync.Mutex<bool>): http.Exchange needs { std.sys.Fs, std.sys.Random } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Post, "/api/upload", 1u32, http.RoutePolicy { max_body: .Some(UPLOAD_MAX_BODY_BYTES) })?
+    }
+
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if http.unmatched_response(req) is .Some(ans) {
+            return .Reply(move ans)
+        }
+        let res = upload_reply_with_status(cfg, req)
+        last_valid.with { mut v => v = res.valid_keys }
+        .Reply(move res.response)
+    }
+}
+
+priv fn upload_all_master_keys_text() -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for name in upload_master_key_names() {
+        out.push_str("${name} = 00112233445566778899aabbccddeeff\n")
+    }
+    out.to_str() ?? ""
+}
+
+test "uploads: inspect_keys_bytes matches upstream keys.rs contract and never echoes secrets" {
+    let all = upload_all_master_keys_text()
+    let ok_all = inspect_keys_bytes(all)
+    assert ok_all.valid_keys == .Some(true)
+    assert ok_all.missing_keys.is_empty()
+    assert ok_all.corrupt_keys.is_empty()
+
+    let partial = inspect_keys_bytes(
+        b"# comment\r\n\r\nMASTER_KEY_00 = 00112233445566778899AABBCCDDEEFF\r\nmaster_key_01 = zz\r\nmaster_key_02 = 0011\r\nmaster_key_01 = bad!\r\nno_equals_here\r\n= deadbeef\r\n",
+    )
+    assert partial.valid_keys == .Some(false)
+    assert !partial.missing_keys.contains("master_key_00")
+    assert partial.missing_keys.contains("master_key_01")
+    // Wrong-length master_key_02 is marked corrupt AND considered present (matches upstream keys.rs).
+    assert !partial.missing_keys.contains("master_key_02")
+    assert partial.corrupt_keys == ["line_7", "line_8", "master_key_01", "master_key_02"]
+    // Secret key values must never appear in KeyStatus JSON.
+    let encoded = std.json.encode(partial)
+    assert !encoded.contains("00112233445566778899")
+    assert !encoded.contains("deadbeef")
+
+    let bad_utf8: [u8; 3] = [0xffu8, 0xfeu8, 0x00u8]
+    let utf8_status = inspect_keys_bytes(bad_utf8)
+    assert utf8_status == KeyStatus {
+        valid_keys: .Some(false),
+        missing_keys: [],
+        corrupt_keys: ["invalid_utf8"],
+    }
+
+    let comments_only = inspect_keys_bytes(b"# just a comment\n\n")
+    assert comments_only.valid_keys == .Some(false)
+    assert comments_only.missing_keys.len() == 23u64
+    assert comments_only.corrupt_keys.is_empty()
+}
+
+test "uploads: boundary parser and filename validator reject smuggling and traversal" {
+    assert extract_multipart_boundary("multipart/form-data; boundary=abc123") == .Some("abc123")
+    assert extract_multipart_boundary("Multipart/Form-Data; charset=utf-8; BOUNDARY=\"quoted-123\"") == .Some("quoted-123")
+    assert extract_multipart_boundary("application/json").is_none()
+    assert extract_multipart_boundary("multipart/form-data").is_none()
+    assert extract_multipart_boundary("multipart/form-data; boundary=").is_none()
+    assert extract_multipart_boundary("multipart/form-data; boundary=a; boundary=b").is_none()
+    assert extract_multipart_boundary("multipart/form-data; boundary=01234567890123456789012345678901234567890123456789012345678901234567890").is_none()
+
+    assert is_valid_keys_filename("keys.txt")
+    assert is_valid_keys_filename("prod.keys")
+    assert is_valid_keys_filename("MY.PROD.KEYS")
+    assert !is_valid_keys_filename("")
+    assert !is_valid_keys_filename(".txt")
+    assert !is_valid_keys_filename(".keys")
+    assert !is_valid_keys_filename("keys.nsp")
+    assert !is_valid_keys_filename("keys")
+    assert !is_valid_keys_filename("../keys.txt")
+    assert !is_valid_keys_filename("sub/keys.txt")
+    assert !is_valid_keys_filename("sub\\keys.txt")
+    assert !is_valid_keys_filename("..keys.txt")
+}
+
+priv fn upload_run_validation_suite(cfg: Config, dir_path: str, keys_path: str, last_valid: std.sync.Mutex<bool>) needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, http.RouteConflict, std.Malformed, std.json.Bad } {
+    provide { UploadTestExchange(cfg, last_valid) } {
+        let srv = http.TestServer.new(http.Config { max_body: UPLOAD_MAX_BODY_BYTES })?
+        let boundary = "----OwnfoilBoundary7MA4YWxkTrZu0gW"
+
+        // 1. Valid upload preceded by an unrelated text field creates parent dir & writes keys.txt.
+        let valid_content = "master_key_00 = 00000000000000000000000000000000\n"
+        let body1 = upload_test_multipart(boundary, [
+            ("note", .None, std.bytes.of_str("ignored")),
+            ("file", .Some("prod.keys"), std.bytes.of_str(valid_content)),
+        ])
+        let r1 = srv.call(
+            http.TestReq.post("/api/upload")
+                .body_bytes(body1.view_of())
+                .header("Content-Type", "multipart/form-data; boundary=${boundary}"),
+        )
+        assert r1.status == 200u16
+        assert r1.header("cache-control") == .Some("private, no-store")
+        let d1 = std.json.decode<UploadSuccessBody>(r1.body_text()?)?
+        assert d1.success
+        assert d1.errors.is_empty()
+        assert d1.data.valid_keys == .Some(true)
+        assert d1.data.corrupt_keys.is_empty()
+        assert !d1.data.missing_keys.contains("master_key_00")
+        assert last_valid.with { v => v }
+        assert std.sys.Fs.read_text(keys_path)? == valid_content
+
+        // Ensure zero leftover temp files in parent dir.
+        let parent_dir = std.path.join(dir_path, "nested")
+        let entries = std.sys.Fs.list(parent_dir)?
+        assert entries.len() == 1u64
+        assert entries[0].name == "keys.txt"
+
+        // 2. Corrupt key upload returns success:true with valid_keys:false (matches upstream test).
+        let body2 = upload_test_multipart(boundary, [
+            ("file", .Some("keys.txt"), std.bytes.of_str("master_key_00 = invalid")),
+        ])
+        let r2 = srv.call(
+            http.TestReq.post("/api/upload")
+                .body_bytes(body2.view_of())
+                .header("Content-Type", "multipart/form-data; boundary=${boundary}"),
+        )
+        assert r2.status == 200u16
+        let d2 = std.json.decode<UploadSuccessBody>(r2.body_text()?)?
+        assert d2.success
+        assert d2.data.valid_keys == .Some(false)
+        assert d2.data.corrupt_keys == ["master_key_00"]
+        assert !last_valid.with { v => v }
+        assert std.sys.Fs.read_text(keys_path)? == "master_key_00 = invalid"
+
+        // 3. Unsupported extension & traversal filenames return upstream soft error without modifying keys.txt.
+        for bad_name in ["keys.nsp", ".keys", "../escape.txt", "dir/keys.txt"] {
+            let b = upload_test_multipart(boundary, [
+                ("file", .Some(bad_name.clone()), std.bytes.of_str(valid_content)),
+            ])
+            let r = srv.call(
+                http.TestReq.post("/api/upload")
+                    .body_bytes(b.view_of())
+                    .header("Content-Type", "multipart/form-data; boundary=${boundary}"),
+            )
+            assert r.status == 200u16
+            let err = std.json.decode<UploadErrorBody>(r.body_text()?)?
+            assert !err.success
+            assert err.errors == ["Unsupported keys file extension"]
+        }
+        assert std.sys.Fs.read_text(keys_path)? == "master_key_00 = invalid"
+        assert !std.sys.Fs.exists(std.path.join(dir_path, "escape.txt"))?
+
+        // 4. Missing file field returns upstream soft error.
+        let body_missing = upload_test_multipart(boundary, [
+            ("other", .Some("keys.txt"), std.bytes.of_str(valid_content)),
+        ])
+        let r_missing = srv.call(
+            http.TestReq.post("/api/upload")
+                .body_bytes(body_missing.view_of())
+                .header("Content-Type", "multipart/form-data; boundary=${boundary}"),
+        )
+        assert r_missing.status == 200u16
+        let d_missing = std.json.decode<UploadErrorBody>(r_missing.body_text()?)?
+        assert !d_missing.success
+        assert d_missing.errors == ["Missing multipart file field"]
+
+        // 5. Empty file returns upstream soft error.
+        let body_empty = upload_test_multipart(boundary, [
+            ("file", .Some("keys.txt"), []),
+        ])
+        let r_empty = srv.call(
+            http.TestReq.post("/api/upload")
+                .body_bytes(body_empty.view_of())
+                .header("Content-Type", "multipart/form-data; boundary=${boundary}"),
+        )
+        assert r_empty.status == 200u16
+        let d_empty = std.json.decode<UploadErrorBody>(r_empty.body_text()?)?
+        assert !d_empty.success
+        assert d_empty.errors == ["Keys file is empty or too large"]
+
+        // 6. Malformed multipart / truncated body returns 400 JSON and leaves keys.txt intact.
+        let r_bad_ct = srv.call(
+            http.TestReq.post("/api/upload")
+                .body_text("raw")
+                .header("Content-Type", "application/json"),
+        )
+        assert r_bad_ct.status == 400u16
+        assert r_bad_ct.body_text()? == "{\"error\":\"invalid path\"}"
+
+        let trunc = "--${boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"keys.txt\"\r\n\r\nmaster_key_00 = 00"
+        let r_trunc = srv.call(
+            http.TestReq.post("/api/upload")
+                .body_text(trunc)
+                .header("Content-Type", "multipart/form-data; boundary=${boundary}"),
+        )
+        assert r_trunc.status == 400u16
+        assert std.sys.Fs.read_text(keys_path)? == "master_key_00 = invalid"
+
+        // 7. >64 multipart parts bomb is rejected with 400 JSON.
+        let bomb_parts: Vec<(str, Option<str>, Vec<u8>)> = []
+        for _i in 0u64..70u64 {
+            bomb_parts.push(("extra", .None, std.bytes.of_str("x")))
+        }
+        let body_bomb = upload_test_multipart(boundary, bomb_parts)
+        let r_bomb = srv.call(
+            http.TestReq.post("/api/upload")
+                .body_bytes(body_bomb.view_of())
+                .header("Content-Type", "multipart/form-data; boundary=${boundary}"),
+        )
+        assert r_bomb.status == 400u16
+        assert std.sys.Fs.read_text(keys_path)? == "master_key_00 = invalid"
+    }
+}
+
+test "uploads: POST /api/upload validates, writes atomically with no temp leaks, and matches upstream JSON" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("ownfoil-upload-")?
+        defer { let _ = try dir.close() }
+        let keys_path = std.path.join(std.path.join(dir.path(), "nested"), "keys.txt")
+        let cfg = upload_test_cfg(keys_path)
+        let last_valid = std.sync.Mutex.new(false)
+        defer { let _ = last_valid.into_inner() }
+        upload_run_validation_suite(cfg, dir.path(), keys_path, last_valid)?
+    }
+}
+
+priv fn upload_run_limits_suite(cfg: Config, keys_path: str, last_valid: std.sync.Mutex<bool>) needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, http.RouteConflict, std.Malformed, std.json.Bad } {
+    provide { UploadTestExchange(cfg, last_valid) } {
+        let srv = http.TestServer.new(http.Config { max_body: UPLOAD_MAX_BODY_BYTES })?
+        let boundary = "LimitBoundary123"
+
+        // Exact 1 MiB key payload (1,048,576 bytes) must succeed.
+        let exact_1m = Vec.filled<u8>(UPLOAD_MAX_KEYS_BYTES, 'a')
+        let prefix = std.bytes.of_str("master_key_00 = 00112233445566778899aabbccddeeff\n#")
+        for i in 0u64..prefix.len() {
+            exact_1m[i] = prefix[i]
+        }
+        let body_1m = upload_test_multipart(boundary, [
+            ("file", .Some("prod.keys"), move exact_1m),
+        ])
+        let r_1m = srv.call(
+            http.TestReq.post("/api/upload")
+                .body_bytes(body_1m.view_of())
+                .header("Content-Type", "multipart/form-data; boundary=${boundary}"),
+        )
+        assert r_1m.status == 200u16
+        let d_1m = std.json.decode<UploadSuccessBody>(r_1m.body_text()?)?
+        assert d_1m.success
+        assert d_1m.data.valid_keys == .Some(true)
+        assert std.sys.Fs.stat(keys_path)?.len == UPLOAD_MAX_KEYS_BYTES
+
+        // 1 MiB + 1 byte must fail with upstream soft error and keep existing keys.txt intact.
+        let over_1m = Vec.filled<u8>(UPLOAD_MAX_KEYS_BYTES + 1u64, '#')
+        let body_over = upload_test_multipart(boundary, [
+            ("file", .Some("prod.keys"), move over_1m),
+        ])
+        let r_over = srv.call(
+            http.TestReq.post("/api/upload")
+                .body_bytes(body_over.view_of())
+                .header("Content-Type", "multipart/form-data; boundary=${boundary}"),
+        )
+        assert r_over.status == 200u16
+        let d_over = std.json.decode<UploadErrorBody>(r_over.body_text()?)?
+        assert !d_over.success
+        assert d_over.errors == ["Keys file is empty or too large"]
+        assert std.sys.Fs.stat(keys_path)?.len == UPLOAD_MAX_KEYS_BYTES
+
+        // Total request body above 2 MiB is refused pre-body with 413.
+        let huge = Vec.filled<u8>(UPLOAD_MAX_BODY_BYTES + 64u64, 'x')
+        let r_huge = srv.call(
+            http.TestReq.post("/api/upload")
+                .body_bytes(huge.view_of())
+                .header("Content-Type", "multipart/form-data; boundary=${boundary}"),
+        )
+        assert r_huge.status == 413u16
+    }
+}
+
+priv fn upload_run_symlink_suite(sym_cfg: Config, outside: str, sym_valid: std.sync.Mutex<bool>) needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, http.RouteConflict, std.Malformed } {
+    provide { UploadTestExchange(sym_cfg, sym_valid) } {
+        let srv = http.TestServer.new(http.Config { max_body: UPLOAD_MAX_BODY_BYTES })?
+        let boundary = "SymBoundary"
+        let body = upload_test_multipart(boundary, [
+            ("file", .Some("prod.keys"), std.bytes.of_str("master_key_00 = 00112233445566778899aabbccddeeff\n")),
+        ])
+        let r = srv.call(
+            http.TestReq.post("/api/upload")
+                .body_bytes(body.view_of())
+                .header("Content-Type", "multipart/form-data; boundary=${boundary}"),
+        )
+        assert r.status == 500u16
+        assert std.sys.Fs.read_text(outside)? == "DO_NOT_OVERWRITE"
+    }
+}
+
+test "uploads: enforces exact 1 MiB key limit, 2 MiB body cap, and refuses symlink target" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("ownfoil-upload-limits-")?
+        defer { let _ = try dir.close() }
+        let keys_path = std.path.join(dir.path(), "keys.txt")
+        let cfg = upload_test_cfg(keys_path)
+        let last_valid = std.sync.Mutex.new(false)
+        defer { let _ = last_valid.into_inner() }
+        upload_run_limits_suite(cfg, keys_path, last_valid)?
+
+        // Symlink containment: refuse overwriting a symlink at keys_path.
+        let outside = std.path.join(dir.path(), "outside-secret.txt")
+        std.sys.Fs.write(outside, b"DO_NOT_OVERWRITE")?
+        let link_keys = std.path.join(dir.path(), "symlink-keys.txt")
+        std.sys.Fs.symlink(outside, link_keys)?
+        let sym_cfg = upload_test_cfg(link_keys)
+        let sym_valid = std.sync.Mutex.new(false)
+        defer { let _ = sym_valid.into_inner() }
+        upload_run_symlink_suite(sym_cfg, outside, sym_valid)?
+    }
+}

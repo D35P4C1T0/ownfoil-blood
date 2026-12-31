@@ -1,0 +1,263 @@
+namespace ownfoil
+
+// Cohesive browser Stats page derived from GET /api/catalog.
+priv fn stats_page() -> str {
+    let content = r###"<div class="status-bar">
+  <p id="status" role="status" aria-live="polite">Loading library statistics…</p>
+  <button type="button" id="refresh" class="secondary">Refresh</button>
+</div>
+<div id="stats-error" class="notice error" role="alert" hidden></div>
+
+<section>
+  <h2>Overview</h2>
+  <dl id="totals" class="stat-grid">
+    <div><dt>Total files</dt><dd>…</dd></div>
+  </dl>
+</section>
+
+<section>
+  <h2>Files by content type</h2>
+  <div id="kinds"></div>
+</section>
+
+<section>
+  <h2>Files by format</h2>
+  <div id="formats"></div>
+</section>
+
+<section>
+  <h2>Largest files</h2>
+  <div id="largest"></div>
+</section>"###
+
+    let script = r###"(()=>{
+'use strict';
+const byId=id=>document.getElementById(id);
+function formatBytes(bytes){
+  const n=Number(bytes)||0;
+  if(n<1024)return n+' B';
+  const units=['KiB','MiB','GiB','TiB'];
+  let val=n/1024, idx=0;
+  while(val>=1024&&idx<units.length-1){val/=1024;idx++;}
+  return val.toFixed(val>=100?0:val>=10?1:2)+' '+units[idx];
+}
+function isSafeRelativeUrl(u){
+  return typeof u==='string'&&u.startsWith('/')&&!u.startsWith('//');
+}
+function fileExt(name){
+  const base=String(name||'').split('/').pop()||'';
+  const dot=base.lastIndexOf('.');
+  if(dot<=0||dot===base.length-1)return '(none)';
+  return base.slice(dot).toLowerCase();
+}
+function renderTotals(stats){
+  const dl=byId('totals');
+  const cards=[
+    ['Total files',stats.totalFiles.toLocaleString()],
+    ['Total size',formatBytes(stats.totalSize)],
+    ['Unique titles',stats.uniqueTitles.toLocaleString()],
+    ['Identified files',stats.identifiedFiles.toLocaleString()],
+    ['Unidentified files',stats.unidentifiedFiles.toLocaleString()],
+    ['Base games',stats.baseCount.toLocaleString()],
+    ['Updates',stats.updateCount.toLocaleString()],
+    ['DLC',stats.dlcCount.toLocaleString()]
+  ];
+  const frag=document.createDocumentFragment();
+  for(const [label,value] of cards){
+    const div=document.createElement('div');
+    const dt=document.createElement('dt');
+    dt.textContent=label;
+    const dd=document.createElement('dd');
+    dd.textContent=value;
+    div.append(dt,dd);
+    frag.append(div);
+  }
+  dl.replaceChildren(frag);
+}
+function renderBreakdown(containerId,heading,rows,totalSize,totalFiles){
+  const root=byId(containerId);
+  if(!rows.length){
+    const p=document.createElement('p');
+    p.className='muted';
+    p.textContent='No files to report yet.';
+    root.replaceChildren(p);
+    return;
+  }
+  const wrap=document.createElement('div');
+  wrap.className='table-wrap';
+  const table=document.createElement('table');
+  const thead=document.createElement('thead');
+  const hrow=document.createElement('tr');
+  for(const col of [heading,'Files','Share','Size']){
+    const th=document.createElement('th');
+    th.textContent=col;
+    hrow.append(th);
+  }
+  thead.append(hrow);
+  const tbody=document.createElement('tbody');
+  for(const row of rows){
+    const tr=document.createElement('tr');
+    const tdKey=document.createElement('td');
+    tdKey.textContent=row.label;
+    const tdCount=document.createElement('td');
+    tdCount.textContent=row.count.toLocaleString();
+    const tdShare=document.createElement('td');
+    const pct=totalSize>0?Math.round((row.size/totalSize)*100):totalFiles>0?Math.round((row.count/totalFiles)*100):0;
+    const barCell=document.createElement('div');
+    barCell.className='bar-cell';
+    const track=document.createElement('div');
+    track.className='bar-track';
+    const fill=document.createElement('div');
+    fill.className='bar-fill';
+    fill.style.width=Math.max(0,Math.min(100,pct))+'%';
+    track.append(fill);
+    const pctLabel=document.createElement('span');
+    pctLabel.className='muted';
+    pctLabel.textContent=pct+'%';
+    barCell.append(track,pctLabel);
+    tdShare.append(barCell);
+    const tdSize=document.createElement('td');
+    tdSize.textContent=formatBytes(row.size);
+    tr.append(tdKey,tdCount,tdShare,tdSize);
+    tbody.append(tr);
+  }
+  table.append(thead,tbody);
+  wrap.append(table);
+  root.replaceChildren(wrap);
+}
+function renderLargest(entries){
+  const root=byId('largest');
+  if(!entries.length){
+    const p=document.createElement('p');
+    p.className='muted';
+    p.textContent='No files in the library yet.';
+    root.replaceChildren(p);
+    return;
+  }
+  const top=[...entries].sort((a,b)=>(Number(b.size)||0)-(Number(a.size)||0)).slice(0,10);
+  const wrap=document.createElement('div');
+  wrap.className='table-wrap';
+  const table=document.createElement('table');
+  const thead=document.createElement('thead');
+  const hrow=document.createElement('tr');
+  for(const col of ['File','Type','Title ID','Size']){
+    const th=document.createElement('th');
+    th.textContent=col;
+    hrow.append(th);
+  }
+  thead.append(hrow);
+  const tbody=document.createElement('tbody');
+  for(const e of top){
+    const tr=document.createElement('tr');
+    const tdName=document.createElement('td');
+    if(isSafeRelativeUrl(e.url)){
+      const a=document.createElement('a');
+      a.href=e.url;
+      a.download=String(e.name||'download');
+      a.textContent=String(e.name||'Unnamed file');
+      tdName.append(a);
+    }else{
+      tdName.textContent=String(e.name||'Unnamed file');
+    }
+    const tdKind=document.createElement('td');
+    const badge=document.createElement('span');
+    const k=String(e.kind||'unknown').toLowerCase();
+    badge.className='badge'+(k==='base'?' ok':k==='update'?' warn':'');
+    badge.textContent=k.toUpperCase();
+    tdKind.append(badge);
+    const tdTid=document.createElement('td');
+    tdTid.textContent=e.title_id?String(e.title_id):'—';
+    const tdSize=document.createElement('td');
+    tdSize.textContent=formatBytes(e.size);
+    tr.append(tdName,tdKind,tdTid,tdSize);
+    tbody.append(tr);
+  }
+  table.append(thead,tbody);
+  wrap.append(table);
+  root.replaceChildren(wrap);
+}
+let loading=false;
+async function load(){
+  if(loading)return;
+  loading=true;
+  const errBox=byId('stats-error');
+  const refreshBtn=byId('refresh');
+  refreshBtn.disabled=true;
+  try{
+    const res=await fetch('/api/catalog',{credentials:'same-origin'});
+    if(res.status===401){location.href='/login';return;}
+    if(!res.ok)throw Error('Unable to load catalog statistics ('+res.status+').');
+    const data=await res.json();
+    const entries=Array.isArray(data.entries)?data.entries:(Array.isArray(data.files)?data.files:[]);
+    let totalSize=0, identifiedFiles=0, baseCount=0, updateCount=0, dlcCount=0;
+    const titles=new Set();
+    const byKind=new Map();
+    const byExt=new Map();
+    const kindLabels={base:'Games (Base)',update:'Updates',dlc:'DLC',unknown:'Unknown'};
+    for(const e of entries){
+      const size=Math.max(0,Number(e.size)||0);
+      totalSize+=size;
+      if(e.title_id){
+        identifiedFiles++;
+        titles.add(String(e.title_id).toUpperCase());
+      }
+      const k=String(e.kind||'unknown').toLowerCase();
+      if(k==='base')baseCount++;
+      else if(k==='update')updateCount++;
+      else if(k==='dlc')dlcCount++;
+      const kRec=byKind.get(k)||{key:k,label:kindLabels[k]||k.toUpperCase(),count:0,size:0};
+      kRec.count++;
+      kRec.size+=size;
+      byKind.set(k,kRec);
+      const ext=fileExt(e.name);
+      const eRec=byExt.get(ext)||{key:ext,label:ext,count:0,size:0};
+      eRec.count++;
+      eRec.size+=size;
+      byExt.set(ext,eRec);
+    }
+    renderTotals({
+      totalFiles:entries.length,
+      totalSize,
+      uniqueTitles:titles.size,
+      identifiedFiles,
+      unidentifiedFiles:entries.length-identifiedFiles,
+      baseCount,
+      updateCount,
+      dlcCount
+    });
+    const kindOrder=['base','update','dlc','unknown'];
+    const kindRows=[...byKind.values()].sort((a,b)=>{
+      const ia=kindOrder.indexOf(a.key), ib=kindOrder.indexOf(b.key);
+      return (ia<0?99:ia)-(ib<0?99:ib);
+    });
+    const extRows=[...byExt.values()].sort((a,b)=>b.size-a.size||b.count-a.count||a.label.localeCompare(b.label));
+    renderBreakdown('kinds','Type',kindRows,totalSize,entries.length);
+    renderBreakdown('formats','Format',extRows,totalSize,entries.length);
+    renderLargest(entries);
+    errBox.hidden=true;
+    byId('status').textContent='Updated '+new Date().toLocaleTimeString();
+  }catch(err){
+    errBox.textContent=err&&err.message?err.message:'Unable to load statistics.';
+    errBox.hidden=false;
+    byId('status').textContent='Last refresh failed.';
+  }finally{
+    loading=false;
+    refreshBtn.disabled=false;
+  }
+}
+byId('refresh').addEventListener('click',load);
+load();
+const timer=setInterval(()=>{if(!document.hidden)load();},30000);
+addEventListener('beforeunload',()=>clearInterval(timer));
+})();"###
+
+    render_browser_page(BrowserPage {
+        title: "Stats",
+        heading: "Library stats",
+        subtitle: "Storage, content breakdown, and collection overview",
+        active: "stats",
+        main_class: "shell dashboard",
+        content,
+        script,
+    })
+}

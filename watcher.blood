@@ -1,0 +1,708 @@
+namespace ownfoil
+
+// Filesystem watcher (native Linux inotify via std.sys.pal_watch_linux_* with
+// automatic polling fallback) and deterministic library fingerprinting/stability checks
+// matching upstream main.rs (`spawn_file_watcher`, `library_fingerprint`, `wait_for_stable_files`).
+
+priv const WATCHER_DEFAULT_POLLING_INTERVAL: u64 = 60u64
+priv const WATCHER_DEFAULT_SETTLE_MS: u64 = 5_000u64
+priv const WATCHER_DEFAULT_MAX_SETTLE_CHECKS: u64 = 12u64
+
+// Linux <sys/inotify.h> mask constants.
+priv const IN_MODIFY: u32 = 0x0000_0002u32
+priv const IN_ATTRIB: u32 = 0x0000_0004u32
+priv const IN_CLOSE_WRITE: u32 = 0x0000_0008u32
+priv const IN_MOVED_FROM: u32 = 0x0000_0040u32
+priv const IN_MOVED_TO: u32 = 0x0000_0080u32
+priv const IN_CREATE: u32 = 0x0000_0100u32
+priv const IN_DELETE: u32 = 0x0000_0200u32
+priv const IN_DELETE_SELF: u32 = 0x0000_0400u32
+priv const IN_MOVE_SELF: u32 = 0x0000_0800u32
+priv const IN_UNMOUNT: u32 = 0x0000_2000u32
+priv const IN_Q_OVERFLOW: u32 = 0x0000_4000u32
+priv const IN_IGNORED: u32 = 0x0000_8000u32
+priv const IN_ONLYDIR: u32 = 0x0100_0000u32
+priv const IN_DONT_FOLLOW: u32 = 0x0200_0000u32
+priv const IN_ISDIR: u32 = 0x4000_0000u32
+
+priv const WATCHER_DIR_MASK: u32 = IN_MODIFY
+    | IN_ATTRIB
+    | IN_CLOSE_WRITE
+    | IN_MOVED_FROM
+    | IN_MOVED_TO
+    | IN_CREATE
+    | IN_DELETE
+    | IN_DELETE_SELF
+    | IN_MOVE_SELF
+    | IN_ONLYDIR
+    | IN_DONT_FOLLOW
+
+@derive(Copy, Eq, Show, std.Json)
+priv struct WatcherSettings {
+    priv enabled: bool = true
+    priv polling_interval: u64 = 60
+}
+
+priv fn default_watcher_settings() -> WatcherSettings {
+    WatcherSettings {}
+}
+
+priv fn validate_watcher_settings(settings: WatcherSettings) -> Option<str> {
+    if settings.polling_interval == 0u64 {
+        return Option.Some("library/watcher/polling_interval must be at least 1")
+    }
+    .None
+}
+
+priv fn parse_watcher_settings(raw: str) -> WatcherSettings fails { std.sys.IoError } {
+    let trimmed = raw.trim()
+    let out = default_watcher_settings()
+    if trimmed.is_empty() {
+        return out
+    }
+    let parsed = try {
+        std.json.Value.parse(trimmed)?
+    } catch {
+        std.json.Bad { .. } => fail std.sys.io(.Invalid, "library.watcher")
+    }
+    if !parsed.is_object() {
+        fail std.sys.io(.Invalid, "library.watcher")
+    }
+    if parsed.get_view("enabled") is .Some(v) {
+        out.enabled = mgmt_expect_bool(v.to_owned(), "watcher.enabled")?
+    }
+    if parsed.get_view("polling_interval") is .Some(v) {
+        out.polling_interval = mgmt_expect_u64(v.to_owned(), "watcher.polling_interval")?
+    }
+    if validate_watcher_settings(out) is .Some(msg) {
+        fail std.sys.io(.Invalid, msg)
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub struct WatcherSnapshot {
+    pub fingerprint: u64
+    pub available_roots: Vec<str>
+    pub missing_roots: Vec<str>
+    pub file_count: u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum WatchMode {
+    Native
+    Polling
+}
+
+@derive(Copy, Eq, Show)
+pub enum WatchEventKind {
+    Created
+    Modified
+    Removed
+    Moved
+    RescanNeeded
+    PollChanged
+}
+
+@derive(Eq, Show)
+pub struct WatchEvent {
+    pub kind: WatchEventKind
+    pub path: str
+}
+
+@derive(Eq, Show)
+pub struct WatchPollOutcome {
+    pub changed: bool
+    pub need_rescan: bool
+    pub events: Vec<WatchEvent>
+    pub snapshot: WatcherSnapshot
+}
+
+priv struct WatcherFileSig {
+    priv path: str
+    priv size: u64
+    priv modified_ns: i64
+    priv has_file_id: bool
+    priv dev: u64
+    priv inode: u64
+    priv inode_hi: u64
+}
+
+priv fn watcher_hash_u64(mut h: std.hash.Fnv64, v: u64) {
+    let b = std.bytes.Bytes.with_capacity(8u64)
+    b.push_u64_le(v)
+    h.update(b.view_of())
+}
+
+priv fn watcher_hash_i64(mut h: std.hash.Fnv64, v: i64) {
+    let b = std.bytes.Bytes.with_capacity(9u64)
+    if v >= 0i64 {
+        b.push_byte(1u8)
+        b.push_u64_le(v.to_u64())
+    } else {
+        b.push_byte(0u8)
+        b.push_u64_le((-(v + 1i64)).to_u64())
+    }
+    h.update(b.view_of())
+}
+
+priv fn watcher_hash_str(mut h: std.hash.Fnv64, s: str) {
+    watcher_hash_u64(mut h, s.len())
+    let raw = std.bytes.of_str(s)
+    h.update(raw.view_of())
+}
+
+priv fn watcher_hash_bool(mut h: std.hash.Fnv64, b: bool) {
+    let tag: [u8; 1] = if b { [1u8] } else { [0u8] }
+    h.update(tag)
+}
+
+priv fn watcher_normalize_roots(roots: Vec<str>) -> Vec<str> {
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = []
+    for root in roots {
+        if root.is_empty() {
+            continue
+        }
+        let norm = std.path.normalize(root)
+        if seen.insert(norm.clone()) {
+            out.push(move norm)
+        }
+    }
+    out
+}
+
+priv fn watcher_collect_root(
+    root: str,
+    mut sigs: Vec<WatcherFileSig>,
+) -> bool needs { std.sys.Fs } {
+    let root_st = try {
+        std.sys.Fs.lstat(root)?
+    } catch {
+        std.sys.IoError { .. } => return false
+    }
+    if !(root_st.kind is .Dir) {
+        return false
+    }
+    let stack: Vec<str> = [root.clone()]
+    while !stack.is_empty() {
+        let dir = stack.pop() catch {
+            NotFound { .. } => break
+        }
+        let entries = try {
+            std.sys.Fs.list(dir)?
+        } catch {
+            std.sys.IoError { .. } => continue
+        }
+        for entry in entries {
+            if entry.kind is .Symlink {
+                continue
+            }
+            let full = std.path.join(dir, entry.name)
+            match entry.kind {
+                .Dir => {
+                    let st = std.sys.Fs.lstat(full) ?? continue
+                    if st.kind is .Dir {
+                        stack.push(move full)
+                    }
+                }
+                .File => {
+                    if !is_supported_content(entry.name) {
+                        continue
+                    }
+                    let st = std.sys.Fs.lstat(full) ?? continue
+                    if !(st.kind is .File) {
+                        continue
+                    }
+                    let dev: u64 = 0u64
+                    let inode: u64 = 0u64
+                    let inode_hi: u64 = 0u64
+                    let has_file_id = false
+                    if st.file_id() is .Some(fid) {
+                        dev = fid.dev
+                        inode = fid.low
+                        inode_hi = fid.high
+                        has_file_id = true
+                    }
+                    sigs.push(WatcherFileSig {
+                        path: full
+                        size: st.len
+                        modified_ns: st.modified.ns
+                        has_file_id
+                        dev
+                        inode
+                        inode_hi
+                    })
+                }
+                .Symlink | .Other => {}
+            }
+        }
+    }
+    true
+}
+
+/// Compute a deterministic snapshot and 64-bit fingerprint over all configured library roots,
+/// capturing root availability plus every supported content file's path, size, mtime, and file ID.
+priv fn watcher_snapshot(roots: Vec<str>) -> WatcherSnapshot needs { std.sys.Fs } {
+    let norm_roots = watcher_normalize_roots(roots)
+    let available_roots: Vec<str> = []
+    let missing_roots: Vec<str> = []
+    let sigs: Vec<WatcherFileSig> = []
+    let h = std.hash.Fnv64.new()
+
+    for root in norm_roots {
+        let ok = watcher_collect_root(root, mut sigs)
+        watcher_hash_str(mut h, root)
+        watcher_hash_bool(mut h, ok)
+        if ok {
+            available_roots.push(root.clone())
+        } else {
+            missing_roots.push(root.clone())
+        }
+    }
+
+    sigs.sort_by { a, b =>
+        let c1 = std.Ord.cmp(a.path, b.path)
+        if !(c1 is .Equal) { return c1 }
+        let c2 = std.Ord.cmp(a.size, b.size)
+        if !(c2 is .Equal) { return c2 }
+        std.Ord.cmp(a.modified_ns, b.modified_ns)
+    }
+
+    watcher_hash_u64(mut h, sigs.len())
+    for sig in sigs {
+        watcher_hash_str(mut h, sig.path)
+        watcher_hash_u64(mut h, sig.size)
+        watcher_hash_i64(mut h, sig.modified_ns)
+        watcher_hash_bool(mut h, sig.has_file_id)
+        if sig.has_file_id {
+            watcher_hash_u64(mut h, sig.dev)
+            watcher_hash_u64(mut h, sig.inode)
+            watcher_hash_u64(mut h, sig.inode_hi)
+        }
+    }
+
+    WatcherSnapshot {
+        fingerprint: h.finish()
+        available_roots
+        missing_roots
+        file_count: sigs.len()
+    }
+}
+
+/// Deterministic 64-bit fingerprint of supported content across `roots` (matching upstream
+/// `library_fingerprint`).
+priv fn library_fingerprint(roots: Vec<str>) -> u64 needs { std.sys.Fs } {
+    watcher_snapshot(roots).fingerprint
+}
+
+/// Wait until two consecutive snapshots of `roots` separated by `settle_ms` have identical
+/// fingerprints (up to `max_checks` probes). Returns `false` if files keep changing.
+priv fn wait_for_stable_roots(
+    roots: Vec<str>,
+    settle_ms: u64,
+    max_checks: u64,
+) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let previous = library_fingerprint(roots)
+    let checks = if max_checks == 0u64 { 1u64 } else { max_checks }
+    let delay_ns: i64 = (std.num.clamp(settle_ms, 0u64, 3_600_000u64) * 1_000_000u64).to_i64()
+    for _ in 0..checks {
+        if delay_ns > 0i64 {
+            std.sys.Clock.sleep(std.time.Duration { ns: delay_ns })
+        }
+        let current = library_fingerprint(roots)
+        if current == previous {
+            return true
+        }
+        previous = current
+    }
+    false
+}
+
+/// Cancellable version of `wait_for_stable_roots` that wakes immediately if `stop` closes
+/// or receives a signal (returns `false` on stop or if still changing after `max_checks`).
+priv fn wait_for_stable_roots_cancellable(
+    roots: Vec<str>,
+    settle_ms: u64,
+    max_checks: u64,
+    stop: std.sync.Channel<()>,
+) -> bool needs { std.sys.Fs } {
+    let previous = library_fingerprint(roots)
+    let checks = if max_checks == 0u64 { 1u64 } else { max_checks }
+    let timeout_ns: u64 = std.num.clamp(settle_ms, 1u64, 3_600_000u64) * 1_000_000u64
+    for _ in 0..checks {
+        match stop.recv_timeout(timeout_ns) {
+            .Err(.Timeout) => {}
+            _ => return false
+        }
+        let current = library_fingerprint(roots)
+        if current == previous {
+            return true
+        }
+        previous = current
+    }
+    false
+}
+
+/// Native Linux inotify watcher with automatic fallback to fingerprint polling.
+/// Safe to use on `MemFs` or non-Linux hosts (degrades cleanly to `.Polling`).
+pub struct LibraryWatcher {
+    pub roots: Vec<str>
+    pub mode: WatchMode
+    priv ifd: i32
+    priv ep: i32
+    priv wd_to_dir: Map<i32, str>
+    priv dir_to_wd: Map<str, i32>
+    pub watch_limit_hit: bool
+    pub last_snapshot: WatcherSnapshot
+}
+
+priv fn watcher_register_dir_tree(
+    ifd: i32,
+    root: str,
+    mut wd_to_dir: Map<i32, str>,
+    mut dir_to_wd: Map<str, i32>,
+    mut limit_hit: bool,
+) needs { std.sys.Fs } {
+    let root_st = std.sys.Fs.lstat(root) ?? {
+        limit_hit = true
+        return
+    }
+    if !(root_st.kind is .Dir) {
+        limit_hit = true
+        return
+    }
+    let stack: Vec<str> = [root.clone()]
+    while !stack.is_empty() {
+        let dir = stack.pop() catch {
+            NotFound { .. } => break
+        }
+        if !dir_to_wd.contains(dir) {
+            let raw = std.bytes.of_str(dir)
+            let wd = std.sys.pal_watch_linux_add_watch(ifd, raw.view_of(), WATCHER_DIR_MASK)
+            if wd >= 0i32 {
+                wd_to_dir.insert(wd, dir.clone())
+                dir_to_wd.insert(dir.clone(), wd)
+            } else {
+                limit_hit = true
+            }
+        }
+        let entries = std.sys.Fs.list(dir) ?? continue
+        for entry in entries {
+            if entry.kind is .Dir {
+                let child = std.path.join(dir, entry.name)
+                let st = std.sys.Fs.lstat(child) ?? continue
+                if st.kind is .Dir {
+                    stack.push(move child)
+                }
+            }
+        }
+    }
+}
+
+pub fn LibraryWatcher.open(roots: Vec<str>) -> LibraryWatcher needs { std.sys.Fs } {
+    let norm_roots = watcher_normalize_roots(roots)
+    let snap = watcher_snapshot(norm_roots)
+    let wd_to_dir: Map<i32, str> = Map.new()
+    let dir_to_wd: Map<str, i32> = Map.new()
+    let limit_hit = false
+
+    let opened = try {
+        Option.Some(std.sys.pal_watch_linux_open()?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    let .Some(handles) = opened else {
+        return LibraryWatcher {
+            roots: norm_roots
+            mode: .Polling
+            ifd: -1i32
+            ep: -1i32
+            wd_to_dir
+            dir_to_wd
+            watch_limit_hit: false
+            last_snapshot: snap
+        }
+    }
+
+    for root in norm_roots {
+        watcher_register_dir_tree(handles.ifd, root, mut wd_to_dir, mut dir_to_wd, mut limit_hit)
+    }
+
+    LibraryWatcher {
+        roots: norm_roots
+        mode: .Native
+        ifd: handles.ifd
+        ep: handles.ep
+        wd_to_dir
+        dir_to_wd
+        watch_limit_hit: limit_hit
+        last_snapshot: snap
+    }
+}
+
+pub fn LibraryWatcher.close(mut w: LibraryWatcher) needs { std.sys.Fs } {
+    if w.ifd >= 0i32 || w.ep >= 0i32 {
+        std.sys.pal_watch_linux_close(w.ifd, w.ep)
+    }
+    w.ifd = -1i32
+    w.ep = -1i32
+    w.mode = .Polling
+    w.wd_to_dir = Map.new()
+    w.dir_to_wd = Map.new()
+}
+
+pub fn LibraryWatcher.is_native(w: LibraryWatcher) -> bool {
+    (w.mode is .Native) && w.ifd >= 0i32 && w.ep >= 0i32
+}
+
+priv fn watcher_read_u32_le(buf: [u8], off: u64) -> u32 {
+    let b0: u32 = buf[off].to_u32()
+    let b1: u32 = buf[off + 1u64].to_u32()
+    let b2: u32 = buf[off + 2u64].to_u32()
+    let b3: u32 = buf[off + 3u64].to_u32()
+    b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32)
+}
+
+priv fn watcher_read_i32_le(buf: [u8], off: u64) -> i32 {
+    let u = watcher_read_u32_le(buf, off)
+    if u >= 2_147_483_648u32 {
+        (u.to_i64() - 4_294_967_296i64).to_i32()
+    } else {
+        u.to_i32()
+    }
+}
+
+priv fn watcher_decode_cstr_name(buf: [u8], start: u64, len: u64) -> str {
+    let end = start
+    let limit = start + len
+    while end < limit && buf[end] != 0u8 {
+        end += 1u64
+    }
+    if end == start {
+        return ""
+    }
+    let slice = buf[start..end]
+    std.text.from_utf8_slice(slice) ?? ""
+}
+
+priv fn watcher_classify_event(mask: u32) -> WatchEventKind {
+    if (mask & IN_Q_OVERFLOW) != 0u32 {
+        return .RescanNeeded
+    }
+    if (mask & (IN_MOVED_FROM | IN_MOVED_TO | IN_MOVE_SELF)) != 0u32 {
+        return .Moved
+    }
+    if (mask & (IN_DELETE | IN_DELETE_SELF | IN_UNMOUNT)) != 0u32 {
+        return .Removed
+    }
+    if (mask & IN_CREATE) != 0u32 {
+        return .Created
+    }
+    .Modified
+}
+
+/// Wait up to `timeout_ms` for native filesystem events and drain all queued inotify records.
+/// In `.Polling` mode, returns immediately with `changed: false` (call `poll_changes` on the
+/// polling interval).
+pub fn LibraryWatcher.poll_events(mut w: LibraryWatcher, timeout_ms: i32) -> WatchPollOutcome needs { std.sys.Fs } {
+    if !w.is_native() {
+        return WatchPollOutcome {
+            changed: false
+            need_rescan: false
+            events: []
+            snapshot: w.last_snapshot.clone()
+        }
+    }
+
+    let ready = try {
+        std.sys.pal_watch_linux_wait(w.ep, timeout_ms)?
+    } catch {
+        std.sys.IoError { .. } => {
+            w.close()
+            let snap = watcher_snapshot(w.roots)
+            let diff = snap.fingerprint != w.last_snapshot.fingerprint
+            w.last_snapshot = snap.clone()
+            return WatchPollOutcome {
+                changed: diff
+                need_rescan: true
+                events: [WatchEvent { kind: .RescanNeeded, path: "" }]
+                snapshot: snap
+            }
+        }
+    }
+
+    if !ready {
+        return WatchPollOutcome {
+            changed: false
+            need_rescan: false
+            events: []
+            snapshot: w.last_snapshot.clone()
+        }
+    }
+
+    let events: Vec<WatchEvent> = []
+    let changed = false
+    let need_rescan = false
+    let buf: Vec<u8> = Vec.filled(4096u64, 0u8)
+
+    while true {
+        let n = std.sys.pal_watch_linux_read(w.ifd, mut buf.items.slice_mut(0u64, 4096u64))
+        if n <= 0i64 {
+            break
+        }
+        let total = n.to_u64()
+        let off: u64 = 0u64
+        while off + 16u64 <= total {
+            let wd = watcher_read_i32_le(buf.view_of(), off)
+            let mask = watcher_read_u32_le(buf.view_of(), off + 4u64)
+            let name_len = watcher_read_u32_le(buf.view_of(), off + 12u64).to_u64()
+            let next_off = off + 16u64 + name_len
+            if next_off > total {
+                need_rescan = true
+                break
+            }
+            let name = if name_len > 0u64 {
+                watcher_decode_cstr_name(buf.view_of(), off + 16u64, name_len)
+            } else {
+                ""
+            }
+            off = next_off
+
+            if (mask & IN_Q_OVERFLOW) != 0u32 {
+                changed = true
+                need_rescan = true
+                events.push(WatchEvent { kind: .RescanNeeded, path: "" })
+                continue
+            }
+            if (mask & IN_IGNORED) != 0u32 {
+                if w.wd_to_dir.remove(wd) is .Some(old_dir) {
+                    let _ = w.dir_to_wd.remove(old_dir)
+                }
+                continue
+            }
+
+            let base_dir = w.wd_to_dir.lookup(wd) ?? ""
+            let full_path = if base_dir.is_empty() {
+                name.clone()
+            } else if name.is_empty() {
+                base_dir.clone()
+            } else {
+                std.path.join(base_dir, name)
+            }
+
+            let is_dir_ev = (mask & IN_ISDIR) != 0u32
+            if is_dir_ev && (mask & (IN_CREATE | IN_MOVED_TO)) != 0u32 {
+                if !full_path.is_empty() {
+                    watcher_register_dir_tree(
+                        w.ifd,
+                        full_path,
+                        mut w.wd_to_dir,
+                        mut w.dir_to_wd,
+                        mut w.watch_limit_hit,
+                    )
+                }
+                changed = true
+                need_rescan = true
+                events.push(WatchEvent {
+                    kind: watcher_classify_event(mask)
+                    path: full_path
+                })
+                continue
+            }
+
+            if (mask & (IN_DELETE_SELF | IN_MOVE_SELF | IN_UNMOUNT)) != 0u32
+                || (is_dir_ev && (mask & (IN_DELETE | IN_MOVED_FROM)) != 0u32)
+            {
+                changed = true
+                need_rescan = true
+                events.push(WatchEvent {
+                    kind: watcher_classify_event(mask)
+                    path: full_path
+                })
+                continue
+            }
+
+            // Regular file event: only trigger on supported Switch content filenames so
+            // temporary metadata/journal files do not cause scan storms.
+            if !name.is_empty() && is_supported_content(name) {
+                changed = true
+                events.push(WatchEvent {
+                    kind: watcher_classify_event(mask)
+                    path: full_path
+                })
+            }
+        }
+    }
+
+    if changed || need_rescan {
+        w.last_snapshot = watcher_snapshot(w.roots)
+    }
+
+    WatchPollOutcome {
+        changed
+        need_rescan
+        events
+        snapshot: w.last_snapshot.clone()
+    }
+}
+
+/// Polling pass comparing the live fingerprint and root availability against the last observed
+/// snapshot. Also registers native watches for roots that recently came back online.
+pub fn LibraryWatcher.poll_changes(mut w: LibraryWatcher) -> WatchPollOutcome needs { std.sys.Fs } {
+    let observed = watcher_snapshot(w.roots)
+    let roots_changed = observed.available_roots != w.last_snapshot.available_roots
+    if w.is_native() && (roots_changed || w.watch_limit_hit) {
+        for root in observed.available_roots {
+            if !w.dir_to_wd.contains(root) {
+                watcher_register_dir_tree(
+                    w.ifd,
+                    root,
+                    mut w.wd_to_dir,
+                    mut w.dir_to_wd,
+                    mut w.watch_limit_hit,
+                )
+            }
+        }
+    }
+    let changed = observed.fingerprint != w.last_snapshot.fingerprint || roots_changed
+    if changed {
+        w.last_snapshot = observed.clone()
+        return WatchPollOutcome {
+            changed: true
+            need_rescan: true
+            events: [WatchEvent { kind: .PollChanged, path: "" }]
+            snapshot: observed
+        }
+    }
+    WatchPollOutcome {
+        changed: false
+        need_rescan: false
+        events: []
+        snapshot: observed
+    }
+}
+
+/// Update watched roots when configuration changes at runtime. Returns `true` if re-opened.
+pub fn LibraryWatcher.sync_roots(mut w: LibraryWatcher, next_roots: Vec<str>) -> bool needs { std.sys.Fs } {
+    let norm_next = watcher_normalize_roots(next_roots)
+    if norm_next == w.roots {
+        return false
+    }
+    w.close()
+    w = LibraryWatcher.open(norm_next)
+    true
+}
+
+/// Return whether all events in an outcome are pure removals (which need no copy-settle wait).
+priv fn watch_outcome_only_removals(outcome: WatchPollOutcome) -> bool {
+    if outcome.need_rescan || outcome.events.is_empty() {
+        return false
+    }
+    for ev in outcome.events {
+        if !(ev.kind is .Removed) {
+            return false
+        }
+    }
+    true
+}

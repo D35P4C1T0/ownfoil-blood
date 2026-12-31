@@ -21,6 +21,9 @@ priv const DEFAULT_TITLEDB_URL: str = "https://github.com/a1ex4/ownfoil/releases
 /// need to specify fields they care about.
 @derive(Eq)
 pub struct Config {
+    pub management_json: str = "{}"
+    pub session_ttl_seconds: u64 = 86400
+    pub watcher_enabled: bool = true
     pub external_ip: Option<str> = .None
     pub server_uid: str = ""
     pub shop_name: str = "Ownfoil Rust"
@@ -164,12 +167,17 @@ pub fn config() -> Config needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoEr
         false
     }
 
+    let session_ttl_seconds = if read_env_str("OWNFOIL_SESSION_TTL_SECONDS")? is .Some(raw) {
+        let n = parse_strict_u64(raw) ?? fail std.sys.io(.Invalid, "OWNFOIL_SESSION_TTL_SECONDS")
+        if n == 0 || n > 31536000 { fail std.sys.io(.Invalid, "OWNFOIL_SESSION_TTL_SECONDS") }
+        n
+    } else { 86400u64 }
     let raw_scan = if cli.scan_interval_seconds is .Some(v) {
         v
     } else if file_cfg.scan_interval_seconds is .Some(v) {
         v
     } else {
-        30
+        yaml_settings.polling_interval
     }
     let scan_interval_seconds: u64 = if raw_scan == 0 { 1 } else { raw_scan }
 
@@ -234,6 +242,9 @@ pub fn config() -> Config needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoEr
     }
 
     Config {
+        session_ttl_seconds
+        management_json: std.json.encode(yaml_settings.management)
+        watcher_enabled: yaml_settings.watcher_enabled
         server_uid: yaml_settings.server_uid
         shop_name: yaml_settings.shop_name
         shop_host: yaml_settings.shop_host
@@ -1221,6 +1232,9 @@ priv fn parse_toml_multiline_literal(
 // --- Minimal Ownfoil YAML settings subset reader ---
 
 priv struct YamlSettings {
+    management: LibraryManagementSettings = LibraryManagementSettings {}
+    watcher_enabled: bool = true
+    polling_interval: u64 = 30
     server_uid: str = ""
     shop_name: str = "Ownfoil Rust"
     shop_host: str = ""
@@ -1307,6 +1321,29 @@ priv fn parse_yaml_settings(path: str, raw: str) -> YamlSettings fails { std.sys
             continue
         }
 
+        if keys.len() >= 2 && keys[0] == "library" && keys[1] == "management" {
+            // Use the same typed field validation as the settings endpoint.
+            let value = parse_yaml_scalar(path, val)?
+            let scalar = match key {
+                "enabled" | "long_distance" | "delete_older_updates" | "prefer_multicontent"
+                | "remove_empty_folders" | "windows_compatible" | "compress_files" =>
+                    std.json.encode(parse_bool_value(key, value)?)
+                "level" | "block_size_exponent" | "threads" =>
+                    std.json.encode(parse_strict_u64(value) ?? fail std.sys.io(.Invalid, path))
+                "base" | "update" | "dlc" | "multi" | "mode" | "depth" => std.json.encode(value)
+                _ => continue
+            }
+            if keys.len() > 4 { continue }
+            let patch = "{${std.json.encode(key)}:$scalar}"
+            let depth = keys.len()
+            while depth > 2 {
+                depth -= 1
+                patch = "{${std.json.encode(keys[depth])}:$patch}"
+            }
+            out.management = merge_management_json(out.management, patch)?
+            continue
+        }
+
         if keys.len() == 1 {
             let top = keys[0].clone()
             if top == "library" && key == "paths" && val.starts_with("[") && val.ends_with("]") {
@@ -1338,7 +1375,11 @@ priv fn parse_yaml_settings(path: str, raw: str) -> YamlSettings fails { std.sys
                 out.shop_encrypt = .Some(parse_bool_value("shop.encrypt", parse_yaml_scalar(path, val)?)?)
             }
         } else if keys.len() == 2 {
-            if yaml_path_is2(keys, "services", "discovery") && key == "enabled" {
+            if yaml_path_is2(keys, "library", "watcher") && key == "enabled" {
+                out.watcher_enabled = parse_bool_value("library.watcher.enabled", parse_yaml_scalar(path, val)?)?
+            } else if yaml_path_is2(keys, "library", "watcher") && key == "polling_interval" {
+                out.polling_interval = parse_strict_u64(val) ?? fail std.sys.io(.Invalid, path)
+            } else if yaml_path_is2(keys, "services", "discovery") && key == "enabled" {
                 out.discovery_enabled = parse_bool_value("services.discovery.enabled", parse_yaml_scalar(path, val)?)?
             } else if yaml_path_is2(keys, "library", "paths") && key == "path" {
                 let p = parse_yaml_scalar(path, val)?

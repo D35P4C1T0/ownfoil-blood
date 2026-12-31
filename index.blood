@@ -711,7 +711,10 @@ priv fn resolve_configured_root(roots: Vec<str>, target: str) -> Option<str> {
 }
 
 priv fn refresh(cfg: Config) -> Vec<Game> needs { std.sys.Fs } fails { std.sys.IoError } {
-    let scans = scan_roots_detailed(cfg.roots)?
+    commit_scan(cfg, scan_roots_detailed(cfg.roots)?)?
+}
+
+priv fn commit_scan(cfg: Config, move scans: Vec<RootScan>) -> Vec<Game> needs { std.sys.Fs } fails { std.sys.IoError } {
     let path = std.path.join(cfg.data_dir, "blood-files.json")
     let loaded = load_index(path)?
     let before = loaded.state.clone()

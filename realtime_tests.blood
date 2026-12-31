@@ -1,0 +1,460 @@
+namespace ownfoil
+
+priv fn rt_test_sleep_ms(ms: u64) needs { std.sys.Poll } {
+    let poller_res: Result<std.sys.Poller, std.sys.IoError> = try { std.sys.Poll.open()? }
+    if poller_res is .Ok(poller) {
+        let evs: Vec<std.sys.PollEvent> = []
+        let _ = try std.sys.Poll.wait(mut poller, mut evs, .Some(ms * 1_000_000u64))
+        let _ = try std.sys.Poll.close(mut poller)
+    }
+}
+
+priv fn rt_test_read_until(
+    fd: std.os.Fd,
+    mut buf: std.bytes.Bytes,
+    needle: str,
+    timeout_ms: u64,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    let poller_res: Result<std.sys.Poller, std.sys.IoError> = try { std.sys.Poll.open()? }
+    let .Ok(poller) = poller_res else { return false }
+    let _ = try std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))
+    let evs: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
+    let nb: [u8] = needle
+    let found = false
+    loop {
+        if rt_bytes_contains(buf.view_of(), nb) {
+            found = true
+            break
+        }
+        let now = std.sys.Clock.now()
+        if now >= deadline {
+            break
+        }
+        let rem = deadline - now
+        let wait_ns = if rem < 50_000_000u64 { rem } else { 50_000_000u64 }
+        let _ = try std.sys.Poll.wait(mut poller, mut evs, .Some(wait_ns))
+        let r: Result<u64, std.sys.IoError> = try { std.sys.Net.recv_upto(fd, mut buf, 4096u64)? }
+        match r {
+            .Ok(0u64) => {
+                found = rt_bytes_contains(buf.view_of(), nb)
+                break
+            }
+            .Ok(_) => ()
+            .Err(err) => {
+                if err.kind != .WouldBlock && !err.kind.is_interrupted() {
+                    break
+                }
+            }
+        }
+    }
+    let _ = try std.sys.Poll.deregister_fd(mut poller, fd.borrow())
+    let _ = try std.sys.Poll.close(mut poller)
+    found
+}
+
+priv fn rt_find_bytes(hay: [u8], needle: [u8]) -> Option<u64> {
+    let hlen = hay.len()
+    let nlen = needle.len()
+    if nlen == 0u64 { return .Some(0u64) }
+    if nlen > hlen { return .None }
+    for i in 0u64..=(hlen - nlen) {
+        let ok = true
+        for j in 0u64..nlen {
+            if hay[i + j] != needle[j] {
+                ok = false
+                break
+            }
+        }
+        if ok { return .Some(i) }
+    }
+    .None
+}
+
+priv fn rt_bytes_contains(hay: [u8], needle: [u8]) -> bool {
+    rt_find_bytes(hay, needle).is_some()
+}
+
+priv fn rt_read_ws_frame(
+    fd: std.os.Fd,
+    mut buf: std.bytes.Bytes,
+    timeout_ms: u64,
+) -> Option<http.WsFrame> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    let poller_res: Result<std.sys.Poller, std.sys.IoError> = try { std.sys.Poll.open()? }
+    let .Ok(poller) = poller_res else { return .None }
+    let _ = try std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))
+    let evs: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
+    let out: Option<http.WsFrame> = .None
+    loop {
+        match http.ws_decode_frame(buf.view_of(), 65_536u64) {
+            .Frame { frame, consumed } => {
+                buf.consume(consumed)
+                out = .Some(move frame)
+                break
+            }
+            .Malformed | .TooLarge { .. } => break,
+            .Incomplete => ()
+        }
+        let now = std.sys.Clock.now()
+        if now >= deadline {
+            break
+        }
+        let rem = deadline - now
+        let wait_ns = if rem < 50_000_000u64 { rem } else { 50_000_000u64 }
+        let _ = try std.sys.Poll.wait(mut poller, mut evs, .Some(wait_ns))
+        let r: Result<u64, std.sys.IoError> = try { std.sys.Net.recv_upto(fd, mut buf, 4096u64)? }
+        match r {
+            .Ok(0u64) => break,
+            .Ok(_) => ()
+            .Err(err) => {
+                if err.kind != .WouldBlock && !err.kind.is_interrupted() {
+                    break
+                }
+            }
+        }
+    }
+    let _ = try std.sys.Poll.deregister_fd(mut poller, fd.borrow())
+    let _ = try std.sys.Poll.close(mut poller)
+    out
+}
+
+priv layer RealtimeTestExchange(
+    ws_hub: WsHub,
+    ws_snapshot: str,
+    sse_snapshot: str,
+): http.Exchange needs { http.SseHub, std.sys.Net } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/ws/realtime", 1u32)?
+        b.add(.Get, "/api/ws", 2u32)?
+        b.add_stream(.Get, "/api/settings/titledb/progress", 3u32)?
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if http.unmatched_response(req) is .Some(ans) {
+            return .Reply(move ans)
+        }
+        match req.route_id {
+            1u32 | 2u32 => {
+                let sess = req.header("x-test-session") ?? ""
+                ws_realtime_outcome(ws_hub, meta.request_id, req, ws_snapshot, sess)
+            }
+            3u32 => titledb_progress_sse_outcome(meta, req, sse_snapshot),
+            _ => .Reply(http.Response.empty(404u16)),
+        }
+    }
+
+    fn on_upgrade(_meta: http.RequestMeta, flight: http.FlightId, move detached: http.DetachedConn) -> Option<http.DetachedConn> {
+        ws_realtime_on_upgrade(ws_hub, flight, move detached)
+    }
+}
+
+test "realtime: heartbeat requires matching empty pong before next interval" {
+    let hb = WsHeartbeat {}
+    assert ws_heartbeat_next_ping(mut hb)
+    ws_heartbeat_receive(mut hb, http.WS_OPCODE_TEXT, b"still here")
+    ws_heartbeat_receive(mut hb, http.WS_OPCODE_PING, b"")
+    ws_heartbeat_receive(mut hb, http.WS_OPCODE_PONG, b"\x01")
+    assert !ws_heartbeat_next_ping(mut hb)
+    ws_heartbeat_receive(mut hb, http.WS_OPCODE_PONG, b"")
+    assert ws_heartbeat_next_ping(mut hb)
+    assert !ws_heartbeat_next_ping(mut hb)
+}
+
+test "realtime: topic parsing, row normalization, and delta events match upstream activity.rs" {
+    assert parse_realtime_topics("") == ["tasks", "workers"]
+    assert parse_realtime_topics("foo=bar") == ["tasks", "workers"]
+    assert parse_realtime_topics("topics=tasks") == ["tasks"]
+    assert parse_realtime_topics("topics=workers,tasks,workers,evil") == ["workers", "tasks"]
+    assert parse_realtime_topics("topics=") == []
+    assert parse_realtime_topics("topics=tasks%2Cworkers") == ["tasks", "workers"]
+
+    let snap1 = parse_realtime_snapshot("{\"tasks\":[{\"id\":\"12\",\"parentId\":\"3\",\"status\":\"RUNNING\",\"displayName\":\"Scan\"}],\"workers\":[{\"id\":1,\"currentTask\":{\"id\":\"12\"}}]}")
+    assert snap1.tasks.len() == 1u64
+    assert snap1.tasks[0].id_key == "12"
+    assert snap1.tasks[0].json == "{\"id\":12,\"parentId\":3,\"status\":\"running\",\"displayName\":\"Scan\"}"
+    assert snap1.workers.len() == 1u64
+    assert snap1.workers[0].id_key == "1"
+    assert snap1.workers[0].json == "{\"taskId\":12,\"id\":1}"
+
+    let old_snap = parse_realtime_snapshot("[{\"id\":1,\"status\":\"PENDING\"},{\"id\":2,\"status\":\"RUNNING\"}]")
+    let new_snap = parse_realtime_snapshot("[{\"id\":1,\"status\":\"RUNNING\"},{\"id\":3,\"status\":\"PENDING\"}]")
+
+    let initial = realtime_topic_events("tasks", .None, old_snap.tasks.view_of())
+    assert initial.len() == 1u64
+    assert initial[0].contains("\"type\":\"snapshot\"")
+    assert initial[0].contains("\"topic\":\"tasks\"")
+
+    let deltas = realtime_topic_events("tasks", .Some(old_snap.tasks.view_of()), new_snap.tasks.view_of())
+    assert deltas.len() == 3u64
+    assert deltas[0].contains("\"type\":\"update\"")
+    assert deltas[0].contains("\"id\":1")
+    assert deltas[1].contains("\"type\":\"add\"")
+    assert deltas[1].contains("\"id\":3")
+    assert deltas[2].contains("\"type\":\"remove\"")
+    assert deltas[2].contains("\"id\":2")
+
+    let no_change = realtime_topic_events("tasks", .Some(new_snap.tasks.view_of()), new_snap.tasks.view_of())
+    assert no_change.is_empty()
+
+    // Truncates above REALTIME_MAX_ROWS (200).
+    let many: std.bytes.Bytes = std.bytes.Bytes.new()
+    many.push_byte('[')
+    for i in 0u64..220u64 {
+        if i > 0u64 { many.push_byte(',') }
+        many.push_str("{\"id\":${i},\"status\":\"PENDING\"}")
+    }
+    many.push_byte(']')
+    let capped = parse_realtime_snapshot(many.to_str() ?? "")
+    assert capped.tasks.len() == REALTIME_MAX_ROWS
+}
+
+priv fn rt_run_handshake_and_sse_fallback(hub: WsHub, ws_snap: str, sse_snap: str) needs { std.sys.Net } fails { http.RouteConflict, std.Malformed, http.BadReply } {
+    provide { http.SseHub.None, RealtimeTestExchange(hub, ws_snap, sse_snap) } {
+        let srv = http.TestServer.new()?
+
+        // Missing upgrade headers -> 400 JSON.
+        let bad1 = srv.get("/ws/realtime")
+        assert bad1.status == 400u16
+        assert bad1.body_text()? == "{\"error\":\"invalid websocket handshake\"}"
+
+        // Wrong WebSocket version -> 400 with Sec-WebSocket-Version: 13.
+        let bad2 = srv.call(
+            http.TestReq.get("/ws/realtime")
+                .header("Connection", "Upgrade")
+                .header("Upgrade", "websocket")
+                .header("Sec-WebSocket-Version", "12")
+                .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ=="),
+        )
+        assert bad2.status == 400u16
+        assert bad2.header("sec-websocket-version") == .Some("13")
+
+        // Valid RFC 6455 upgrade -> 101 Switching Protocols + exact RFC 6455 accept key.
+        let good_ws = srv.call(
+            http.TestReq.get("/api/ws?topics=tasks")
+                .header("Connection", "keep-alive, Upgrade")
+                .header("Upgrade", "websocket")
+                .header("Sec-WebSocket-Version", "13")
+                .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ=="),
+        )
+        assert good_ws.status == 101u16
+        assert good_ws.header("upgrade") == .Some("websocket")
+        assert good_ws.header("sec-websocket-accept") == .Some("s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+
+        // SSE fallback under SseHub.None formats valid WHATWG SSE events with multiline sanitization.
+        let sse_res = srv.get("/api/settings/titledb/progress")
+        assert sse_res.status == 200u16
+        assert sse_res.header("content-type") == .Some("text/event-stream")
+        assert sse_res.header("cache-control") == .Some("no-cache")
+        assert sse_res.header("x-accel-buffering") == .Some("no")
+        let body = sse_res.body_text()?
+        let p = http.SseParser.new()
+        let parsed: Vec<http.SseEvent> = []
+        let raw_b: std.bytes.Bytes = std.bytes.Bytes.new()
+        raw_b.push_str(body)
+        let _ = p.feed(raw_b, 0u64, raw_b.len()) { ev =>
+            parsed.push(ev.clone())
+            true
+        }?
+        assert parsed.len() == 3u64
+        assert parsed[0].data == SSE_TITLEDB_CONNECTED
+        assert parsed[1].data == "[titledb] starting"
+        assert parsed[2].data == "line1\nline2"
+    }
+}
+
+test "realtime: WS handshake validation and SSE single-shot fallback via TestServer" {
+    provide { std.sys.Host } {
+        let hub = ws_hub_new()
+        defer ws_hub_close(move hub)
+        let ws_snap = "{\"tasks\":[{\"id\":\"1\",\"status\":\"PENDING\"}],\"workers\":[]}"
+        let sse_snap = "{\"events\":[\"[titledb] starting\",\"line1\\nline2\"]}"
+        rt_run_handshake_and_sse_fallback(hub, ws_snap, sse_snap)?
+    }
+}
+
+priv fn rt_connect_loopback(port: u16) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, port), .None)?
+}
+
+priv fn rt_live_client_checks(
+    port: u16,
+    ws_hub: WsHub,
+    handle: http.ServerHandle,
+) -> str needs { http.SseHub, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    defer handle.shutdown()
+    try {
+        // Wait until server is ready.
+        for _i in 0u64..100u64 {
+            if handle.is_ready() { break }
+            rt_test_sleep_ms(10u64)
+        }
+
+        // --- 1. Live WebSocket /ws/realtime: snapshot + delta + ping/pong + close ---
+        let c1 = rt_connect_loopback(port)?
+        defer std.sys.Net.close_quiet(move c1)
+        let req1 = "GET /ws/realtime?topics=tasks,workers HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+        std.sys.Net.send(c1, req1)?
+        std.sys.Net.set_nonblocking(c1, true)?
+        let rx1: std.bytes.Bytes = std.bytes.Bytes.new()
+        if !rt_test_read_until(c1, mut rx1, "\r\n\r\n", 5_000u64) { return "ws1-head-timeout" }
+        let head_end1 = rt_find_bytes(rx1.view_of(), b"\r\n\r\n") ?? 0u64
+        let head_str1 = std.text.from_utf8_slice(rx1.view_of()[0u64..head_end1])?
+        if !head_str1.contains("101 Switching Protocols") { return "ws1-not-101" }
+        if !head_str1.contains("s3pPLMBiTxaQ9kYGzzhZRbK+xOo=") { return "ws1-bad-accept" }
+        rx1.consume(head_end1 + 4u64)
+
+        let .Some(f_tasks) = rt_read_ws_frame(c1, mut rx1, 5_000u64) else { return "ws1-tasks-timeout" }
+        if f_tasks.opcode != http.WS_OPCODE_TEXT || f_tasks.masked { return "ws1-tasks-opcode" }
+        let t_str = std.text.from_utf8_slice(f_tasks.payload.view_of())?
+        if !t_str.contains("\"topic\":\"tasks\"") || !t_str.contains("\"type\":\"snapshot\"") || !t_str.contains("\"status\":\"pending\"") {
+            return "ws1-tasks-body: ${t_str}"
+        }
+
+        let .Some(f_workers) = rt_read_ws_frame(c1, mut rx1, 5_000u64) else { return "ws1-workers-timeout" }
+        if f_workers.opcode != http.WS_OPCODE_TEXT || f_workers.masked { return "ws1-workers-opcode" }
+        let w_str = std.text.from_utf8_slice(f_workers.payload.view_of())?
+        if !w_str.contains("\"topic\":\"workers\"") || !w_str.contains("\"taskId\":1") {
+            return "ws1-workers-body: ${w_str}"
+        }
+
+        // Publish delta update -> expect update on tasks, add on tasks, and update on workers.
+        ws_realtime_publish(ws_hub, "{\"tasks\":[{\"id\":\"1\",\"status\":\"COMPLETED\",\"displayName\":\"Scan\"},{\"id\":\"2\",\"status\":\"RUNNING\",\"displayName\":\"TitleDB\"}],\"workers\":[{\"id\":1,\"currentTask\":null}]}")
+        let .Some(f_u1) = rt_read_ws_frame(c1, mut rx1, 5_000u64) else { return "ws1-u1-timeout" }
+        let u1_str = std.text.from_utf8_slice(f_u1.payload.view_of())?
+        if !u1_str.contains("\"type\":\"update\"") || !u1_str.contains("\"status\":\"completed\"") {
+            return "ws1-u1-body: ${u1_str}"
+        }
+
+        let .Some(f_a2) = rt_read_ws_frame(c1, mut rx1, 5_000u64) else { return "ws1-a2-timeout" }
+        let a2_str = std.text.from_utf8_slice(f_a2.payload.view_of())?
+        if !a2_str.contains("\"type\":\"add\"") || !a2_str.contains("\"id\":2") {
+            return "ws1-a2-body: ${a2_str}"
+        }
+
+        let .Some(f_wu) = rt_read_ws_frame(c1, mut rx1, 5_000u64) else { return "ws1-wu-timeout" }
+        let wu_str = std.text.from_utf8_slice(f_wu.payload.view_of())?
+        if !wu_str.contains("\"topic\":\"workers\"") || !wu_str.contains("\"type\":\"update\"") || !wu_str.contains("\"taskId\":null") {
+            return "ws1-wu-body: ${wu_str}"
+        }
+
+        // Send masked client PING -> expect unmasked PONG with same payload.
+        let mask: [u8; 4] = [0x12u8, 0x34u8, 0x56u8, 0x78u8]
+        let ping_wire = http.ws_encode_frame(true, http.WS_OPCODE_PING, b"hb", .Some(mask))
+        std.sys.Net.send(c1, ping_wire.view_of())?
+        let .Some(f_pong) = rt_read_ws_frame(c1, mut rx1, 5_000u64) else { return "ws1-pong-timeout" }
+        if f_pong.opcode != http.WS_OPCODE_PONG || f_pong.masked || !std.bytes.eq(f_pong.payload.view_of(), b"hb") {
+            return "ws1-pong-bad"
+        }
+
+        // Send masked CLOSE(1000) -> expect CLOSE(1000).
+        let close_code: [u8; 2] = [0x03u8, 0xE8u8]
+        let close_wire = http.ws_encode_frame(true, http.WS_OPCODE_CLOSE, close_code, .Some(mask))
+        std.sys.Net.send(c1, close_wire.view_of())?
+        let .Some(f_close) = rt_read_ws_frame(c1, mut rx1, 5_000u64) else { return "ws1-close-timeout" }
+        if f_close.opcode != http.WS_OPCODE_CLOSE { return "ws1-close-opcode" }
+
+        // --- 2. Live WebSocket /api/ws: session revocation disconnects with Close 1008 ---
+        let c2 = rt_connect_loopback(port)?
+        defer std.sys.Net.close_quiet(move c2)
+        let req2 = "GET /api/ws?topics=tasks HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nX-Test-Session: sess-1\r\n\r\n"
+        std.sys.Net.send(c2, req2)?
+        std.sys.Net.set_nonblocking(c2, true)?
+        let rx2: std.bytes.Bytes = std.bytes.Bytes.new()
+        if !rt_test_read_until(c2, mut rx2, "\r\n\r\n", 5_000u64) { return "ws2-head-timeout" }
+        let head_end2 = rt_find_bytes(rx2.view_of(), b"\r\n\r\n") ?? 0u64
+        rx2.consume(head_end2 + 4u64)
+        let .Some(_) = rt_read_ws_frame(c2, mut rx2, 5_000u64) else { return "ws2-snap-timeout" }
+
+        ws_realtime_revoke_session(ws_hub, "sess-1")
+        let .Some(f_rev) = rt_read_ws_frame(c2, mut rx2, 5_000u64) else { return "ws2-revoke-timeout" }
+        if f_rev.opcode != http.WS_OPCODE_CLOSE || f_rev.payload.len() != 2u64 || f_rev.payload[0] != 0x03u8 || f_rev.payload[1] != 0xF0u8 {
+            return "ws2-revoke-code"
+        }
+
+        // --- 2b. Unmasked client frame -> Close 1002 Protocol Error ---
+        let c3 = rt_connect_loopback(port)?
+        defer std.sys.Net.close_quiet(move c3)
+        let req3 = "GET /ws/realtime?topics=tasks HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+        std.sys.Net.send(c3, req3)?
+        std.sys.Net.set_nonblocking(c3, true)?
+        let rx3: std.bytes.Bytes = std.bytes.Bytes.new()
+        if !rt_test_read_until(c3, mut rx3, "\r\n\r\n", 5_000u64) { return "ws3-head-timeout" }
+        let head_end3 = rt_find_bytes(rx3.view_of(), b"\r\n\r\n") ?? 0u64
+        rx3.consume(head_end3 + 4u64)
+        let .Some(_) = rt_read_ws_frame(c3, mut rx3, 5_000u64) else { return "ws3-snap-timeout" }
+        let unmasked = http.ws_encode_frame(true, http.WS_OPCODE_TEXT, b"bad", .None)
+        std.sys.Net.send(c3, unmasked.view_of())?
+        let .Some(f_proto) = rt_read_ws_frame(c3, mut rx3, 5_000u64) else { return "ws3-proto-timeout" }
+        if f_proto.opcode != http.WS_OPCODE_CLOSE || f_proto.payload.len() != 2u64 || f_proto.payload[0] != 0x03u8 || f_proto.payload[1] != 0xEAu8 {
+            return "ws3-proto-code"
+        }
+
+        // --- 3. Live SSE /api/settings/titledb/progress: connected + snapshot + live publish ---
+        let s1 = rt_connect_loopback(port)?
+        defer std.sys.Net.close_quiet(move s1)
+        let sse_req = "GET /api/settings/titledb/progress HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nAccept: text/event-stream\r\n\r\n"
+        std.sys.Net.send(s1, sse_req)?
+        std.sys.Net.set_nonblocking(s1, true)?
+        let srx: std.bytes.Bytes = std.bytes.Bytes.new()
+        if !rt_test_read_until(s1, mut srx, "data: [titledb] idle\n\n", 5_000u64) { return "sse-init-timeout" }
+        let init_text = std.text.from_utf8_slice(srx.view_of())?
+        if !init_text.contains("Content-Type: text/event-stream") { return "sse-ct" }
+        if !init_text.contains("data: [titledb] connected, listening for progress...\n\n") { return "sse-connected" }
+
+        let sent = titledb_progress_publish("[titledb] imported 123 titles")
+        if sent != 1u64 { return "sse-sent-${sent}" }
+        if !rt_test_read_until(s1, mut srx, "data: [titledb] imported 123 titles\n\n", 5_000u64) { return "sse-pub-timeout" }
+        "ok"
+    } catch {
+        std.sys.IoError { .. } => "io-err",
+        std.Malformed { .. } => "utf8-err",
+    }
+}
+
+priv fn rt_run_live_loopback(ws_hub: WsHub, stop: std.sync.Channel<()>, initial_ws: str, initial_sse: str) needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    provide {
+        http.PipeLane.None,
+        http.WorkerLane.None,
+        http.Ticker.None,
+        http.SseHub.Memory(http.SseHubConfig {}),
+        RealtimeTestExchange(ws_hub, initial_ws, initial_sse),
+    } {
+        let (bound, handle) = http.BoundServer.bind(http.ServerConfig {
+            addr: http.LOOPBACK,
+            port: 0u16,
+            tick_ms: .Some(50u64),
+            drain_ms: 500u64,
+        })?
+        defer handle.release()
+        let port = handle.port()
+
+        let verdict = "unset"
+        scope {
+            let ws_runner = fork { ws_realtime_run(ws_hub, stop, 60_000u64) { _ => true } }
+            defer std.tasks.Task.join_ok(move ws_runner)
+            defer stop.close()
+
+            let client_task = fork {
+                let h = handle.share()
+                defer h.release()
+                rt_live_client_checks(port, ws_hub, h)
+            }
+            let _: Option<()> = try bound.run()
+            verdict = std.tasks.Task.join_ok(move client_task)
+        }
+        assert verdict == "ok"
+    }
+}
+
+test "realtime: live loopback WebSocket snapshot, deltas, ping/pong, unmasked rejection, revocation, and SSE broadcast" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let ws_hub = ws_hub_new()
+        defer ws_hub_close(move ws_hub)
+        let stop = std.sync.Channel.new<()>(1u64)
+        defer stop.release()
+        let initial_ws = "{\"tasks\":[{\"id\":\"1\",\"status\":\"PENDING\",\"displayName\":\"Scan\"}],\"workers\":[{\"id\":1,\"currentTask\":{\"id\":\"1\"}}]}"
+        let initial_sse = "{\"message\":\"[titledb] idle\"}"
+        rt_run_live_loopback(ws_hub, stop, initial_ws, initial_sse)?
+    }
+}

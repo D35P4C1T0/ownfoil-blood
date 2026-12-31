@@ -393,3 +393,27 @@ shop:
         assert !cfg.shop_encrypt
     }
 }
+
+test "load watcher and management from Rust YAML while retaining template punctuation" {
+    let source = r#"library:
+  watcher:
+    enabled: false
+    polling_interval: 15
+  management:
+    organizer:
+      enabled: true
+      windows_compatible: true
+      templates:
+        base: 'Folder #1/{titleName}: [{appId}]'
+    verification:
+      depth: signature
+    compression:
+      level: 12
+"#
+    let parsed = parse_yaml_settings("fixture", source)?
+    assert !parsed.watcher_enabled && parsed.polling_interval == 15
+    assert parsed.management.organizer.enabled
+    assert parsed.management.organizer.templates.base == "Folder #1/{titleName}: [{appId}]"
+    assert parsed.management.compression.level == 12
+    assert parsed.management.verification.depth == "signature"
+}

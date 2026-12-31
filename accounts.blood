@@ -1,5 +1,28 @@
 namespace ownfoil
 
+// Local user persistence, browser sessions, CSRF (Origin/Referer/Sec-Fetch-Site) validation,
+// token-bucket rate limiting, role checks, bootstrap gating, and last-admin protection.
+
+priv const EXTERNAL_USER_ID_BASE: u64 = 4_294_967_296
+priv const MAX_LOCAL_USERS_FILE_BYTES: u64 = 4_194_304
+priv const LOCAL_USERS_FILE_MODE: u32 = 384u32 // 0o600
+priv const LOCAL_USERS_GROUP_OTHER_MASK: u16 = 63u16 // 0o077
+priv const MAX_SESSIONS: u64 = 4096
+priv const MAX_SESSIONS_PER_USER: u64 = 64
+priv const MAX_COOKIE_TOKEN_BYTES: u64 = 256
+priv const MAX_NEXT_LEN: u64 = 2048
+priv const MAX_SIGNUP_USERNAME_LEN: u64 = 256
+priv const MAX_SIGNUP_PASSWORD_LEN: u64 = 1024
+priv const RATE_LIMIT_ONE_TOKEN: u64 = 10_000_000_000
+priv const RATE_LIMIT_STALE_NS: u64 = 60_000_000_000
+priv const RATE_LIMIT_MAX_KEYS: u64 = 4096
+priv const RATE_LIMIT_REQ_BURST: u64 = 50
+priv const RATE_LIMIT_REQ_TENTHS_PER_SEC: u64 = 200 // 20.0 req/sec
+priv const RATE_LIMIT_LOGIN_FAIL_BURST: u64 = 5
+priv const RATE_LIMIT_LOGIN_FAIL_TENTHS_PER_SEC: u64 = 5 // 0.5 tokens/sec (1 per 2s)
+priv const RATE_LIMIT_GLOBAL_FAIL_BURST: u64 = 20
+priv const RATE_LIMIT_GLOBAL_FAIL_TENTHS_PER_SEC: u64 = 10 // 1.0 token/sec
+
 @derive(std.Json)
 priv struct LocalUser {
     priv id: u64,
@@ -14,6 +37,157 @@ priv struct Session {
     priv token: str,
     priv username: str,
     priv created: u64,
+    priv expires: u64,
+}
+
+@derive(Copy, Eq)
+priv struct RateBucket {
+    priv units: u64,
+    priv last_ns: u64,
+}
+
+priv struct RateLimiter {
+    priv burst: u64,
+    priv per_sec: u64,
+    priv max_keys: u64,
+    priv buckets: Option<std.SecureMap<str, RateBucket>> = .None,
+}
+
+priv fn rate_limiter_new(burst: u64, per_sec: u64, max_keys: u64) -> RateLimiter {
+    RateLimiter { burst, per_sec, max_keys }
+}
+
+priv fn saturating_add_u64(a: u64, b: u64) -> u64 {
+    if a > std.u64.MAX - b { std.u64.MAX } else { a + b }
+}
+
+priv fn saturating_mul_u64(a: u64, b: u64) -> u64 {
+    if a == 0 || b == 0 { return 0 }
+    if a > std.u64.MAX / b { std.u64.MAX } else { a * b }
+}
+
+priv fn rate_limiter_max_units(lim: RateLimiter) -> u64 {
+    saturating_mul_u64(lim.burst, RATE_LIMIT_ONE_TOKEN)
+}
+
+priv fn rate_limiter_default_key() -> std.crypto.SipKey {
+    let bytes: [u8; 16] = [111u8, 119u8, 110u8, 102u8, 111u8, 105u8, 108u8, 45u8, 114u8, 97u8, 116u8, 101u8, 45u8, 107u8, 101u8, 121u8]
+    std.crypto.SipKey.from_bytes(bytes)
+}
+
+priv fn rate_limiter_ensure_map_seeded(mut lim: RateLimiter) needs { std.sys.Random } {
+    if lim.buckets.is_some() { return }
+    let map = try {
+        std.SecureMap.new<str, RateBucket>()?
+    } catch {
+        std.sys.IoError { .. } => std.SecureMap.with_key<str, RateBucket>(rate_limiter_default_key())
+    }
+    lim.buckets = .Some(move map)
+}
+
+priv fn rate_limiter_ensure_map_fixed(mut lim: RateLimiter) {
+    if lim.buckets.is_some() { return }
+    lim.buckets = .Some(std.SecureMap.with_key<str, RateBucket>(rate_limiter_default_key()))
+}
+
+priv fn refill_rate_bucket(bucket: RateBucket, now: u64, max_units: u64, per_sec: u64) -> RateBucket {
+    if now <= bucket.last_ns {
+        return RateBucket { units: std.num.min(bucket.units, max_units), last_ns: bucket.last_ns }
+    }
+    let elapsed = now - bucket.last_ns
+    let added = saturating_mul_u64(elapsed, per_sec)
+    let units = std.num.min(saturating_add_u64(bucket.units, added), max_units)
+    RateBucket { units, last_ns: now }
+}
+
+priv fn prune_rate_buckets(mut map: std.SecureMap<str, RateBucket>, key: str, now: u64, max_keys: u64) {
+    if map.len() < max_keys || map.contains_str(key) {
+        return
+    }
+    map.retain { _k, v => now >= v.last_ns && now - v.last_ns < RATE_LIMIT_STALE_NS }
+    if map.len() >= max_keys {
+        map.clear()
+    }
+}
+
+priv fn rate_limiter_allow(mut lim: RateLimiter, key: str, now: u64) -> bool {
+    if lim.burst == 0 { return false }
+    rate_limiter_ensure_map_fixed(mut lim)
+    let .Some(map) = std.mem.take(mut lim.buckets) else { return false }
+    prune_rate_buckets(mut map, key, now, lim.max_keys)
+    let max_units = rate_limiter_max_units(lim)
+    let current = match map.get_cloned_str(key) {
+        .Some(b) => refill_rate_bucket(b, now, max_units, lim.per_sec)
+        .None => RateBucket { units: max_units, last_ns: now }
+    }
+    let ok = current.units >= RATE_LIMIT_ONE_TOKEN
+    let next = if ok {
+        RateBucket { units: current.units - RATE_LIMIT_ONE_TOKEN, last_ns: current.last_ns }
+    } else {
+        current
+    }
+    map.insert(key.clone(), next)
+    lim.buckets = .Some(move map)
+    ok
+}
+
+priv fn rate_limiter_can_spend(mut lim: RateLimiter, key: str, now: u64) -> bool {
+    if lim.burst == 0 { return false }
+    let .Some(map) = std.mem.take(mut lim.buckets) else { return true }
+    let max_units = rate_limiter_max_units(lim)
+    let allowed = match map.get_cloned_str(key) {
+        .Some(b) => {
+            let refilled = refill_rate_bucket(b, now, max_units, lim.per_sec)
+            let ok = refilled.units >= RATE_LIMIT_ONE_TOKEN
+            map.insert(key.clone(), refilled)
+            ok
+        }
+        .None => true
+    }
+    lim.buckets = .Some(move map)
+    allowed
+}
+
+priv fn rate_limiter_consume(mut lim: RateLimiter, key: str, check_now: u64, stamp_now: u64) {
+    if lim.burst == 0 { return }
+    rate_limiter_ensure_map_fixed(mut lim)
+    let .Some(map) = std.mem.take(mut lim.buckets) else { return }
+    prune_rate_buckets(mut map, key, check_now, lim.max_keys)
+    let max_units = rate_limiter_max_units(lim)
+    let current = match map.get_cloned_str(key) {
+        .Some(b) => refill_rate_bucket(b, check_now, max_units, lim.per_sec)
+        .None => RateBucket { units: max_units, last_ns: check_now }
+    }
+    let units = if current.units >= RATE_LIMIT_ONE_TOKEN { current.units - RATE_LIMIT_ONE_TOKEN } else { 0 }
+    let stamped = std.num.max(current.last_ns, stamp_now)
+    map.insert(key.clone(), RateBucket { units, last_ns: stamped })
+    lim.buckets = .Some(move map)
+}
+
+priv fn rate_limiter_reset(mut lim: RateLimiter, key: str) {
+    let .Some(map) = std.mem.take(mut lim.buckets) else { return }
+    let _ = map.remove(key)
+    lim.buckets = .Some(move map)
+}
+
+priv fn rate_limiter_retry_after(lim: RateLimiter, key: str, now: u64) -> u64 {
+    if lim.per_sec == 0 { return 60 }
+    let .Some(map) = lim.buckets else { return 1 }
+    let .Some(b) = map.get_cloned_str(key) else { return 1 }
+    let max_units = rate_limiter_max_units(lim)
+    let refilled = refill_rate_bucket(b, now, max_units, lim.per_sec)
+    if refilled.units >= RATE_LIMIT_ONE_TOKEN { return 1 }
+    let deficit = RATE_LIMIT_ONE_TOKEN - refilled.units
+    let needed_ns = (deficit + lim.per_sec - 1) / lim.per_sec
+    let secs = (needed_ns + 999_999_999) / 1_000_000_000
+    std.num.max(secs, 1u64)
+}
+
+priv fn too_many_requests(retry_after: u64 = 1) -> http.Response {
+    let secs = std.num.max(retry_after, 1u64)
+    http.Response.text(429, "Too Many Requests")
+        .with_header("Retry-After", "$secs")
+        .with_header("Cache-Control", "no-store")
 }
 
 priv struct Accounts {
@@ -21,15 +195,101 @@ priv struct Accounts {
     priv local: Vec<LocalUser>,
     priv sessions: Vec<Session> = [],
     priv bootstrap: bool,
+    priv insecure_admin_cookie: bool = false,
+    priv request_limiter: RateLimiter = rate_limiter_new(RATE_LIMIT_REQ_BURST, RATE_LIMIT_REQ_TENTHS_PER_SEC, RATE_LIMIT_MAX_KEYS),
+    priv auth_fail_limiter: RateLimiter = rate_limiter_new(RATE_LIMIT_LOGIN_FAIL_BURST, RATE_LIMIT_LOGIN_FAIL_TENTHS_PER_SEC, RATE_LIMIT_MAX_KEYS),
+    priv auth_global_fail_limiter: RateLimiter = rate_limiter_new(RATE_LIMIT_GLOBAL_FAIL_BURST, RATE_LIMIT_GLOBAL_FAIL_TENTHS_PER_SEC, 16),
+}
+
+priv fn lstat_opt(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { std.sys.IoError } {
+    try {
+        .Some(std.sys.Fs.lstat(path)?)
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => .None
+        std.sys.IoError { kind: .NotDir, .. } => .None
+        e => fail e
+    }
+}
+
+priv fn tighten_private_file_mode(path: str, st: std.sys.Stat) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if st.mode == 0u16 || (st.mode & LOCAL_USERS_GROUP_OTHER_MASK) == 0u16 {
+        return
+    }
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.set_file_mode(fd, LOCAL_USERS_FILE_MODE)?
+}
+
+priv fn validate_local_users(users: Vec<LocalUser>, path: str) fails { std.sys.IoError } {
+    let seen_ids: Set<u64> = Set.new()
+    let seen_names: Set<str> = Set.new()
+    for u in users {
+        if u.id == 0 || u.id >= EXTERNAL_USER_ID_BASE {
+            fail std.sys.io(.Invalid, path)
+        }
+        if !seen_ids.insert(u.id) {
+            fail std.sys.io(.Invalid, path)
+        }
+        if u.user.trim().is_empty() || !is_valid_username(u.user) {
+            fail std.sys.io(.Invalid, path)
+        }
+        if !seen_names.insert(u.user.clone()) {
+            fail std.sys.io(.Invalid, path)
+        }
+        if !is_valid_scrypt_hash(u.password_hash) {
+            fail std.sys.io(.Invalid, path)
+        }
+    }
+}
+
+priv fn write_local_users(path: str, users: Vec<LocalUser>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if (try std.path.parent(path)) is .Ok(parent) {
+        if !parent.is_empty() {
+            std.sys.Fs.make_dir_all(parent)?
+        }
+    }
+    if lstat_opt(path)? is .Some(st) {
+        if st.kind != .File {
+            fail std.sys.io(.Invalid, path)
+        }
+    }
+    let encoded = std.json.encode(users)
+    let raw = std.bytes.of_str(encoded)
+    let staged = std.sys.AtomicFile.create(path, LOCAL_USERS_FILE_MODE)?
+    let wrote = try staged.write_all(raw.view_of())
+    if wrote is .Err(e) {
+        std.sys.AtomicFile.abort(move staged)
+        fail e
+    }
+    std.sys.AtomicFile.commit_durable(move staged, .Ordered)?
 }
 
 priv fn accounts(cfg: Config) -> Accounts needs { std.sys.Fs } fails { std.sys.IoError } {
     let path = std.path.join(cfg.data_dir, "blood-users.json")
-    let local: Vec<LocalUser> = if std.sys.Fs.exists(path)? {
-        std.json.decode<Vec<LocalUser>>(read_state(path)?) ?? fail std.sys.io(.Invalid, path)
-    } else { [] }
-    let bootstrap = cfg.users.is_empty() && local.is_empty() && !std.sys.Fs.exists(cfg.db_path)?
-    Accounts { path, local, bootstrap }
+    let local: Vec<LocalUser> = if lstat_opt(path)? is .Some(st) {
+        if st.kind != .File {
+            fail std.sys.io(.Invalid, path)
+        }
+        tighten_private_file_mode(path, st)?
+        let raw_bytes = std.sys.Fs.read_regular_bounded_nofollow(path, MAX_LOCAL_USERS_FILE_BYTES)?
+        let raw_text = try {
+            raw_bytes.to_str()?
+        } catch {
+            std.Malformed { .. } => fail std.sys.io(.Invalid, path)
+        }
+        let decoded = std.json.decode<Vec<LocalUser>>(raw_text) ?? fail std.sys.io(.Invalid, path)
+        validate_local_users(decoded, path)?
+        move decoded
+    } else {
+        []
+    }
+    let bootstrap = !cfg.auth_invalid && cfg.users.is_empty() && local.is_empty() && !std.sys.Fs.exists(cfg.db_path)?
+    Accounts {
+        path,
+        local,
+        bootstrap,
+        insecure_admin_cookie: cfg.insecure_admin_cookie,
+    }
 }
 
 priv fn user_by_name(cfg: Config, a: Accounts, name: str) -> Option<AuthUser> {
@@ -44,23 +304,186 @@ priv fn user_by_name(cfg: Config, a: Accounts, name: str) -> Option<AuthUser> {
     .None
 }
 
+priv fn find_local_user_by_name(local: Vec<LocalUser>, name: str) -> Option<LocalUser> {
+    for u in local {
+        if u.user == name { return .Some(u.clone()) }
+    }
+    .None
+}
+
+priv fn find_local_user_by_id(local: Vec<LocalUser>, id: u64) -> Option<LocalUser> {
+    for u in local {
+        if u.id == id { return .Some(u.clone()) }
+    }
+    .None
+}
+
+priv struct HeaderScan {
+    priv values: Vec<str>,
+    priv invalid_utf8: bool,
+}
+
+priv fn slice_eq_ascii_ci(bytes: [u8], start: u64, end: u64, name: str) -> bool {
+    if end < start || (end - start) != name.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < name.len() {
+        let a = bytes[start + i]
+        let b = name.byte(i)
+        let al = if a >= 'A' && a <= 'Z' { a + 32 } else { a }
+        let bl = if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+        if al != bl { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn scan_request_headers(req: http.Request, name: str) -> HeaderScan {
+    let values: Vec<str> = []
+    let invalid_utf8 = false
+    let rx = req.rx.view_of()
+    let lines = req.head.headers
+    let start = lines.off.to_u64()
+    let len = lines.len.to_u64()
+    if start > rx.len || len > rx.len - start {
+        return HeaderScan { values, invalid_utf8 }
+    }
+    let end = start + len
+    let pos = start
+    while pos < end {
+        let line_end = pos
+        while line_end < end {
+            if rx[line_end] == '\r' && line_end + 1 < end && rx[line_end + 1] == '\n' {
+                break
+            }
+            line_end += 1
+        }
+        let colon = pos
+        while colon < line_end && rx[colon] != ':' {
+            colon += 1
+        }
+        if colon < line_end && slice_eq_ascii_ci(rx, pos, colon, name) {
+            let vstart = colon + 1
+            let vend = line_end
+            while vstart < vend && (rx[vstart] == ' ' || rx[vstart] == '\t') {
+                vstart += 1
+            }
+            while vend > vstart && (rx[vend - 1] == ' ' || rx[vend - 1] == '\t') {
+                vend -= 1
+            }
+            let decoded = try std.text.from_utf8_slice(rx[vstart..vend])
+            match decoded {
+                .Ok(s) => values.push(move s)
+                .Err(_) => invalid_utf8 = true
+            }
+        }
+        if line_end + 2 <= end && rx[line_end] == '\r' && rx[line_end + 1] == '\n' {
+            pos = line_end + 2
+        } else {
+            break
+        }
+    }
+    HeaderScan { values, invalid_utf8 }
+}
+
+priv fn is_valid_cookie_token(token: str) -> bool {
+    if token.is_empty() || token.len() > MAX_COOKIE_TOKEN_BYTES {
+        return false
+    }
+    let i: u64 = 0
+    while i < token.len() {
+        let b = token.byte(i)
+        if b <= 32 || b >= 127 || b == ';' || b == ',' || b == '"' || b == '\\' {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
 priv fn session_cookie(req: http.Request) -> str {
-    let cookies = req.header("cookie") ?? ""
-    for field in cookies.split(";") {
+    let scan = scan_request_headers(req, "cookie")
+    if !scan.values.is_empty() {
+        for cookies in scan.values {
+            for field in cookies.split(";") {
+                let pair = field.trim()
+                if pair.starts_with("ownfoil_session=") {
+                    let token = pair[16..pair.len()].clone()
+                    if is_valid_cookie_token(token) {
+                        return token
+                    }
+                }
+            }
+        }
+        return ""
+    }
+    let fallback = req.header("cookie") ?? ""
+    for field in fallback.split(";") {
         let pair = field.trim()
-        if pair.starts_with("ownfoil_session=") { return pair[16..pair.len()].clone() }
+        if pair.starts_with("ownfoil_session=") {
+            let token = pair[16..pair.len()].clone()
+            if is_valid_cookie_token(token) {
+                return token
+            }
+        }
     }
     ""
 }
 
+priv fn session_ttl_ns(cfg: Config) -> u64 {
+    let max_secs = std.u64.MAX / 1_000_000_000
+    let secs = std.num.min(cfg.session_ttl_seconds, max_secs)
+    secs * 1_000_000_000
+}
+
+priv fn session_is_active(s: Session, now: u64, ttl_ns: u64) -> bool {
+    ttl_ns > 0 && now >= s.created && now < s.expires && (now - s.created) < ttl_ns
+}
+
+priv fn prune_expired_sessions(mut a: Accounts, now: u64, ttl_ns: u64) {
+    a.sessions = a.sessions.filter { s => session_is_active(s, now, ttl_ns) }
+}
+
+priv fn generate_session_token() -> Option<str> needs { std.sys.Random } {
+    let raw = try {
+        std.sys.Random.bytes(32)?
+    } catch {
+        std.os.Errno { .. } => return .None
+    }
+    if raw.len() != 32 { return .None }
+    .Some(std.enc.hex_str(raw.view_of()))
+}
+
 priv fn session_user(cfg: Config, a: Accounts, req: http.Request) -> Option<AuthUser> needs { std.sys.Clock } {
-    let token = session_cookie(req)
+    if cfg.auth_invalid { return .None }
+    session_owner(cfg, a, session_cookie(req))
+}
+
+priv fn stream_authorized(cfg: Config, a: Accounts, identity: str) -> bool needs { std.sys.Clock } {
+    let owner = if identity.starts_with("basic/") {
+        user_by_name(cfg, a, identity[6..identity.len()].clone())
+    } else { session_owner(cfg, a, identity) }
+    let .Some(u) = owner else { return false }
+    u.admin_access && !cfg.auth_invalid
+}
+
+priv fn session_owner(cfg: Config, a: Accounts, token: str) -> Option<AuthUser> needs { std.sys.Clock } {
     if token.is_empty() { return .None }
+    let ttl_ns = session_ttl_ns(cfg)
+    if ttl_ns == 0 { return .None }
     let now = std.sys.Clock.now()
+    let token_bytes = std.bytes.of_str(token)
+    let matched: Option<str> = .None
     for s in a.sessions {
-        if now >= s.created && now - s.created < 86_400_000_000_000 && std.crypto.ct_eq(token, s.token) {
-            return user_by_name(cfg, a, s.username)
+        let s_bytes = std.bytes.of_str(s.token)
+        let eq = std.crypto.ct_eq(token_bytes.view_of(), s_bytes.view_of())
+        if eq && session_is_active(s, now, ttl_ns) {
+            matched = .Some(s.username.clone())
         }
+    }
+    if matched is .Some(username) {
+        return user_by_name(cfg, a, username)
     }
     .None
 }
@@ -82,38 +505,377 @@ priv fn allowed(cfg: Config, a: Accounts, req: http.Request, access: Access) -> 
     u.has_access(access)
 }
 
+priv fn require_access(cfg: Config, a: Accounts, req: http.Request, access: Access) -> Option<http.Response> needs { std.sys.Clock } {
+    if cfg.auth_invalid { return .Some(challenge()) }
+    if access == .Shop && cfg.public_shop { return .None }
+    let .Some(u) = request_user(cfg, a, req) else { return .Some(challenge()) }
+    if !u.has_access(access) { return .Some(http.Response.empty(403)) }
+    .None
+}
+
+priv fn is_valid_host_authority(authority: str) -> bool {
+    if authority.is_empty() || authority.len() > 255 {
+        return false
+    }
+    let i: u64 = 0
+    while i < authority.len() {
+        let b = authority.byte(i)
+        if b <= 32 || b >= 127 || b == '/' || b == '?' || b == '#' || b == '@' || b == '\\' {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn normalize_host_port(authority: str, default_port: str) -> Option<str> {
+    if !is_valid_host_authority(authority) {
+        return .None
+    }
+    let lower = std.text.ascii_lower_str(authority)
+    if lower.starts_with("[") {
+        let close = try {
+            lower.find("]")?
+        } catch {
+            NotFound { .. } => return .None
+        }
+        if close <= 1 { return .None }
+        let host_part = lower[0..close + 1].clone()
+        let rest = lower[close + 1..lower.len()].clone()
+        if rest.is_empty() {
+            return .Some(host_part)
+        }
+        if !rest.starts_with(":") {
+            return .None
+        }
+        let port_str = rest[1..rest.len()].clone()
+        if port_str.len() > 1 && port_str.byte(0) == '0' { return .None }
+        let .Some(port_num) = parse_strict_u64(port_str) else { return .None }
+        if port_num == 0 || port_num > 65535 { return .None }
+        let canonical_port = "$port_num"
+        if canonical_port == default_port {
+            return .Some(host_part)
+        }
+        return .Some("$host_part:$canonical_port")
+    }
+    let split = try std.text.split_once(lower, ":")
+    match split {
+        .Ok(pair) => {
+            if pair.before.is_empty() || pair.after.contains(":") {
+                return .None
+            }
+            if pair.after.len() > 1 && pair.after.byte(0) == '0' { return .None }
+            let .Some(port_num) = parse_strict_u64(pair.after) else { return .None }
+            if port_num == 0 || port_num > 65535 { return .None }
+            let canonical_port = "$port_num"
+            if canonical_port == default_port {
+                .Some(pair.before)
+            } else {
+                .Some("${pair.before}:$canonical_port")
+            }
+        }
+        .Err(_) => .Some(lower)
+    }
+}
+
+priv fn extract_http_scheme_and_rest(raw: str) -> Option<(str, str)> {
+    if raw.len() >= 8 && std.text.eq_ignore_ascii_case(raw[0..8], "https://") {
+        return .Some(("443", raw[8..raw.len()].clone()))
+    }
+    if raw.len() >= 7 && std.text.eq_ignore_ascii_case(raw[0..7], "http://") {
+        return .Some(("80", raw[7..raw.len()].clone()))
+    }
+    .None
+}
+
+priv fn origin_matches_host(origin: str, host: str) -> bool {
+    let .Some(parsed) = extract_http_scheme_and_rest(origin) else { return false }
+    let default_port = parsed.0
+    let authority = parsed.1
+    let .Some(norm_origin) = normalize_host_port(authority, default_port) else { return false }
+    let .Some(norm_host) = normalize_host_port(host, default_port) else { return false }
+    norm_origin == norm_host
+}
+
+priv fn referer_matches_host(referer: str, host: str) -> bool {
+    if referer.is_empty() || has_ctrl_char(referer) {
+        return false
+    }
+    let i: u64 = 0
+    while i < referer.len() {
+        let b = referer.byte(i)
+        if b <= 32 || b == 127 {
+            return false
+        }
+        i += 1
+    }
+    let .Some(parsed) = extract_http_scheme_and_rest(referer) else { return false }
+    let default_port = parsed.0
+    let rest = parsed.1
+    let auth_end: u64 = 0
+    while auth_end < rest.len() {
+        let b = rest.byte(auth_end)
+        if b == '/' || b == '?' || b == '#' {
+            break
+        }
+        auth_end += 1
+    }
+    let authority = rest[0..auth_end].clone()
+    let .Some(norm_ref) = normalize_host_port(authority, default_port) else { return false }
+    let .Some(norm_host) = normalize_host_port(host, default_port) else { return false }
+    norm_ref == norm_host
+}
+
 priv fn same_origin(req: http.Request) -> bool {
-    let .Some(origin) = req.header("origin") else { return true }
+    let fetch_sites = scan_request_headers(req, "sec-fetch-site")
+    if fetch_sites.invalid_utf8 || fetch_sites.values.len() > 1 {
+        return false
+    }
+    if fetch_sites.values.len() == 1 {
+        let sfs = fetch_sites.values[0]
+        if !std.text.eq_ignore_ascii_case(sfs, "same-origin") && !std.text.eq_ignore_ascii_case(sfs, "none") {
+            return false
+        }
+    }
+    let origins = scan_request_headers(req, "origin")
+    if origins.invalid_utf8 || origins.values.len() > 1 {
+        return false
+    }
+    let referers = scan_request_headers(req, "referer")
+    if referers.invalid_utf8 || referers.values.len() > 1 {
+        return false
+    }
+    if origins.values.is_empty() && referers.values.is_empty() {
+        return true
+    }
+    let hosts = scan_request_headers(req, "host")
+    if hosts.invalid_utf8 || hosts.values.len() > 1 {
+        return false
+    }
     let .Some(host) = req.header("host") else { return false }
-    !host.is_empty() && (std.text.eq_ignore_ascii_case(origin, "https://$host") || std.text.eq_ignore_ascii_case(origin, "http://$host"))
+    if !is_valid_host_authority(host) {
+        return false
+    }
+    if origins.values.len() == 1 && !origin_matches_host(origins.values[0], host) {
+        return false
+    }
+    if referers.values.len() == 1 && !referer_matches_host(referers.values[0], host) {
+        return false
+    }
+    true
+}
+
+priv fn is_json_content_type(raw: str) -> bool {
+    let media = match try std.text.split_once(raw, ";") {
+        .Ok(pair) => pair.before.trim()
+        .Err(_) => raw.trim()
+    }
+    std.text.eq_ignore_ascii_case(media, "application/json")
+}
+
+priv fn hex_nibble(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    if b >= 'a' && b <= 'f' { return .Some(b - 'a' + 10) }
+    if b >= 'A' && b <= 'F' { return .Some(b - 'A' + 10) }
+    .None
+}
+
+priv fn strict_percent_decode(s: str) -> Option<str> {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '%' {
+            if i + 2 >= s.len() { return .None }
+            let .Some(hi) = hex_nibble(s.byte(i + 1)) else { return .None }
+            let .Some(lo) = hex_nibble(s.byte(i + 2)) else { return .None }
+            out.push_byte((hi << 4) | lo)
+            i += 3
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    try {
+        .Some(out.to_str()?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+}
+
+priv fn has_unsafe_redirect_char(s: str) -> bool {
+    if has_ctrl_char(s) {
+        return true
+    }
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '\\' || is_ascii_ws(b) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn local_next(next_opt: Option<str>) -> Option<str> {
+    let .Some(next) = next_opt else { return .None }
+    if next.is_empty() || next.len() > MAX_NEXT_LEN {
+        return .None
+    }
+    if !next.starts_with("/") || next.starts_with("//") || has_unsafe_redirect_char(next) {
+        return .None
+    }
+    let .Some(decoded) = strict_percent_decode(next) else { return .None }
+    if !decoded.starts_with("/") || decoded.starts_with("//") || decoded.contains("%") || has_unsafe_redirect_char(decoded) {
+        return .None
+    }
+    .Some(next.clone())
+}
+
+priv fn percent_encode_non_alnum(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() * 3)
+    let hex = "0123456789ABCDEF"
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        let is_alnum = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+        if is_alnum {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex.byte((b >> 4).to_u64()))
+            out.push_byte(hex.byte((b & 15u8).to_u64()))
+        }
+        i += 1
+    }
+    out.into_str_lossy()
+}
+
+priv fn check_rate_limit(mut a: Accounts, key: str) -> Option<http.Response> needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if !rate_limiter_allow(mut a.request_limiter, key, now) {
+        let wait = rate_limiter_retry_after(a.request_limiter, key, now)
+        return .Some(too_many_requests(wait))
+    }
+    .None
+}
+
+priv fn login_fail_key(name: str) -> str {
+    if name.is_empty() {
+        return "_empty"
+    }
+    if name.len() <= 128 {
+        return name.clone()
+    }
+    let cut = name.floor_char_boundary(128)
+    name[0..cut].clone()
 }
 
 priv fn redirect(path: str) -> http.Response {
     http.Response.empty(303).with_header("Location", path).with_header("Cache-Control", "no-store")
 }
 
+priv fn login_error_redirect(safe_next: Option<str>) -> http.Response {
+    let url = "/admin/login?error=1"
+    if safe_next is .Some(n) {
+        url.push("&next=")
+        url.push(percent_encode_non_alnum(n))
+    }
+    redirect(url)
+}
+
 priv fn login(cfg: Config, mut a: Accounts, req: http.Request) -> http.Response needs { std.sys.Clock, std.sys.Random } {
     if !same_origin(req) { return http.Response.empty(403) }
+    if check_rate_limit(mut a, "login") is .Some(resp) { return resp }
     let form = std.text.from_utf8_slice(req.body_bytes()) ?? ""
     let name = parse_query_param(form, "username") ?? parse_query_param(form, "user") ?? ""
     let password = parse_query_param(form, "password") ?? ""
-    let .Some(u) = user_by_name(cfg, a, name) else { return redirect("/admin/login?error=1") }
-    if !verify_user_password(u, password) { return redirect("/admin/login?error=1") }
-    let uuid = std.Uuid.v4() ?? return http.Response.empty(500)
-    let token = uuid.text()
+    let safe_next = local_next(parse_query_param(form, "next"))
     let now = std.sys.Clock.now()
-    if a.sessions.len() >= 4096 { let _ = a.sessions.remove(0) ?? return http.Response.empty(500) }
-    a.sessions.push(Session { token: token.clone(), username: name, created: now })
+    let fkey = login_fail_key(name)
+    rate_limiter_ensure_map_seeded(mut a.auth_fail_limiter)
+    rate_limiter_ensure_map_seeded(mut a.auth_global_fail_limiter)
+    if !rate_limiter_can_spend(mut a.auth_global_fail_limiter, "_global", now) {
+        let wait = rate_limiter_retry_after(a.auth_global_fail_limiter, "_global", now)
+        return too_many_requests(wait)
+    }
+    if !rate_limiter_can_spend(mut a.auth_fail_limiter, fkey, now) {
+        let wait = rate_limiter_retry_after(a.auth_fail_limiter, fkey, now)
+        return too_many_requests(wait)
+    }
+    if cfg.auth_invalid {
+        let done = std.sys.Clock.now()
+        rate_limiter_consume(mut a.auth_global_fail_limiter, "_global", now, done)
+        rate_limiter_consume(mut a.auth_fail_limiter, fkey, now, done)
+        return login_error_redirect(safe_next)
+    }
+    let .Some(u) = user_by_name(cfg, a, name) else {
+        let done = std.sys.Clock.now()
+        rate_limiter_consume(mut a.auth_global_fail_limiter, "_global", now, done)
+        rate_limiter_consume(mut a.auth_fail_limiter, fkey, now, done)
+        return login_error_redirect(safe_next)
+    }
+    if !verify_user_password(u, password) {
+        let done = std.sys.Clock.now()
+        rate_limiter_consume(mut a.auth_global_fail_limiter, "_global", now, done)
+        rate_limiter_consume(mut a.auth_fail_limiter, fkey, now, done)
+        return login_error_redirect(safe_next)
+    }
+    rate_limiter_reset(mut a.auth_fail_limiter, fkey)
+    let .Some(token) = generate_session_token() else { return http.Response.empty(500) }
+    let ttl_ns = session_ttl_ns(cfg)
+    prune_expired_sessions(mut a, now, ttl_ns)
+    // Enforce per-user session cap before global cap so one account cannot evict others.
+    let user_count: u64 = 0
+    for s in a.sessions {
+        if s.username == name { user_count += 1 }
+    }
+    if user_count >= MAX_SESSIONS_PER_USER {
+        let idx: u64 = 0
+        while idx < a.sessions.len() {
+            if a.sessions[idx].username == name {
+                let _ = a.sessions.remove(idx) ?? return http.Response.empty(500)
+                break
+            }
+            idx += 1
+        }
+    }
+    if a.sessions.len() >= MAX_SESSIONS {
+        let _ = a.sessions.remove(0) ?? return http.Response.empty(500)
+    }
+    if ttl_ns > 0 {
+        let expires = saturating_add_u64(now, ttl_ns)
+        a.sessions.push(Session { token: token.clone(), username: name, created: now, expires })
+    }
     let cookie = "ownfoil_session=$token; Path=/; HttpOnly; SameSite=Lax"
     if !cfg.insecure_admin_cookie { cookie.push("; Secure") }
-    if !(parse_query_param(form, "remember") ?? "").is_empty() { cookie.push("; Max-Age=86400") }
-    redirect(if u.admin_access { "/admin" } else { "/setup" }).with_header("Set-Cookie", cookie)
+    if !(parse_query_param(form, "remember") ?? "").is_empty() && cfg.session_ttl_seconds > 0 {
+        cookie.push("; Max-Age=${cfg.session_ttl_seconds}")
+    }
+    let default_dest = if u.admin_access {
+        "/admin"
+    } else if u.backup_access {
+        "/profile"
+    } else {
+        "/setup"
+    }
+    let dest = safe_next ?? default_dest
+    redirect(dest).with_header("Set-Cookie", cookie)
 }
 
 priv fn logout(mut a: Accounts, req: http.Request) -> http.Response {
+    if !same_origin(req) { return http.Response.empty(403) }
     let token = session_cookie(req)
-    a.sessions = a.sessions.filter { s => s.token != token }
-    redirect("/login").with_header("Set-Cookie", "ownfoil_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0")
+    if !token.is_empty() {
+        let token_bytes = std.bytes.of_str(token)
+        a.sessions = a.sessions.filter { s =>
+            !std.crypto.ct_eq(token_bytes.view_of(), std.bytes.of_str(s.token).view_of())
+        }
+    }
+    let cookie = "ownfoil_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0"
+    if !a.insecure_admin_cookie { cookie.push("; Secure") }
+    redirect("/login").with_header("Set-Cookie", cookie)
 }
 
 @derive(std.Json)
@@ -126,34 +888,63 @@ priv struct Signup {
 }
 
 priv fn signup(cfg: Config, mut a: Accounts, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
-    if !a.bootstrap && !allowed(cfg, a, req, .Admin) { return challenge() }
-    if !same_origin(req) || !(req.header("content-type") ?? "").starts_with("application/json") {
+    if cfg.auth_invalid { return challenge() }
+    if check_rate_limit(mut a, "signup") is .Some(resp) { return resp }
+    let is_bootstrap = a.bootstrap && cfg.users.is_empty() && a.local.is_empty()
+    if !is_bootstrap {
+        if require_access(cfg, a, req, .Admin) is .Some(resp) { return resp }
+    }
+    if !same_origin(req) || !is_json_content_type(req.header("content-type") ?? "") {
         return http.Response.empty(403)
     }
     let data = req.json<Signup>() ?? return http.Response.empty(400)
-    if a.bootstrap && !data.admin_access { return json(r#"{"success":false,"error":"The first account must be an administrator"}"#) }
-    if !is_valid_username(data.user) || has_header_ctrl(data.user) || data.password.is_empty() || has_header_ctrl(data.password) {
+    if is_bootstrap && !data.admin_access {
+        return json(r#"{"success":false,"error":"The first account must be an administrator"}"#)
+    }
+    if data.user.trim().is_empty() || data.user.len() > MAX_SIGNUP_USERNAME_LEN || !is_valid_username(data.user) {
+        return json(r#"{"success":false,"error":"Invalid username or password"}"#)
+    }
+    if data.password.is_empty() || data.password.len() > MAX_SIGNUP_PASSWORD_LEN || has_ctrl_char(data.password) {
         return json(r#"{"success":false,"error":"Invalid username or password"}"#)
     }
     for ch in ["@", "&", "/", "?", "#", "="] {
-        if data.password.contains(ch) { return json(r#"{"success":false,"error":"Password contains a reserved character"}"#) }
+        if data.password.contains(ch) {
+            return json(r#"{"success":false,"error":"Password contains a reserved character"}"#)
+        }
     }
-    if user_by_name(cfg, a, data.user).is_some() { return json(r#"{"success":false,"error":"Username already exists"}"#) }
-    let salt = std.Uuid.v4() ?? return http.Response.empty(500)
+    if user_by_name(cfg, a, data.user).is_some() || find_local_user_by_name(a.local, data.user).is_some() {
+        return json(r#"{"success":false,"error":"Username already exists"}"#)
+    }
+    let salt = try {
+        std.sys.Random.bytes(16)?
+    } catch {
+        std.os.Errno { .. } => return http.Response.empty(500)
+    }
+    if salt.len() != 16 { return http.Response.empty(500) }
     let params = std.crypto.ScryptParams.new(15, 8, 1) ?? return http.Response.empty(500)
-    let hash = hash_scrypt_phc(data.password, salt.text(), params) ?? return http.Response.empty(500)
+    let hash = hash_scrypt_phc(data.password, salt.view_of(), params) ?? return http.Response.empty(500)
     let users = a.local.clone()
     let id: u64 = 1
-    for u in users { id = std.num.max(id, u.id + 1) }
+    for u in users {
+        if u.id >= EXTERNAL_USER_ID_BASE - 1 { return http.Response.empty(500) }
+        id = std.num.max(id, u.id + 1)
+    }
     users.push(LocalUser {
-        id, user: data.user.clone(), password_hash: hash, admin_access: data.admin_access,
+        id,
+        user: data.user.clone(),
+        password_hash: hash,
+        admin_access: data.admin_access,
         shop_access: data.admin_access || (data.shop_access ?? false),
-        backup_access: data.admin_access || (data.backup_access ?? false)
+        backup_access: data.admin_access || (data.backup_access ?? false),
     })
-    std.sys.Fs.write_atomic(a.path, std.json.encode(users)) ?? return http.Response.empty(500)
+    write_local_users(a.path, users) ?? return http.Response.empty(500)
     a.local = move users
     a.bootstrap = false
-    json(r#"{"success":true}"#)
+    if is_bootstrap {
+        json(r#"{"success":true,"status_code":302,"location":"/settings"}"#)
+    } else {
+        json(r#"{"success":true}"#)
+    }
 }
 
 @derive(std.Json)
@@ -169,14 +960,26 @@ priv fn user_list(cfg: Config, a: Accounts) -> http.Response {
     let list: Vec<UserInfo> = []
     for u in a.local {
         if find_last_user(cfg.users, u.user).is_some() { continue }
-        list.push(UserInfo { id: u.id, user: u.user.clone(), admin_access: u.admin_access,
-            shop_access: u.shop_access, backup_access: u.backup_access })
+        list.push(UserInfo {
+            id: u.id,
+            user: u.user.clone(),
+            admin_access: u.admin_access,
+            shop_access: u.shop_access,
+            backup_access: u.backup_access,
+        })
     }
-    // Reserve a separate range for externally managed accounts.
+    // Reserve a separate range for externally managed accounts (last-wins deduplicated).
     for i in 0..cfg.users.len() {
+        if !is_last_user_index(cfg.users, i) { continue }
         let u = cfg.users[i]
-        list.push(UserInfo { id: 4_294_967_296 + i, user: u.username.clone(), admin_access: u.admin_access,
-            shop_access: u.shop_access, backup_access: u.backup_access })
+        if !u.is_valid() { continue }
+        list.push(UserInfo {
+            id: EXTERNAL_USER_ID_BASE + i,
+            user: u.username.clone(),
+            admin_access: u.admin_access,
+            shop_access: u.shop_access,
+            backup_access: u.backup_access,
+        })
     }
     json(std.json.encode(list))
 }
@@ -184,29 +987,49 @@ priv fn user_list(cfg: Config, a: Accounts) -> http.Response {
 @derive(Copy, std.Json)
 priv struct DeleteUser { priv user_id: u64 }
 
+priv fn has_remaining_admin(cfg: Config, local: Vec<LocalUser>) -> bool {
+    if has_any_admin(cfg.users) {
+        return true
+    }
+    for u in local {
+        if u.admin_access && is_valid_scrypt_hash(u.password_hash) && find_last_user(cfg.users, u.user).is_none() {
+            return true
+        }
+    }
+    false
+}
+
 priv fn delete_user(cfg: Config, mut a: Accounts, req: http.Request) -> http.Response needs { std.sys.Fs } {
+    if !is_json_content_type(req.header("content-type") ?? "") {
+        return http.Response.empty(403)
+    }
     let body = req.json<DeleteUser>() ?? return http.Response.empty(400)
+    if body.user_id == 0 || body.user_id >= EXTERNAL_USER_ID_BASE {
+        return json(r#"{"success":false}"#)
+    }
+    let .Some(target) = find_local_user_by_id(a.local, body.user_id) else {
+        return json(r#"{"success":false}"#)
+    }
+    if find_last_user(cfg.users, target.user).is_some() {
+        return json(r#"{"success":false}"#)
+    }
     let users = a.local.filter { u => u.id != body.user_id }
-    let admin = has_any_admin(cfg.users)
-    for u in users {
-        if u.admin_access && find_last_user(cfg.users, u.user).is_none() { admin = true }
+    if !has_remaining_admin(cfg, users) {
+        return json(r#"{"success":false}"#)
     }
-    if !admin || users.len() == a.local.len() { return json(r#"{"success":false}"#) }
-    std.sys.Fs.write_atomic(a.path, std.json.encode(users)) ?? return http.Response.empty(500)
-    for u in a.local {
-        if u.id == body.user_id { a.sessions = a.sessions.filter { s => s.username != u.user } }
-    }
+    write_local_users(a.path, users) ?? return http.Response.empty(500)
+    a.sessions = a.sessions.filter { s => s.username != target.user }
     a.local = move users
     json(r#"{"success":true}"#)
 }
 
 priv fn admin_api(cfg: Config, mut a: Accounts, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
-    if !allowed(cfg, a, req, .Admin) { return challenge() }
+    if check_rate_limit(mut a, "admin_api") is .Some(resp) { return resp }
+    if require_access(cfg, a, req, .Admin) is .Some(resp) { return resp }
     if !same_origin(req) { return http.Response.empty(403) }
     match req.route_id {
         36 => user_list(cfg, a)
         37 => delete_user(cfg, mut a, req)
-        38 => json("{\"success\":true,\"errors\":[],\"paths\":${std.json.encode(cfg.roots)},\"watcher\":false}")
         _ => http.Response.empty(404)
     }
 }

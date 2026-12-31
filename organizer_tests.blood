@@ -1,0 +1,350 @@
+namespace ownfoil
+
+priv fn org_test_game(
+    id: u64,
+    root: str,
+    rel: str,
+    name: str,
+    tid: Option<str>,
+    ver: Option<u64>,
+    kind: str,
+) -> Game {
+    Game {
+        id
+        root: root.clone()
+        relative_path: rel.clone()
+        name: name.clone()
+        size: 100u64
+        title_id: tid.clone()
+        version: ver
+        kind: kind.clone()
+    }
+}
+
+test "organizer_sanitizes_windows_names_and_rejects_escaping_templates" {
+    assert organizer_sanitize("CON", true) == "_CON"
+    assert organizer_sanitize("prn.txt", true) == "_prn.txt"
+    assert organizer_sanitize("aux", true) == "_aux"
+    assert organizer_sanitize("NUL", true) == "_NUL"
+    assert organizer_sanitize("COM1", true) == "_COM1"
+    assert organizer_sanitize("lpt9.nsp", true) == "_lpt9.nsp"
+    assert organizer_sanitize("COM0", true) == "COM0"
+    assert organizer_sanitize("CON", false) == "CON"
+    assert organizer_sanitize("A:B?*<>|\"\\", true) == "A_B_______"
+    assert organizer_sanitize("Trailing . . ", true) == "Trailing"
+    assert organizer_sanitize("Sub/Name", false) == "Sub_Name"
+    assert organizer_sanitize("   ", true) == "Unknown"
+    assert organizer_sanitize("...", true) == "Unknown"
+    assert organizer_sanitize("ゼルダの伝説", true) == "ゼルダの伝説"
+
+    assert organizer_safe_relative("Game/Game.nsp")
+    assert !organizer_safe_relative("../outside.nsp")
+    assert !organizer_safe_relative("a/../outside.nsp")
+    assert !organizer_safe_relative("/abs/Game.nsp")
+    assert !organizer_safe_relative("Game/")
+    assert !organizer_safe_relative("a//b.nsp")
+    assert !organizer_safe_relative("./Game.nsp")
+    assert !organizer_safe_relative("")
+}
+
+test "organizer_preserves_extension_when_title_contains_dots" {
+    let settings = default_management_settings()
+    settings.organizer.enabled = true
+    let file = org_test_game(
+        1u64,
+        "/games",
+        "Super Mario Bros. Wonder [010015100B514000][v0].nsp",
+        "Super Mario Bros. Wonder [010015100B514000][v0].nsp",
+        Option.Some("010015100B514000"),
+        Option.Some(0u64),
+        "base",
+    )
+    let moves = preview_moves_with_settings([file.clone()], settings)
+    assert moves.len() == 1u64
+    assert moves[0].destination == "Super Mario Bros. Wonder/Super Mario Bros. Wonder [010015100B514000][v0].nsp"
+
+    // When template explicitly includes extension, do not duplicate it.
+    settings.organizer.templates.base = "Custom/{titleName}.{extension}"
+    let moves2 = preview_moves_with_settings([file], settings)
+    assert moves2.len() == 1u64
+    assert moves2[0].destination == "Custom/Super Mario Bros. Wonder.nsp"
+}
+
+test "organizer_templates_per_kind_and_placeholders" {
+    let settings = default_management_settings()
+    settings.organizer.windows_compatible = true
+    settings.organizer.templates.base = "Base/{titleName} [{appId}]"
+    settings.organizer.templates.update = "Updates/{titleName}/p{patchLevel} [v{appVersion}]"
+    settings.organizer.templates.dlc = "DLC/{appName} [{appId}][v{appVersion}]"
+    settings.organizer.templates.multi = "Multi/{titleName} [{titleId}]"
+
+    let games: Vec<Game> = [
+        org_test_game(
+            1u64,
+            "/lib",
+            "inbox/Game: {appId} [0100000000000000][v0].nsp",
+            "Game: {appId} [0100000000000000][v0].nsp",
+            Option.Some("0100000000000000"),
+            Option.Some(0u64),
+            "base",
+        ),
+        org_test_game(
+            2u64,
+            "/lib",
+            "inbox/Patch [0100000000000800][v196608].nsz",
+            "Patch [0100000000000800][v196608].nsz",
+            Option.Some("0100000000000800"),
+            Option.Some(196_608u64),
+            "update",
+        ),
+        org_test_game(
+            3u64,
+            "/lib",
+            "inbox/CON [0100000000001001][v65536].xci",
+            "CON [0100000000001001][v65536].xci",
+            Option.Some("0100000000001001"),
+            Option.Some(65_536u64),
+            "dlc",
+        ),
+        org_test_game(
+            4u64,
+            "/lib",
+            "inbox/Unknown [0100000000009999].nsp",
+            "Unknown [0100000000009999].nsp",
+            Option.Some("0100000000009999"),
+            .None,
+            "unknown",
+        ),
+    ]
+    let moves = preview_moves_with_settings(games, settings)
+    assert moves.len() == 4u64
+    // Literal `{appId}` inside title name is preserved, not re-expanded.
+    assert moves[0].destination == "Base/Game_ {appId} [0100000000000000].nsp"
+    assert moves[1].destination == "Updates/Patch/p3 [v196608].nsz"
+    assert moves[2].destination == "DLC/_CON [0100000000001001][v65536].xci"
+    assert moves[3].destination == "Multi/Unknown [0100000000009999].nsp"
+}
+
+test "organizer_preview_moves_collision_resolution_and_stability" {
+    let g1 = org_test_game(
+        1u64,
+        "/lib",
+        "a/Hero [0100000000000000][v0].nsp",
+        "Hero [0100000000000000][v0].nsp",
+        Option.Some("0100000000000000"),
+        Option.Some(0u64),
+        "base",
+    )
+    let g2 = org_test_game(
+        2u64,
+        "/lib",
+        "b/Hero [0100000000000000][v0].nsp",
+        "Hero [0100000000000000][v0].nsp",
+        Option.Some("0100000000000000"),
+        Option.Some(0u64),
+        "base",
+    )
+    let moves = preview_moves([g1, g2])
+    assert moves.len() == 2u64
+    assert moves[0].destination == "Hero/Hero [0100000000000000][v0].nsp"
+    assert moves[1].destination == "Hero/Hero [0100000000000000][v0](2).nsp"
+
+    // Once settled at Hero/... and Hero/...(2), preview reports zero moves.
+    let s1 = org_test_game(
+        1u64,
+        "/lib",
+        "Hero/Hero [0100000000000000][v0].nsp",
+        "Hero [0100000000000000][v0].nsp",
+        Option.Some("0100000000000000"),
+        Option.Some(0u64),
+        "base",
+    )
+    let s2 = org_test_game(
+        2u64,
+        "/lib",
+        "Hero/Hero [0100000000000000][v0](2).nsp",
+        "Hero [0100000000000000][v0](2).nsp",
+        Option.Some("0100000000000000"),
+        Option.Some(0u64),
+        "base",
+    )
+    let settled = preview_moves([s1, s2])
+    assert settled.is_empty()
+}
+
+test "organizer_fs_preview_detects_existing_untracked_collision" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/lib/inbox")?
+        std.sys.Fs.make_dir_all("/lib/Hero")?
+        std.sys.Fs.write("/lib/inbox/Hero [0100000000000000][v0].nsp", std.bytes.of_str("new"))?
+        // Pre-existing untracked file occupying the target destination.
+        std.sys.Fs.write("/lib/Hero/Hero [0100000000000000][v0].nsp", std.bytes.of_str("existing"))?
+
+        let game = org_test_game(
+            1u64,
+            "/lib",
+            "inbox/Hero [0100000000000000][v0].nsp",
+            "Hero [0100000000000000][v0].nsp",
+            Option.Some("0100000000000000"),
+            Option.Some(0u64),
+            "base",
+        )
+        let moves = preview_moves_with_settings_fs([game], default_management_settings())
+        assert moves.len() == 1u64
+        assert moves[0].destination == "Hero/Hero [0100000000000000][v0](2).nsp"
+    }
+}
+
+test "organizer_recover_journal_rejects_escape_and_preserves_conflicting_files" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("ownfoil-org-journal-")?
+        defer { std.r#test.TempDir.close(move dir) ?? () }
+        let root = std.path.join(dir.path(), "games")
+        std.sys.Fs.make_dir_all(root)?
+        let journal = std.path.join(root, ORGANIZER_JOURNAL_NAME)
+
+        // 1. Escape path in journal must fail and not touch files outside root.
+        let escape = OrganizerJournalEntry {
+            source: std.path.join(root, "../outside.nsp")
+            destination: std.path.join(root, "dest.nsp")
+        }
+        std.sys.Fs.write(journal, std.bytes.of_str(std.json.encode(escape)))?
+        let esc_res = try { recover_organizer_journal(root)? }
+        assert esc_res.is_err()
+
+        // 2. Conflicting files cannot be distinguished from an interrupted copy.
+        let src = std.path.join(root, "orig.nsp")
+        let dst = std.path.join(root, "copy.nsp")
+        std.sys.Fs.write(src, std.bytes.of_str("full-game-data"))?
+        std.sys.Fs.write(dst, std.bytes.of_str("half"))?
+        let partial = OrganizerJournalEntry { source: src.clone(), destination: dst.clone() }
+        std.sys.Fs.write(journal, std.bytes.of_str(std.json.encode(partial)))?
+        assert (try recover_organizer_journal(root)).is_err()
+        assert std.sys.Fs.exists(src)?
+        assert std.sys.Fs.exists(dst)?
+        assert std.sys.Fs.exists(journal)?
+
+        // 3. Only source exists -> completes move to destination.
+        let target = std.path.join(root, "Moved/final.nsp")
+        let pending = OrganizerJournalEntry { source: src.clone(), destination: target.clone() }
+        std.sys.Fs.write(journal, std.bytes.of_str(std.json.encode(pending)))?
+        assert recover_organizer_journal(root)?
+        assert !std.sys.Fs.exists(src)?
+        assert std.sys.Fs.exists(target)?
+        assert !std.sys.Fs.exists(journal)?
+
+        // 4. Only destination exists -> rolls back to source.
+        let rollback = OrganizerJournalEntry { source: src.clone(), destination: target.clone() }
+        std.sys.Fs.write(journal, std.bytes.of_str(std.json.encode(rollback)))?
+        assert recover_organizer_journal(root)?
+        assert std.sys.Fs.exists(src)?
+        assert !std.sys.Fs.exists(target)?
+        assert !std.sys.Fs.exists(journal)?
+    }
+}
+
+test "organizer_executes_moves_collisions_and_empty_folder_cleanup" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("ownfoil-org-run-")?
+        defer { std.r#test.TempDir.close(move dir) ?? () }
+        let root = dir.path()
+        std.sys.Fs.make_dir_all(std.path.join(root, "inbox/deep"))?
+        std.sys.Fs.make_dir_all(std.path.join(root, "keep"))?
+        std.sys.Fs.write(std.path.join(root, "inbox/deep/Dr. Mario [0100000000000000][v0].nsp"), std.bytes.of_str("first"))?
+        std.sys.Fs.write(std.path.join(root, "keep/Dr. Mario [0100000000000000][v0].nsp"), std.bytes.of_str("second"))?
+        std.sys.Fs.write(std.path.join(root, "keep/notes.txt"), std.bytes.of_str("keep me"))?
+
+        let settings = default_management_settings()
+        settings.organizer.enabled = false
+        let initial = scan([root.clone()])?
+        let noop = organize_root(root, initial, settings)?
+        assert !noop.changed
+        assert noop.moves.is_empty()
+
+        settings.organizer.enabled = true
+        settings.organizer.remove_empty_folders = true
+        let report = organize_root(root, initial, settings)?
+        assert report.changed
+        assert report.moves.len() == 2u64
+        assert report.removed_dirs >= 2u64
+        assert std.sys.Fs.exists(std.path.join(root, "Dr. Mario/Dr. Mario [0100000000000000][v0].nsp"))?
+        assert std.sys.Fs.exists(std.path.join(root, "Dr. Mario/Dr. Mario [0100000000000000][v0](2).nsp"))?
+        assert !std.sys.Fs.exists(std.path.join(root, "inbox"))?
+        // Non-empty directory with notes.txt is preserved; root itself is preserved.
+        assert std.sys.Fs.exists(std.path.join(root, "keep/notes.txt"))?
+        assert std.sys.Fs.exists(root)?
+
+        // Second pass after rescan settles with zero changes.
+        let rescanned = scan([root.clone()])?
+        let second = organize_root(root, rescanned, settings)?
+        assert !second.changed
+        assert second.moves.is_empty()
+    }
+}
+
+priv layer CaseAliasDirFs(alias_from: str, alias_to: str): std.sys.Fs needs { std.sys.Fs } {
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        if path == alias_from {
+            return std.sys.Fs.stat(alias_to)?
+        }
+        std.sys.Fs.stat(path)?
+    }
+    ..
+}
+
+test "organizer_rejects_symlink_journal_and_symlink_escape_destination" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("ownfoil-org-symlink-")?
+        defer { std.r#test.TempDir.close(move dir) ?? () }
+        let root = std.path.join(dir.path(), "games")
+        let outside = std.path.join(dir.path(), "outside")
+        std.sys.Fs.make_dir_all(root)?
+        std.sys.Fs.make_dir_all(outside)?
+
+        // 1. Symlinked journal file must be rejected without removing target.
+        let real_target = std.path.join(outside, "target.json")
+        std.sys.Fs.write(real_target, std.bytes.of_str("{}"))?
+        let journal = std.path.join(root, ORGANIZER_JOURNAL_NAME)
+        std.sys.Fs.symlink(real_target, journal)?
+        let jres = try { recover_organizer_journal(root)? }
+        assert jres.is_err()
+        assert std.sys.Fs.exists(real_target)?
+        std.sys.Fs.remove(journal)?
+
+        // 2. Destination directory that is a symlink pointing outside root is rejected.
+        std.sys.Fs.symlink(outside, std.path.join(root, "EscapeDir"))?
+        let src = std.path.join(root, "EscapeDir [0100000000000000][v0].nsp")
+        std.sys.Fs.write(src, std.bytes.of_str("game"))?
+        let games = scan([root.clone()])?
+        let settings = default_management_settings()
+        settings.organizer.enabled = true
+        let ores = try { organize_root(root, games, settings)? }
+        assert ores.is_err()
+        assert std.sys.Fs.exists(src)?
+    }
+}
+
+test "organizer_same_case_alias_preserves_existing_dir_spelling" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/lib/games")?
+        std.sys.Fs.write("/lib/games/game [0100000000000000].nsp", std.bytes.of_str("g"))?
+        provide { CaseAliasDirFs("/lib/Games", "/lib/games") } {
+            assert same_case_alias("/lib/games", "/lib/Games")
+            assert !same_case_alias("/lib/games", "/lib/other")
+            let settings = default_management_settings()
+            settings.organizer.enabled = true
+            settings.organizer.templates.base = "Games/Game [{titleId}]"
+            let file = org_test_game(
+                1u64,
+                "/lib",
+                "games/game [0100000000000000].nsp",
+                "game [0100000000000000].nsp",
+                Option.Some("0100000000000000"),
+                .None,
+                "base",
+            )
+            let dest = organizer_destination_for_fs(file, settings, false)
+            assert dest == Option.Some("games/Game [0100000000000000].nsp")
+        }
+    }
+}

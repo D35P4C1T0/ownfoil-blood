@@ -129,10 +129,52 @@ priv fn discovery_poll_once(socket: std.os.Fd, payload: str, max_packets: u64 = 
     replied
 }
 
-priv layer Discover(socket: std.os.Fd, move payload: str): http.Ticker needs { std.sys.Net } {
+priv fn close_discovery(move sockets: std.sync.Mutex<Vec<std.os.Fd>>) needs { std.sys.Net } {
+    let handles = sockets.into_inner()
+    handles.drain_with { move fd => std.sys.Net.close_quiet(move fd) }
+}
+
+priv layer Discover(addr: u32, sockets: std.sync.Mutex<Vec<std.os.Fd>>, admin: std.sync.Mutex<Administration>, ws: WsHub, access: std.sync.Mutex<Accounts>): http.Ticker needs { std.sys.Net, http.SseHub, std.sys.Clock } {
     fn on_tick(_now: u64) -> http.TickAction {
-        // Bound discovery work per reactor turn so downloads keep making progress.
-        let _ = discovery_poll_once(socket, payload, DISCOVERY_MAX_PACKETS_PER_TICK)
+        let expired: Vec<http.ConnId> = []
+        admin.with { mut a =>
+            if !a.subscribers.is_empty() {
+                access.with { accounts =>
+                    let keep: Vec<(http.ConnId, str)> = []
+                    for item in a.subscribers {
+                        if stream_authorized(a.cfg, accounts, item.1) { keep.push(item.clone()) }
+                        else { expired.push(item.0) }
+                    }
+                    a.subscribers = move keep
+                }
+            }
+        }
+        for conn in expired { http.SseHub.unsubscribe_all(conn) }
+        let update: Option<str> = admin.with { mut runtime =>
+            if !runtime.tasks_changed { return .None }
+            runtime.tasks_changed = false
+            .Some(task_snapshot(runtime.tasks))
+        }
+        if update is .Some(snapshot) {
+            ws_realtime_publish(ws, snapshot)
+            let _ = titledb_progress_publish(snapshot)
+        }
+        admin.with { runtime =>
+            sockets.with { mut handles =>
+                if !runtime.cfg.discovery_enabled {
+                    if handles.len_linear() != 0 {
+                        if (try handles.swap_remove(0)) is .Ok(fd) { std.sys.Net.close_quiet(move fd) }
+                    }
+                    return
+                }
+                if handles.len_linear() == 0 {
+                    let .Ok(fd) = try discovery_socket(addr) else { return }
+                    handles.push_linear(move fd)
+                }
+                let payload = discovery_payload(runtime.cfg, runtime.cfg.server_uid)
+                let _ = discovery_poll_once(handles.view_linear()[0], payload)
+            }
+        }
         .Continue
     }
 }

@@ -1,0 +1,488 @@
+namespace ownfoil
+
+// Tests for accounts.blood: bootstrap hardening, sessions & TTL expiry, rate limiting,
+// roles, Origin/Referer/Sec-Fetch-Site validation, local_next validation, private file
+// permissions (0600), and last-admin protection across imported and local accounts.
+
+priv fn acc_req(raw: str, route_id: u32 = 0u32) -> http.Request {
+    let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    rx.push_str(raw)
+    let scan: u64 = 0u64
+    match http.next_request(rx.view_of(), mut scan, 65_536u64) {
+        .Whole { req: wire } => {
+            let req = http.Request.from_wire(wire, move rx)
+            req.route_id = route_id
+            req
+        }
+        _ => {
+            assert false
+            let empty_rx: std.bytes.Bytes = std.bytes.Bytes.new()
+            let empty_span = std.bytes.Span { off: 0u32, len: 0u32 }
+            let head = http.RequestHead {
+                method: .Get,
+                target: empty_span,
+                path_len: 0u32,
+                minor: 1u8,
+                headers: empty_span,
+                header_count: 0u32,
+                content_length: 0u64,
+                chunked: false,
+                keep_alive: false,
+            }
+            http.Request.from_wire(http.WireRequest { head, body: empty_span }, move empty_rx)
+        }
+    }
+}
+
+priv fn acc_post(path: str, headers: str, body: str, route_id: u32 = 0u32) -> http.Request {
+    acc_req("POST $path HTTP/1.1\r\nHost: 127.0.0.1:8465\r\n${headers}Content-Length: ${body.len()}\r\n\r\n$body", route_id)
+}
+
+priv fn acc_delete(path: str, headers: str, body: str, route_id: u32 = 37u32) -> http.Request {
+    acc_req("DELETE $path HTTP/1.1\r\nHost: 127.0.0.1:8465\r\n${headers}Content-Length: ${body.len()}\r\n\r\n$body", route_id)
+}
+
+priv fn acc_get(path: str, headers: str = "", route_id: u32 = 0u32) -> http.Request {
+    acc_req("GET $path HTTP/1.1\r\nHost: 127.0.0.1:8465\r\n${headers}\r\n", route_id)
+}
+
+priv fn acc_body(res: http.Response) -> str {
+    std.text.from_utf8_slice(res.body.as_bytes()) ?? ""
+}
+
+priv fn acc_cookie_pair(res: http.Response) -> str {
+    let sc = res.header("Set-Cookie") ?? ""
+    match try std.text.split_once(sc, ";") {
+        .Ok(pair) => pair.before
+        .Err(_) => sc
+    }
+}
+
+priv fn acc_test_hash(pw: str) -> str fails { std.crypto.ScryptError } {
+    let params = std.crypto.ScryptParams.new(6, 8, 1)?
+    let salt = std.bytes.of_str("0123456789abcdef")
+    hash_scrypt_phc(pw, salt.view_of(), params, 32)?
+}
+
+priv fn acc_cfg(data_dir: str, users: Vec<AuthUser> = [], ttl_secs: u64 = 86400) -> Config {
+    Config {
+        roots: ["/lib"]
+        host: "127.0.0.1"
+        port: 8465
+        motd: "Test"
+        users: users.clone()
+        data_dir: data_dir.clone()
+        db_path: std.path.join(data_dir, "ownfoil.db")
+        session_ttl_seconds: ttl_secs
+    }
+}
+
+test "accounts: same_origin validates Origin, Referer, Sec-Fetch-Site, Host, and duplicates" {
+    // No Origin/Referer/Sec-Fetch-Site: allowed (non-browser API clients).
+    assert same_origin(acc_post("/login", "", "user=a&password=b"))
+
+    // Matching Origin (http, https, case-insensitive, default ports, IPv6).
+    assert same_origin(acc_req("POST /login HTTP/1.1\r\nHost: 127.0.0.1:8465\r\nOrigin: http://127.0.0.1:8465\r\nContent-Length: 0\r\n\r\n"))
+    assert same_origin(acc_req("POST /login HTTP/1.1\r\nHost: Shop.Local\r\nOrigin: HTTPS://shop.local\r\nContent-Length: 0\r\n\r\n"))
+    assert same_origin(acc_req("POST /login HTTP/1.1\r\nHost: shop.local:443\r\nOrigin: https://shop.local\r\nContent-Length: 0\r\n\r\n"))
+    assert same_origin(acc_req("POST /login HTTP/1.1\r\nHost: shop.local\r\nOrigin: http://shop.local:80\r\nContent-Length: 0\r\n\r\n"))
+    assert same_origin(acc_req("POST /login HTTP/1.1\r\nHost: [::1]:8465\r\nOrigin: http://[::1]:8465\r\nContent-Length: 0\r\n\r\n"))
+    assert same_origin(acc_req("POST /login HTTP/1.1\r\nHost: [::1]\r\nOrigin: http://[::1]:80\r\nContent-Length: 0\r\n\r\n"))
+
+    // Rejected Origins: cross-origin, null, path, userinfo, port mismatch, scheme, leading-zero port, duplicate.
+    assert !same_origin(acc_req("POST /login HTTP/1.1\r\nHost: 127.0.0.1:8465\r\nOrigin: https://evil.example\r\nContent-Length: 0\r\n\r\n"))
+    assert !same_origin(acc_req("POST /login HTTP/1.1\r\nHost: 127.0.0.1:8465\r\nOrigin: null\r\nContent-Length: 0\r\n\r\n"))
+    assert !same_origin(acc_req("POST /login HTTP/1.1\r\nHost: 127.0.0.1:8465\r\nOrigin: http://127.0.0.1:8465/path\r\nContent-Length: 0\r\n\r\n"))
+    assert !same_origin(acc_req("POST /login HTTP/1.1\r\nHost: shop.local\r\nOrigin: https://shop.local@evil.example\r\nContent-Length: 0\r\n\r\n"))
+    assert !same_origin(acc_req("POST /login HTTP/1.1\r\nHost: shop.local\r\nOrigin: https://shop.local.evil.example\r\nContent-Length: 0\r\n\r\n"))
+    assert !same_origin(acc_req("POST /login HTTP/1.1\r\nHost: shop.local:443\r\nOrigin: http://shop.local\r\nContent-Length: 0\r\n\r\n"))
+    assert !same_origin(acc_req("POST /login HTTP/1.1\r\nHost: shop.local\r\nOrigin: http://shop.local:080\r\nContent-Length: 0\r\n\r\n"))
+    assert !same_origin(acc_req("POST /login HTTP/1.1\r\nHost: shop.local\r\nOrigin: ftp://shop.local\r\nContent-Length: 0\r\n\r\n"))
+    assert !same_origin(acc_req("POST /login HTTP/1.1\r\nHost: shop.local\r\nOrigin: https://shop.local\r\nOrigin: https://evil.example\r\nContent-Length: 0\r\n\r\n"))
+
+    // Matching Referer (with path/query/default port) vs rejected Referer.
+    assert same_origin(acc_req("POST /login HTTP/1.1\r\nHost: 127.0.0.1:8465\r\nReferer: http://127.0.0.1:8465/admin/login?next=%2Fadmin\r\nContent-Length: 0\r\n\r\n"))
+    assert same_origin(acc_req("POST /login HTTP/1.1\r\nHost: shop.local\r\nReferer: https://shop.local:443/settings\r\nContent-Length: 0\r\n\r\n"))
+    assert !same_origin(acc_req("POST /login HTTP/1.1\r\nHost: 127.0.0.1:8465\r\nReferer: https://evil.example/login\r\nContent-Length: 0\r\n\r\n"))
+    assert !same_origin(acc_req("POST /login HTTP/1.1\r\nHost: shop.local\r\nReferer: https://shop.local@evil.example/login\r\nContent-Length: 0\r\n\r\n"))
+    assert !same_origin(acc_req("POST /login HTTP/1.1\r\nHost: shop.local\r\nReferer: javascript:alert(1)\r\nContent-Length: 0\r\n\r\n"))
+    assert !same_origin(acc_req("POST /login HTTP/1.1\r\nHost: shop.local\r\nReferer: \r\nContent-Length: 0\r\n\r\n"))
+    assert !same_origin(acc_req("POST /login HTTP/1.1\r\nHost: shop.local\r\nOrigin: https://shop.local\r\nReferer: https://evil.example/\r\nContent-Length: 0\r\n\r\n"))
+
+    // Sec-Fetch-Site enforcement.
+    assert same_origin(acc_req("POST /login HTTP/1.1\r\nHost: shop.local\r\nSec-Fetch-Site: same-origin\r\nContent-Length: 0\r\n\r\n"))
+    assert same_origin(acc_req("POST /login HTTP/1.1\r\nHost: shop.local\r\nSec-Fetch-Site: none\r\nContent-Length: 0\r\n\r\n"))
+    assert !same_origin(acc_req("POST /login HTTP/1.1\r\nHost: shop.local\r\nSec-Fetch-Site: cross-site\r\nContent-Length: 0\r\n\r\n"))
+    assert !same_origin(acc_req("POST /login HTTP/1.1\r\nHost: shop.local\r\nSec-Fetch-Site: same-site\r\nContent-Length: 0\r\n\r\n"))
+}
+
+test "accounts: local_next accepts safe local paths and rejects open redirects" {
+    assert local_next(.Some("/admin")) == .Some("/admin")
+    assert local_next(.Some("/settings?tab=shop&edit=1")) == .Some("/settings?tab=shop&edit=1")
+    assert local_next(.None) == .None
+    assert local_next(.Some("")) == .None
+    assert local_next(.Some("https://other.local")) == .None
+    assert local_next(.Some("//other.local")) == .None
+    assert local_next(.Some("/\\other.local")) == .None
+    assert local_next(.Some("/%2fother.local")) == .None
+    assert local_next(.Some("/%255cother.local")) == .None
+    assert local_next(.Some("/\r\nother")) == .None
+    assert local_next(.Some("relative")) == .None
+    assert local_next(.Some("/bad%ZZ")) == .None
+    assert local_next(.Some("/a b")) == .None
+}
+
+test "accounts: bootstrap gates first admin, fails closed on db/auth_invalid/corrupt file" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Live } {
+        let cfg = acc_cfg("/data")
+        let a = accounts(cfg)?
+        assert a.bootstrap
+
+        // Non-admin first account rejected; bootstrap remains open.
+        let r1 = signup(cfg, mut a, acc_post("/api/user/signup", "Content-Type: application/json\r\n", r#"{"user":"guest","password":"secret","admin_access":false,"shop_access":true}"#, 35u32))
+        assert r1.status == 200u16
+        assert acc_body(r1).contains(r#""success":false"#)
+        assert a.bootstrap
+
+        // Cross-origin Referer rejected with 403.
+        let r2 = signup(cfg, mut a, acc_post("/api/user/signup", "Content-Type: application/json\r\nReferer: https://evil.example/\r\n", r#"{"user":"admin","password":"secret","admin_access":true}"#, 35u32))
+        assert r2.status == 403u16
+        assert a.bootstrap
+
+        // Reserved character in password rejected.
+        let r3 = signup(cfg, mut a, acc_post("/api/user/signup", "Content-Type: application/json\r\n", r#"{"user":"admin","password":"bad@pass","admin_access":true}"#, 35u32))
+        assert r3.status == 200u16
+        assert acc_body(r3).contains(r#""success":false"#)
+        assert a.bootstrap
+
+        // Non-JSON content-type rejected with 403.
+        let r4 = signup(cfg, mut a, acc_post("/api/user/signup", "Content-Type: text/plain\r\n", r#"{"user":"admin","password":"secret","admin_access":true}"#, 35u32))
+        assert r4.status == 403u16
+        assert a.bootstrap
+
+        // Valid first admin succeeds with bootstrap redirect metadata and closes bootstrap.
+        let r5 = signup(cfg, mut a, acc_post("/api/user/signup", "Content-Type: application/json; charset=utf-8\r\n", r#"{"user":"first","password":"secret","admin_access":true}"#, 35u32))
+        assert r5.status == 200u16
+        assert acc_body(r5).contains(r#""success":true"#)
+        assert acc_body(r5).contains(r#""location":"/settings""#)
+        assert !a.bootstrap
+        assert a.local.len() == 1
+
+        // Second unauthenticated signup fails with 401.
+        let r6 = signup(cfg, mut a, acc_post("/api/user/signup", "Content-Type: application/json\r\n", r#"{"user":"second","password":"secret","admin_access":true}"#, 35u32))
+        assert r6.status == 401u16
+
+        // Existing db_path disables bootstrap even when no users exist.
+        let cfg_db = acc_cfg("/withdb")
+        std.sys.Fs.make_dir_all("/withdb")?
+        std.sys.Fs.write("/withdb/ownfoil.db", std.bytes.of_str("sqlite"))?
+        let a_db = accounts(cfg_db)?
+        assert !a_db.bootstrap
+
+        // auth_invalid disables bootstrap.
+        let cfg_bad = acc_cfg("/badcfg")
+        cfg_bad.auth_invalid = true
+        let a_bad = accounts(cfg_bad)?
+        assert !a_bad.bootstrap
+
+        // Corrupt blood-users.json (invalid scrypt hash) fails closed on load.
+        let cfg_corrupt = acc_cfg("/corrupt")
+        std.sys.Fs.make_dir_all("/corrupt")?
+        std.sys.Fs.write("/corrupt/blood-users.json", std.bytes.of_str(r#"[{"id":1,"user":"x","password_hash":"plaintext","admin_access":true,"shop_access":true,"backup_access":true}]"#))?
+        let corrupt_err = try {
+            let _ = accounts(cfg_corrupt)?
+            false
+        } catch {
+            std.sys.IoError { kind: .Invalid, .. } => true
+            std.sys.IoError { .. } => false
+        }
+        assert corrupt_err
+
+        // Duplicate username or external-range ID in blood-users.json fails closed.
+        let h = acc_test_hash("pw")?
+        std.sys.Fs.write("/corrupt/blood-users.json", std.bytes.of_str("[{\"id\":4294967296,\"user\":\"x\",\"password_hash\":\"$h\",\"admin_access\":true,\"shop_access\":true,\"backup_access\":true}]"))?
+        let ext_id_err = try {
+            let _ = accounts(cfg_corrupt)?
+            false
+        } catch {
+            std.sys.IoError { kind: .Invalid, .. } => true
+            std.sys.IoError { .. } => false
+        }
+        assert ext_id_err
+    }
+}
+
+test "accounts: blood-users.json is persisted with 0600 permissions, tightened on load, and refuses symlinks" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("ownfoil-acc-perms-")?
+        defer { let _ = try dir.close() }
+        let data_dir = std.path.join(dir.path(), "data")
+        let cfg = acc_cfg(data_dir)
+        let a = accounts(cfg)?
+        let res = signup(cfg, mut a, acc_post("/api/user/signup", "Content-Type: application/json\r\n", r#"{"user":"owner","password":"fixture","admin_access":true}"#, 35u32))
+        assert res.status == 200u16
+        assert acc_body(res).contains(r#""success":true"#)
+
+        let users_path = std.path.join(data_dir, "blood-users.json")
+        let st = std.sys.Fs.lstat(users_path)?
+        assert st.kind == .File
+        assert (st.mode & 511u16) == 384u16 // 0o600
+
+        // Loosen permissions to 0644 and verify accounts(cfg) tightens back to 0600 on load.
+        {
+            let fd = std.sys.Fs.open(users_path, .Read)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.set_file_mode(fd, 420u32)? // 0o644
+        }
+        let loose_st = std.sys.Fs.lstat(users_path)?
+        assert (loose_st.mode & 511u16) == 420u16
+
+        let reloaded = accounts(cfg)?
+        assert reloaded.local.len() == 1
+        let tightened_st = std.sys.Fs.lstat(users_path)?
+        assert (tightened_st.mode & 511u16) == 384u16 // 0o600
+
+        // Symlink at blood-users.json must fail closed on load.
+        let sym_dir = std.path.join(dir.path(), "symdata")
+        std.sys.Fs.make_dir_all(sym_dir)?
+        let sym_path = std.path.join(sym_dir, "blood-users.json")
+        std.sys.Fs.symlink(users_path, sym_path)?
+        let sym_cfg = acc_cfg(sym_dir)
+        let sym_err = try {
+            let _ = accounts(sym_cfg)?
+            false
+        } catch {
+            std.sys.IoError { kind: .Invalid, .. } => true
+            std.sys.IoError { .. } => false
+        }
+        assert sym_err
+    }
+}
+
+test "accounts: session expiry respects cfg.session_ttl_seconds, remember Max-Age, logout, and per-user cap" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Live } {
+        let cfg = acc_cfg("/sdata", [
+            AuthUser.plaintext("admin", "adm-pw", .{ admin_access: true, shop_access: true, backup_access: true }),
+            AuthUser.plaintext("backer", "bak-pw", .{ admin_access: false, shop_access: false, backup_access: true }),
+            AuthUser.plaintext("shopper", "shp-pw", .{ admin_access: false, shop_access: true, backup_access: false }),
+        ], 10u64)
+        let a = accounts(cfg)?
+
+        // Role-specific default redirects and remember Max-Age matching cfg.session_ttl_seconds.
+        let r_adm = login(cfg, mut a, acc_post("/login", "", "user=admin&password=adm-pw&remember=on"))
+        assert r_adm.status == 303u16
+        assert r_adm.header("Location") == .Some("/admin")
+        let sc_adm = r_adm.header("Set-Cookie") ?? ""
+        assert sc_adm.contains("HttpOnly")
+        assert sc_adm.contains("SameSite=Lax")
+        assert sc_adm.contains("Secure")
+        assert sc_adm.contains("Max-Age=10")
+        let cookie_adm = acc_cookie_pair(r_adm)
+
+        let r_bak = login(cfg, mut a, acc_post("/login", "", "username=backer&password=bak-pw"))
+        assert r_bak.header("Location") == .Some("/profile")
+        assert !(r_bak.header("Set-Cookie") ?? "").contains("Max-Age=")
+
+        let r_shp = login(cfg, mut a, acc_post("/login", "", "username=shopper&password=shp-pw&next=%2Fsetup"))
+        assert r_shp.header("Location") == .Some("/setup")
+
+        // Non-local next ignored on success and dropped on failure.
+        let r_bad_next = login(cfg, mut a, acc_post("/login", "", "username=admin&password=adm-pw&next=%2F%2Fevil.example"))
+        assert r_bad_next.header("Location") == .Some("/admin")
+        let r_fail_next = login(cfg, mut a, acc_post("/login", "", "username=admin&password=wrong&next=%2Fsettings%3Ftab%3Dshop"))
+        assert r_fail_next.header("Location") == .Some("/admin/login?error=1&next=%2Fsettings%3Ftab%3Dshop")
+        assert r_fail_next.header("Set-Cookie").is_none()
+
+        // Valid before TTL (9 seconds elapsed).
+        std.sys.Clock.Test.advance(std.time.seconds(9))
+        assert session_user(cfg, a, acc_get("/api/catalog", "Cookie: $cookie_adm\r\n")).is_some()
+
+        // Expired at TTL (10 seconds elapsed).
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        assert session_user(cfg, a, acc_get("/api/catalog", "Cookie: $cookie_adm\r\n")).is_none()
+
+        // New login prunes expired sessions.
+        let r_fresh = login(cfg, mut a, acc_post("/login", "", "username=admin&password=adm-pw"))
+        assert a.sessions.len() == 1
+        let cookie_fresh = acc_cookie_pair(r_fresh)
+
+        // Cross-origin logout rejected (403) and keeps session alive.
+        let r_bad_out = logout(mut a, acc_get("/logout", "Origin: https://evil.example\r\nCookie: $cookie_fresh\r\n"))
+        assert r_bad_out.status == 403u16
+        assert session_user(cfg, a, acc_get("/api/catalog", "Cookie: $cookie_fresh\r\n")).is_some()
+
+        // Same-origin logout invalidates session and emits Secure clearing cookie.
+        let r_out = logout(mut a, acc_get("/logout", "Cookie: $cookie_fresh\r\n"))
+        assert r_out.status == 303u16
+        assert (r_out.header("Set-Cookie") ?? "").contains("Max-Age=0")
+        assert (r_out.header("Set-Cookie") ?? "").contains("Secure")
+        assert session_user(cfg, a, acc_get("/api/catalog", "Cookie: $cookie_fresh\r\n")).is_none()
+
+        // Zero TTL fails closed immediately.
+        let cfg_zero = acc_cfg("/sdata", cfg.users, 0u64)
+        let r_zero = login(cfg_zero, mut a, acc_post("/login", "", "username=admin&password=adm-pw&remember=on"))
+        assert !(r_zero.header("Set-Cookie") ?? "").contains("Max-Age=")
+        let cookie_zero = acc_cookie_pair(r_zero)
+        assert session_user(cfg_zero, a, acc_get("/api/catalog", "Cookie: $cookie_zero\r\n")).is_none()
+
+        // Per-user session cap (64) does not evict another user's session.
+        let r_keep = login(cfg, mut a, acc_post("/login", "", "username=backer&password=bak-pw"))
+        let keep_cookie = acc_cookie_pair(r_keep)
+        for _ in 0..70 {
+            // Advance slightly so request_limiter doesn't throttle this loop.
+            std.sys.Clock.Test.advance(std.time.millis(60))
+            let _ = login(cfg, mut a, acc_post("/login", "", "username=shopper&password=shp-pw"))
+        }
+        assert session_user(cfg, a, acc_get("/api/saves/list", "Cookie: $keep_cookie\r\n")).is_some()
+        let shopper_sessions: u64 = 0
+        for s in a.sessions {
+            if s.username == "shopper" { shopper_sessions += 1 }
+        }
+        assert shopper_sessions == MAX_SESSIONS_PER_USER
+    }
+}
+
+test "accounts: rate limiting throttles login brute force, ignores forwarded headers, and refills" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Live } {
+        let cfg = acc_cfg("/rdata", [
+            AuthUser.plaintext("admin", "adm-pw", .{ admin_access: true, shop_access: true, backup_access: true }),
+        ])
+        let a = accounts(cfg)?
+
+        // 5 failed logins succeed in redirecting to error=1, even with rotating X-Forwarded-For.
+        for i in 0..5 {
+            let hdrs = "X-Forwarded-For: 203.0.113.$i\r\nX-Real-IP: 198.51.100.$i\r\n"
+            let r = login(cfg, mut a, acc_post("/login", hdrs, "username=admin&password=wrong"))
+            assert r.status == 303u16
+            assert (r.header("Location") ?? "").contains("error=1")
+        }
+
+        // 6th attempt (even with correct password and spoofed X-Forwarded-For) returns 429 + Retry-After: 2.
+        let blocked = login(cfg, mut a, acc_post("/login", "X-Forwarded-For: 192.0.2.99\r\n", "username=admin&password=adm-pw"))
+        assert blocked.status == 429u16
+        assert blocked.header("Retry-After") == .Some("2")
+
+        // After 1 second (only 0.5 tokens refilled), still blocked.
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        let still_blocked = login(cfg, mut a, acc_post("/login", "", "username=admin&password=adm-pw"))
+        assert still_blocked.status == 429u16
+        assert still_blocked.header("Retry-After") == .Some("1")
+
+        // After another 1 second (2s total -> 1.0 token refilled), valid login succeeds and resets the bucket.
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        let ok = login(cfg, mut a, acc_post("/login", "", "username=admin&password=adm-pw"))
+        assert ok.status == 303u16
+        assert ok.header("Location") == .Some("/admin")
+
+        // General request rate limiter: burst 50, refills at 20.0/sec (200 tenths/sec; 60ms -> >= 1 token).
+        let lim = rate_limiter_new(50, 200, 4096)
+        let t0 = std.sys.Clock.now()
+        for _ in 0..50 {
+            assert rate_limiter_allow(mut lim, "client", t0)
+        }
+        assert !rate_limiter_allow(mut lim, "client", t0)
+        assert rate_limiter_allow(mut lim, "client", t0 + 60_000_000)
+
+        // Global failed-login bucket stops credential stuffing across distinct usernames.
+        std.sys.Clock.Test.advance(std.time.seconds(60))
+        let stuffed_blocked = false
+        for i in 0..25 {
+            std.sys.Clock.Test.advance(std.time.millis(50))
+            let r = login(cfg, mut a, acc_post("/login", "", "username=unknown_$i&password=wrong"))
+            if r.status == 429u16 {
+                stuffed_blocked = true
+                break
+            }
+        }
+        assert stuffed_blocked
+    }
+}
+
+test "accounts: roles and last-admin protection across local, imported, and shadowed accounts" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Live } {
+        let h_adm = acc_test_hash("adm-pw")?
+        let h_adm2 = acc_test_hash("adm2-pw")?
+        let h_shop = acc_test_hash("shop-pw")?
+
+        // Case 1: Single local admin + local shopper -> cannot delete admin; non-admin gets 403 on admin API.
+        let cfg_local = acc_cfg("/ldata")
+        let a = Accounts {
+            path: "/ldata/blood-users.json"
+            local: [
+                LocalUser { id: 1, user: "boss", password_hash: h_adm.clone(), admin_access: true, shop_access: true, backup_access: true },
+                LocalUser { id: 2, user: "shopper", password_hash: h_shop.clone(), admin_access: false, shop_access: true, backup_access: false },
+            ]
+            bootstrap: false
+        }
+        let r_boss = login(cfg_local, mut a, acc_post("/login", "", "username=boss&password=adm-pw"))
+        let c_boss = acc_cookie_pair(r_boss)
+        let r_shop = login(cfg_local, mut a, acc_post("/login", "", "username=shopper&password=shop-pw"))
+        let c_shop = acc_cookie_pair(r_shop)
+
+        // Authenticated shopper gets 403 on admin API; unauthenticated gets 401.
+        assert admin_api(cfg_local, mut a, acc_get("/api/users", "", 36u32)).status == 401u16
+        assert admin_api(cfg_local, mut a, acc_get("/api/users", "Cookie: $c_shop\r\n", 36u32)).status == 403u16
+        assert signup(cfg_local, mut a, acc_post("/api/user/signup", "Content-Type: application/json\r\nCookie: $c_shop\r\n", r#"{"user":"x","password":"pw","admin_access":false}"#, 35u32)).status == 403u16
+
+        // Cannot delete sole local admin.
+        let del_boss = admin_api(cfg_local, mut a, acc_delete("/api/user", "Content-Type: application/json\r\nCookie: $c_boss\r\n", r#"{"user_id":1}"#))
+        assert del_boss.status == 200u16
+        assert acc_body(del_boss) == r#"{"success":false}"#
+        assert a.local.len() == 2
+
+        // Deleting non-admin shopper succeeds and immediately revokes shopper's session.
+        let del_shop = admin_api(cfg_local, mut a, acc_delete("/api/user", "Content-Type: application/json\r\nCookie: $c_boss\r\n", r#"{"user_id":2}"#))
+        assert acc_body(del_shop) == r#"{"success":true}"#
+        assert session_user(cfg_local, a, acc_get("/api/catalog", "Cookie: $c_shop\r\n")).is_none()
+
+        // Case 2: Local admin + imported NON-admin only -> still cannot delete local admin.
+        let cfg_imp_guest = acc_cfg("/ldata", [
+            AuthUser.plaintext("ext_guest", "gpw", .{ admin_access: false, shop_access: true, backup_access: false }),
+        ])
+        let del_imp_guest = admin_api(cfg_imp_guest, mut a, acc_delete("/api/user", "Content-Type: application/json\r\nCookie: $c_boss\r\n", r#"{"user_id":1}"#))
+        assert acc_body(del_imp_guest) == r#"{"success":false}"#
+
+        // Case 3: Local admin + imported demoted/corrupt admin (duplicate last-wins) -> cannot delete local admin.
+        let cfg_demoted = acc_cfg("/ldata", [
+            AuthUser.plaintext("ext", "pw1", .{ admin_access: true, shop_access: true, backup_access: true }),
+            AuthUser.plaintext("ext", "pw2", .{ admin_access: false, shop_access: true, backup_access: false }),
+        ])
+        let del_demoted = admin_api(cfg_demoted, mut a, acc_delete("/api/user", "Content-Type: application/json\r\nCookie: $c_boss\r\n", r#"{"user_id":1}"#))
+        assert acc_body(del_demoted) == r#"{"success":false}"#
+
+        // Case 4: Second local admin shadowed by imported non-admin -> cannot delete sole effective admin.
+        let a_shadow = Accounts {
+            path: "/ldata/blood-users.json"
+            local: [
+                LocalUser { id: 1, user: "boss", password_hash: h_adm.clone(), admin_access: true, shop_access: true, backup_access: true },
+                LocalUser { id: 2, user: "shadowed", password_hash: h_adm2.clone(), admin_access: true, shop_access: true, backup_access: true },
+            ]
+            bootstrap: false
+        }
+        let cfg_shadow = acc_cfg("/ldata", [
+            AuthUser.plaintext("shadowed", "spw", .{ admin_access: false, shop_access: true, backup_access: false }),
+        ])
+        let r_b2 = login(cfg_shadow, mut a_shadow, acc_post("/login", "", "username=boss&password=adm-pw"))
+        let c_b2 = acc_cookie_pair(r_b2)
+        let del_shadow_boss = admin_api(cfg_shadow, mut a_shadow, acc_delete("/api/user", "Content-Type: application/json\r\nCookie: $c_b2\r\n", r#"{"user_id":1}"#))
+        assert acc_body(del_shadow_boss) == r#"{"success":false}"#
+        // Also cannot delete the shadowed local record directly.
+        let del_shadow_rec = admin_api(cfg_shadow, mut a_shadow, acc_delete("/api/user", "Content-Type: application/json\r\nCookie: $c_b2\r\n", r#"{"user_id":2}"#))
+        assert acc_body(del_shadow_rec) == r#"{"success":false}"#
+
+        // Case 5: Local admin + imported valid admin -> CANNOT delete imported admin ID, CAN delete local admin!
+        let cfg_imp_admin = acc_cfg("/ldata", [
+            AuthUser.plaintext("ext_admin", "epw", .{ admin_access: true, shop_access: true, backup_access: true }),
+        ])
+        let list_res = admin_api(cfg_imp_admin, mut a, acc_get("/api/users", "Cookie: $c_boss\r\n", 36u32))
+        assert list_res.status == 200u16
+        assert acc_body(list_res).contains("ext_admin")
+        assert !acc_body(list_res).contains("password_hash")
+        let del_ext = admin_api(cfg_imp_admin, mut a, acc_delete("/api/user", "Content-Type: application/json\r\nCookie: $c_boss\r\n", r#"{"user_id":4294967296}"#))
+        assert acc_body(del_ext) == r#"{"success":false}"#
+        let del_local_with_ext = admin_api(cfg_imp_admin, mut a, acc_delete("/api/user", "Content-Type: application/json\r\nCookie: $c_boss\r\n", r#"{"user_id":1}"#))
+        assert acc_body(del_local_with_ext) == r#"{"success":true}"#
+        assert a.local.is_empty()
+        assert session_user(cfg_imp_admin, a, acc_get("/api/users", "Cookie: $c_boss\r\n", 36u32)).is_none()
+    }
+}

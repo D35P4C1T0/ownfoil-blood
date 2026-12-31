@@ -1,0 +1,123 @@
+namespace ownfoil
+
+// Cohesive browser Profile page backed by GET /api/profile.
+priv fn profile_page() -> str {
+    let content = r###"<div id="profile-error" class="notice error" role="alert" hidden></div>
+
+<section class="panel">
+  <div class="section-head">
+    <h2>Account</h2>
+    <span id="profile-role" class="badge">Loading…</span>
+  </div>
+  <p>Signed in as <strong id="profile-user">…</strong></p>
+  <div id="profile-roles" class="role-grid" aria-live="polite"></div>
+</section>
+
+<section class="panel" id="backup-panel">
+  <h2>Backup access</h2>
+  <p id="backup-note" class="muted">Checking backup permissions…</p>
+</section>
+
+<section class="panel">
+  <h2>Quick links</h2>
+  <div id="profile-links" class="actions">
+    <a class="button" href="/setup">Client setup</a>
+    <a class="button secondary" href="/">Browse library</a>
+    <a class="button secondary" href="/admin/settings" data-admin-link hidden>Settings</a>
+    <a class="button secondary" href="/admin/tasks" data-admin-link hidden>Tasks</a>
+    <a class="button secondary" href="/admin/stats" data-admin-link hidden>Stats</a>
+    <a class="button secondary" href="/logout">Logout</a>
+  </div>
+</section>"###
+
+    let script = r###"(()=>{
+'use strict';
+const byId=id=>document.getElementById(id);
+function roleSummary(profile){
+  if(profile.admin_access)return 'Administrator';
+  const list=[];
+  if(profile.shop_access)list.push('Shop');
+  if(profile.backup_access)list.push('Backup');
+  return list.length?list.join(' & '):'Standard user';
+}
+function renderRoles(profile){
+  const defs=[
+    {
+      title:'Admin access',
+      enabled:Boolean(profile.admin_access),
+      desc:'Manage shop settings, library paths, users, and background tasks.'
+    },
+    {
+      title:'Shop access',
+      enabled:Boolean(profile.shop_access||profile.admin_access),
+      desc:'Browse the catalog, download titles, and connect supported clients.'
+    },
+    {
+      title:'Backup access',
+      enabled:Boolean(profile.backup_access||profile.admin_access),
+      desc:'Access save-backup capabilities when enabled on the server.'
+    }
+  ];
+  const frag=document.createDocumentFragment();
+  for(const item of defs){
+    const card=document.createElement('div');
+    card.className='role-card';
+    const head=document.createElement('div');
+    head.className='role-card-head';
+    const name=document.createElement('strong');
+    name.textContent=item.title;
+    const badge=document.createElement('span');
+    badge.className='badge '+(item.enabled?'ok':'muted');
+    badge.textContent=item.enabled?'Enabled':'Not granted';
+    head.append(name,badge);
+    const desc=document.createElement('p');
+    desc.textContent=item.desc;
+    card.append(head,desc);
+    frag.append(card);
+  }
+  byId('profile-roles').replaceChildren(frag);
+}
+function updateAdminVisibility(isAdmin){
+  for(const el of document.querySelectorAll('[data-admin-link]')){
+    el.hidden=!isAdmin;
+  }
+}
+async function load(){
+  const errBox=byId('profile-error');
+  errBox.hidden=true;
+  try{
+    const res=await fetch('/api/profile',{credentials:'same-origin'});
+    if(res.status===401){location.href='/login';return;}
+    if(!res.ok)throw Error('Unable to load profile ('+res.status+').');
+    const profile=await res.json();
+    const user=profile&&profile.user?String(profile.user):'Unknown user';
+    const isAdmin=Boolean(profile&&profile.admin_access);
+    const hasBackup=Boolean(profile&&(profile.backup_access||profile.admin_access));
+    byId('profile-user').textContent=user;
+    const roleEl=byId('profile-role');
+    roleEl.textContent=roleSummary(profile||{});
+    roleEl.className='badge '+(isAdmin?'ok':'warn');
+    renderRoles(profile||{});
+    updateAdminVisibility(isAdmin);
+    byId('backup-note').textContent=hasBackup
+      ?'Backup access is enabled. Save-backup workflows are not available in the pinned upstream Ownfoil release.'
+      :'Backup access is not enabled for this account.';
+  }catch(err){
+    errBox.textContent=err&&err.message?err.message:'Unable to load profile.';
+    errBox.hidden=false;
+    byId('profile-role').textContent='Unavailable';
+    byId('backup-note').textContent='Could not determine backup access.';
+  }
+}
+load();
+})();"###
+
+    render_browser_page(BrowserPage {
+        title: "Profile",
+        heading: "Profile",
+        subtitle: "Account capabilities and access",
+        active: "profile",
+        content,
+        script,
+    })
+}

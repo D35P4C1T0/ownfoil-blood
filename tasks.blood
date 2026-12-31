@@ -1,0 +1,129 @@
+namespace ownfoil
+
+@derive(std.Json)
+priv struct ScanJob {
+    priv id: u64
+    priv name: str = "scan_library"
+    priv status: str = "queued"
+}
+
+@derive(std.Json)
+priv struct TaskLog {
+    priv next_id: u64 = 1
+    priv tasks: Vec<ScanJob> = []
+}
+
+priv fn save_tasks(dir: str, log: TaskLog) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_atomic(std.path.join(dir, "blood-tasks.json"), std.json.encode(log))?
+}
+
+priv fn load_tasks(dir: str) -> TaskLog needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.path.join(dir, "blood-tasks.json")
+    if !std.sys.Fs.exists(path)? { return TaskLog {} }
+    let log = std.json.decode<TaskLog>(read_state(path)?) ?? fail std.sys.io(.Invalid, path)
+    let last: u64 = 0
+    let dirty = false
+    for i in 0..log.tasks.len() {
+        let task = log.tasks[i]
+        if task.id <= last || task.name != "scan_library" { fail std.sys.io(.Invalid, path) }
+        last = task.id
+        match task.status {
+            "queued" | "running" | "completed" | "cancelled" | "interrupted" | "failed" => ()
+            _ => fail std.sys.io(.Invalid, path)
+        }
+        if task.status == "running" {
+            log.tasks[i].status = "interrupted"
+            dirty = true
+        }
+    }
+    if log.next_id <= last || log.tasks.len() > 100 { fail std.sys.io(.Invalid, path) }
+    if dirty { save_tasks(dir, log)? }
+    move log
+}
+
+priv fn task_snapshot(log: TaskLog) -> str {
+    "{\"tasks\":${std.json.encode(log.tasks)}}"
+}
+
+priv fn task_request(mut admin: Administration, req: http.Request) -> http.Response needs { std.sys.Fs } {
+    let log = admin.tasks.clone()
+    let id: u64 = 0
+    if req.route_id == 54 {
+        if log.next_id == std.u64.MAX { return http.Response.empty(409) }
+        if log.tasks.len() >= 100 {
+            if log.tasks[0].status == "queued" || log.tasks[0].status == "running" { return http.Response.empty(429) }
+            let _ = log.tasks.remove(0) ?? return http.Response.empty(500)
+        }
+        id = log.next_id
+        log.next_id += 1
+        log.tasks.push(ScanJob { id })
+    } else {
+        id = parse_strict_u64(req.param(0) ?? "") ?? return http.Response.empty(400)
+        let found = for i in 0..log.tasks.len() {
+            if log.tasks[i].id == id {
+                if log.tasks[i].status != "queued" && log.tasks[i].status != "running" { return http.Response.empty(409) }
+                log.tasks[i].status = "cancelled"
+                break true
+            }
+        } else { false }
+        if !found { return http.Response.empty(404) }
+    }
+    save_tasks(admin.cfg.data_dir, log) ?? return http.Response.empty(500)
+    admin.tasks = move log
+    admin.tasks_changed = true
+    json("{\"success\":true,\"id\":$id}")
+}
+
+// Only the timer claims queued jobs. The library writer excludes concurrent
+// root edits, while the administration lock stays free during directory walks.
+priv fn claim_job(mut admin: Administration) -> Option<u64> needs { std.sys.Fs } {
+    for i in 0..admin.tasks.tasks.len() {
+        if admin.tasks.tasks[i].status == "queued" {
+            let log = admin.tasks.clone()
+            log.tasks[i].status = "running"
+            save_tasks(admin.cfg.data_dir, log) ?? return .None
+            admin.tasks = move log
+            admin.tasks_changed = true
+            return .Some(admin.tasks.tasks[i].id)
+        }
+    }
+    .None
+}
+
+priv fn run_job(admin: std.sync.Mutex<Administration>, state: std.sync.Mutex<Library>, writer: std.sync.Mutex<()>)
+    needs { std.sys.Fs, std.sys.Stdio } {
+    let _ = writer.try_with { _ =>
+        let .Some(id) = admin.with { mut a => claim_job(mut a) } else { return false }
+        let cfg = admin.with { a => a.cfg.clone() }
+        let scanned = try {
+            scan_roots_until(cfg.roots) {
+                admin.with { a =>
+                    for task in a.tasks.tasks {
+                        if task.id == id { return task.status != "running" }
+                    }
+                    true
+                }
+            }?
+        }
+        admin.with { mut a =>
+            for i in 0..a.tasks.tasks.len() {
+                if a.tasks.tasks[i].id != id || a.tasks.tasks[i].status != "running" { continue }
+                let status = "failed"
+                if scanned is .Ok(scans) {
+                    if (try commit_scan(cfg, scans)) is .Ok(games) {
+                        let library = library_snapshot(move games)
+                        state.with { mut current => current = move library }
+                        status = "completed"
+                    }
+                }
+                a.tasks.tasks[i].status = status
+                a.tasks_changed = true
+                if (try save_tasks(cfg.data_dir, a.tasks)) is .Err(_) {
+                    std.sys.Stdio.eprintln("Could not save final scan status")
+                }
+                break
+            }
+        }
+        true
+    }
+}

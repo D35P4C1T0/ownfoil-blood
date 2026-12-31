@@ -285,3 +285,65 @@ test "load_auth_file reads from MemFs and fails closed on missing or invalid UTF
         assert missing
     }
 }
+
+test "has_any_admin enforces last-wins semantics across duplicate and invalid records" {
+    let demoted: Vec<AuthUser> = [
+        AuthUser.plaintext("alice", "pw1", .{ admin_access: true, shop_access: true, backup_access: true }),
+        AuthUser.plaintext("alice", "pw2", .{ admin_access: false, shop_access: true, backup_access: false }),
+    ]
+    assert !has_any_admin(demoted)
+
+    let corrupted: Vec<AuthUser> = [
+        AuthUser.plaintext("alice", "pw1", .{ admin_access: true, shop_access: true, backup_access: true }),
+        AuthUser { username: "alice", password: "", password_hash: "", admin_access: true },
+    ]
+    assert !has_any_admin(corrupted)
+
+    let promoted: Vec<AuthUser> = [
+        AuthUser.plaintext("alice", "pw1", .{ admin_access: false, shop_access: true, backup_access: false }),
+        AuthUser.plaintext("alice", "pw2", .{ admin_access: true, shop_access: true, backup_access: true }),
+    ]
+    assert has_any_admin(promoted)
+
+    let mixed: Vec<AuthUser> = [
+        AuthUser.plaintext("alice", "pw1", .{ admin_access: true, shop_access: true, backup_access: true }),
+        AuthUser.plaintext("alice", "pw2", .{ admin_access: false, shop_access: true, backup_access: false }),
+        AuthUser.plaintext("bob", "pw3", .{ admin_access: true, shop_access: false, backup_access: false }),
+    ]
+    assert has_any_admin(mixed)
+}
+
+test "scrypt parser enforces CPU cost bounds, salt bounds, and control-char username checks" {
+    // Excessive parallelism CPU bomb within small memory must fail closed.
+    assert !is_valid_scrypt_hash("$$scrypt$$ln=1,r=1,p=1000000$$AAAA$$BBBB")
+    assert !is_valid_scrypt_hash("$$scrypt$$ln=19,r=8,p=1$$AAAA$$BBBB")
+    assert !is_valid_scrypt_hash("$$scrypt$$ln=6,r=65,p=1$$AAAA$$BBBB")
+    assert !is_valid_scrypt_hash("$$scrypt$$ln=6,r=8,p=17$$AAAA$$BBBB")
+    // Empty salt in PHC rejected.
+    assert !is_valid_scrypt_hash("$$scrypt$$ln=6,r=8,p=1$$$$BBBB")
+    // Werkzeug excessive cost rejected.
+    assert !is_valid_scrypt_hash("scrypt:2:1:1000000$$salt$$0011")
+    assert !is_valid_scrypt_hash("scrypt:524288:8:1$$salt$$0011")
+    // Rust scrypt 0.11 default (ln=17, r=8, p=1) and Werkzeug N=131072 are accepted by parser.
+    assert is_valid_scrypt_hash("$$scrypt$$ln=17,r=8,p=1$$AAAA$$BBBB")
+    assert is_valid_scrypt_hash("scrypt:131072:8:1$$somesalt$$00112233")
+
+    // Control characters rejected in usernames.
+    assert !is_valid_username("bad\tuser")
+    assert !is_valid_username("bad\x07user")
+    assert !is_valid_username("bad\x7fuser")
+    assert !is_valid_username("bad:user")
+    assert has_ctrl_char("a\x01b")
+    assert has_ctrl_char("a\x7fb")
+    assert !has_ctrl_char("normal_user-1.0")
+
+    // Duplicate role keys in [[users]] table fail closed.
+    let dup_role_err = try {
+        let _ = parse_auth_toml("auth.toml", "[[users]]\nusername = \"alice\"\npassword = \"pw\"\nadmin_access = false\nadmin_access = true\n")?
+        false
+    } catch {
+        std.sys.IoError { kind: .Invalid, .. } => true
+        std.sys.IoError { .. } => false
+    }
+    assert dup_role_err
+}

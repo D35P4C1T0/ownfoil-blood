@@ -10,62 +10,57 @@ pub fn main() -> u8 fails { std.sys.IoError, std.os.Errno, http.RouteConflict } 
         let uid = identity(cfg)?
         cfg.server_uid = uid.clone()
         cfg.external_ip = outward_facing_ipv4()
-        let games = refresh(cfg)?
-        std.sys.Stdio.eprintln("Ownfoil · ${games.len()} files · http://${cfg.bind_addr()}")
+        let initial = administration(move cfg)?
+        let games = refresh(initial.cfg)?
+        std.sys.Stdio.eprintln("Ownfoil · ${games.len()} files · http://${initial.cfg.bind_addr()}")
         let transfers = std.sync.Mutex.new(Vec.new_linear<Transfer>())
         defer close_transfers(move transfers)
-        let enabled = std.sys.Env.var("OWNFOIL_DISCOVERY") ?? (if cfg.discovery_enabled { "true" } else { "false" })
-        if enabled == "true" || enabled == "1" {
-            if (try discovery_socket(addr)) is .Ok(socket) {
-                defer std.sys.Net.close_quiet(move socket)
-                provide { Discover(socket, discovery_payload(cfg, uid)) } {
-                    serve(move cfg, move games, move uid, addr, transfers)?
-                }
-                return 0
-            }
-            std.sys.Stdio.eprintln("UDP discovery unavailable, continuing with HTTP")
-        }
-        provide { http.Ticker.None } {
-            serve(move cfg, move games, move uid, addr, transfers)?
-        }
+        let port = initial.cfg.port
+        let access = std.sync.Mutex.new(accounts(initial.cfg)?)
+        defer { let _ = access.into_inner() }
+        let admin = std.sync.Mutex.new(move initial)
+        defer { let _ = admin.into_inner() }
+        let sockets = std.sync.Mutex.new(Vec.new_linear<std.os.Fd>())
+        defer close_discovery(move sockets)
+        let state = std.sync.Mutex.new(library_snapshot(move games))
+        defer { let _ = state.into_inner() }
+        let writer = std.sync.Mutex.new(())
+        defer { let _ = writer.into_inner() }
+        let ws = ws_hub_new()
+        defer ws_hub_close(move ws)
+        run_server(admin, state, move uid, addr, port, transfers, writer, access, sockets, ws)?
         0
     }
 }
 
-priv fn serve(move cfg: Config, move games: Vec<Game>, move uid: str, addr: u32, transfers: std.sync.Mutex<Vec<Transfer>>)
-    needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Random, OpenSsl, http.Ticker, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, http.RouteConflict } {
-    let port = cfg.port
-    let state = std.sync.Mutex.new(library_snapshot(move games))
-    defer { let _ = state.into_inner() }
-    let access = std.sync.Mutex.new(accounts(cfg)?)
-    defer { let _ = access.into_inner() }
-    let writer = std.sync.Mutex.new(())
-    defer { let _ = writer.into_inner() }
-    run_server(cfg, state, move uid, addr, port, transfers, writer, access)?
-}
-
-priv fn run_server(cfg: Config, state: std.sync.Mutex<Library>, move uid: str, addr: u32, port: u16, transfers: std.sync.Mutex<Vec<Transfer>>, writer: std.sync.Mutex<()>, access: std.sync.Mutex<Accounts>)
-    needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Random, OpenSsl, http.Ticker, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, http.RouteConflict } {
+priv fn run_server(admin: std.sync.Mutex<Administration>, state: std.sync.Mutex<Library>, move uid: str, addr: u32, port: u16, transfers: std.sync.Mutex<Vec<Transfer>>, writer: std.sync.Mutex<()>, access: std.sync.Mutex<Accounts>, sockets: std.sync.Mutex<Vec<std.os.Fd>>, ws: WsHub)
+    needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Random, OpenSsl, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, http.RouteConflict } {
     let pool = http.WorkerPool.new(http.WorkerConfig { workers: 1, offload: http.OffloadOptions { max_in_flight: 8 } }) ?? fail std.sys.io(.Invalid, "scan worker")
     defer pool.release()
     let stop = std.sync.Channel.new<()>(1)
     defer stop.release()
-    provide { http.PipeLane.None, http.SseHub.None, ScanHandler(cfg, state, writer, access), Server(cfg, state, move uid, transfers, access) } {
+    provide { http.SseHub.Memory(http.SseHubConfig {}), Discover(addr, sockets, admin, ws, access), http.PipeLane.None, ScanHandler(admin, state, writer, access), Server(admin, state, move uid, transfers, access, ws) } {
         scope {
             let workers = fork { pool.run() }
             defer std.tasks.Task.join_ok(move workers)
             defer pool.close()
-            let timer = fork { scan_timer(cfg, state, writer, stop) }
+            let timer = fork { scan_timer(admin, state, writer, stop) }
             defer std.tasks.Task.join_ok(move timer)
+            let realtime = fork {
+                ws_realtime_run(ws, stop, REALTIME_HEARTBEAT_MS) { identity =>
+                    admin.with { a => access.with { accounts => stream_authorized(a.cfg, accounts, identity) } }
+                }
+            }
+            defer std.tasks.Task.join_ok(move realtime)
             defer stop.close()
             provide { http.WorkerLane.FromPool(pool) } {
-                http.serve_exchange(port, http.ServeOptions { addr, tick_ms: .Some(100) })?
+                http.serve_exchange(port, http.ServeOptions { addr, config: http.Config { max_body: UPLOAD_MAX_BODY_BYTES }, tick_ms: .Some(100) })?
             }
         }
     }
 }
 
-priv layer Server(cfg: Config, state: std.sync.Mutex<Library>, move uid: str, transfers: std.sync.Mutex<Vec<Transfer>>, accounts_state: std.sync.Mutex<Accounts>): http.Exchange needs { OpenSsl, std.sys.Fs, std.sys.Random, std.sys.Clock } {
+priv layer Server(admin: std.sync.Mutex<Administration>, state: std.sync.Mutex<Library>, move uid: str, transfers: std.sync.Mutex<Vec<Transfer>>, accounts_state: std.sync.Mutex<Accounts>, ws: WsHub): http.Exchange needs { http.SseHub, std.sys.Net, OpenSsl, std.sys.Fs, std.sys.Random, std.sys.Clock } {
 
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/health", 1)?
@@ -106,28 +101,86 @@ priv layer Server(cfg: Config, state: std.sync.Mutex<Library>, move uid: str, tr
         b.add(.Delete, "/api/user", 37)?
         b.add(.Get, "/api/settings/library/paths", 38)?
         b.add(.Post, "/api/library/organize/preview", 39)?
+        b.add(.Get, "/api/settings", 40)?
+        b.add(.Get, "/api/profile", 41)?
+        b.add(.Post, "/api/settings/shop", 42)?
+        b.add(.Post, "/api/settings/services", 43)?
+        b.add(.Post, "/api/settings/library/watcher", 44)?
+        b.add(.Post, "/api/settings/library/management", 45)?
+        b.add_with_plan(.Post, "/api/settings/library/paths", 46, .Worker {})?
+        b.add_with_plan(.Delete, "/api/settings/library/paths", 47, .Worker {})?
+        b.add(.Get, "/settings", 48)?
+        b.add(.Get, "/admin/settings", 49)?
+        b.add(.Get, "/profile", 50)?
+        b.add(.Get, "/admin/tasks", 51)?
+        b.add(.Get, "/admin/stats", 52)?
+        b.add(.Get, "/api/tasks", 53)?
+        b.add(.Post, "/api/tasks/scan", 54)?
+        b.add(.Post, "/api/tasks/{id}/cancel", 55)?
+        b.add(.Post, "/api/upload", 56)?
+        b.add_with_plan(.Post, "/api/library/organize/apply", 57, .Worker {})?
+        b.add(.Get, "/ws/realtime", 58)?
+        b.add(.Get, "/api/ws", 59)?
+        b.add_stream(.Get, "/api/settings/titledb/progress", 60)?
         b.add(.Get, "/*kind", 17)?
     }
 
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
-        state.with { mut library =>
-            accounts_state.with { mut a =>
-                if req.route_id == 17 && is_sphaira_request(client_headers(req)) {
-                    if !allowed(cfg, a, req, .Shop) { return .Reply(challenge()) }
-                    if cfg.tinfoil_only_mode { return .Reply(http.Response.empty(403)) }
-                    if !cfg.sphaira_enabled { return .Reply(disabled_client(.Sphaira)) }
-                    if native_target(library.catalog.files, req) is .Some(i) {
-                        return begin_transfer(transfers, meta.request_id, open_game(library.catalog.files[i], req))
-                    }
+        if req.route_id == 58 || req.route_id == 59 || req.route_id == 60 {
+            let (user, token) = admin.with { a =>
+                accounts_state.with { accounts =>
+                    let session = session_user(a.cfg, accounts, req)
+                    if session.is_some() { return (session, session_cookie(req)) }
+                    (request_user(a.cfg, accounts, req), "")
                 }
-                match req.route_id {
-                    13 | 23 | 24 => if allowed(cfg, a, req, .Shop) {
-                        begin_transfer(transfers, meta.request_id, open_download(library.catalog.files, req))
-                    } else { .Reply(challenge()) }
-                    _ => .Reply(respond(cfg, mut a, mut library, req, uid))
+            }
+            let .Some(u) = user else { return .Reply(challenge()) }
+            if !u.has_access(.Admin) || !same_origin(req) { return .Reply(http.Response.empty(403)) }
+            let snapshot = admin.with { a => task_snapshot(a.tasks) }
+            let identity = if token.is_empty() { "basic/${u.username}" } else { token }
+            if req.route_id == 60 {
+                let outcome = titledb_progress_sse_outcome(meta, req, snapshot)
+                if outcome is .Sse { .. } {
+                    admin.with { mut a => a.subscribers.push((meta.conn_id, identity)) }
+                }
+                return move outcome
+            }
+            return ws_realtime_outcome(ws, meta.request_id, req, snapshot, identity)
+        }
+        let reply: http.Outcome = admin.with { mut runtime =>
+            if req.route_id == 38 || (req.route_id >= 40 && req.route_id <= 45) || (req.route_id >= 53 && req.route_id <= 55) {
+                return .Reply(accounts_state.with { a => admin_request(mut runtime, a, req) })
+            }
+            let cfg: view Config = runtime.cfg
+            state.with { mut library =>
+                accounts_state.with { mut a =>
+                    if req.route_id == 17 && is_sphaira_request(client_headers(req)) {
+                        if require_access(cfg, a, req, .Shop) is .Some(denied) { return .Reply(move denied) }
+                        if cfg.tinfoil_only_mode { return .Reply(http.Response.empty(403)) }
+                        if !cfg.sphaira_enabled { return .Reply(disabled_client(.Sphaira)) }
+                        if native_target(library.catalog.files, req) is .Some(i) {
+                            return begin_transfer(transfers, meta.request_id, open_game(library.catalog.files[i], req))
+                        }
+                    }
+                    match req.route_id {
+                        13 | 23 | 24 => {
+                            if require_access(cfg, a, req, .Shop) is .Some(denied) { return .Reply(move denied) }
+                            begin_transfer(transfers, meta.request_id, open_download(library.catalog.files, req))
+                        }
+                        _ => .Reply(respond(cfg, mut a, mut library, req, uid))
+                    }
                 }
             }
         }
+        if (req.route_id == 33 || req.route_id == 34) && same_origin(req) {
+            let cookie = session_cookie(req)
+            if !cookie.starts_with("basic/") { ws_realtime_revoke_session(ws, cookie) }
+        }
+        move reply
+    }
+
+    fn on_upgrade(_meta: http.RequestMeta, flight: http.FlightId, move detached: http.DetachedConn) -> Option<http.DetachedConn> {
+        ws_realtime_on_upgrade(ws, flight, move detached)
     }
 
     fn pull(_meta: http.RequestMeta, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
@@ -135,6 +188,9 @@ priv layer Server(cfg: Config, state: std.sync.Mutex<Library>, move uid: str, tr
     }
 
     fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
+        if meta.route_id == 60 {
+            admin.with { mut a => a.subscribers = a.subscribers.filter { item => item.0 != meta.conn_id } }
+        }
         transfers.with { mut active => end_transfer(mut active, meta.request_id) }
     }
 }
@@ -153,32 +209,51 @@ priv fn respond(cfg: Config, mut a: Accounts, mut library: Library, req: http.Re
         1 => return json(health_json(.Some(library.catalog.len())))
         2 => return http.Response.ok("User-agent: *\nDisallow:\n")
         3 => return http.Response.no_content()
+        28 | 48 | 49 | 50 | 51 | 52 => {
+            let activity = req.route_id == 51 || req.route_id == 52
+            let identity = if activity { request_user(cfg, a, req) } else { session_user(cfg, a, req) }
+            let .Some(user) = identity else {
+                if activity && !(req.header("accept") ?? "").contains("text/html") { return challenge() }
+                let path = std.text.from_utf8_slice(req.path()) ?? "/admin"
+                return redirect("/login?next=${path.replace("/", "%2F")}")
+            }
+            let access = if req.route_id == 50 { Access.Backup } else { Access.Admin }
+            if !user.has_access(access) { return http.Response.empty(403) }
+            let html = match req.route_id {
+                28 => library_page()
+                50 => profile_page()
+                51 => tasks_page()
+                52 => stats_page()
+                _ => settings_page()
+            }
+            return http.Response.ok(move html).with_content_type("text/html; charset=utf-8").with_header("Cache-Control", "private, no-store")
+        }
         29 | 30 => return http.Response.ok(if a.bootstrap { bootstrap_page() } else { login_page() }).with_content_type("text/html; charset=utf-8")
         31 | 32 => return login(cfg, mut a, req)
         33 | 34 => return logout(mut a, req)
         35 => return signup(cfg, mut a, req)
-        36 | 37 | 38 => return admin_api(cfg, mut a, req)
+        36 | 37 => return admin_api(cfg, mut a, req)
         _ => ()
     }
-    if req.route_id == 39 {
-        if !allowed(cfg, a, req, .Admin) { return challenge() }
-        if !same_origin(req) { return http.Response.empty(403) }
-        return json("{\"success\":true,\"moves\":${std.json.encode(preview_moves(games))}}")
+    if req.route_id == 39 || req.route_id == 56 {
+        let .Some(user) = request_user(cfg, a, req) else { return challenge() }
+        if !user.has_access(.Admin) || !same_origin(req) { return http.Response.empty(403) }
+        if req.route_id == 56 { return upload_reply(cfg, req) }
+        return management_preview(cfg, games, req)
     }
     if req.route_id == 16 {
-        if !allowed(cfg, a, req, .Backup) { return challenge() }
+        if require_access(cfg, a, req, .Backup) is .Some(denied) { return denied }
         return json(saves_list_json())
     }
-    if !allowed(cfg, a, req, .Shop) {
+    if require_access(cfg, a, req, .Shop) is .Some(denied) {
         if (req.header("accept") ?? "").contains("text/html") { return redirect("/login") }
-        return challenge()
+        return denied
     }
     let query = std.text.from_utf8_slice(req.query()) ?? ""
     let arg = req.param(0) ?? ""
     match req.route_id {
         26 => json(setup_json(cfg))
         27 => http.Response.ok(setup_page()).with_content_type("text/html; charset=utf-8")
-        28 => if allowed(cfg, a, req, .Admin) { http.Response.ok(library_page()).with_content_type("text/html; charset=utf-8") } else { redirect("/login") }
         5 | 11 | 17 | 18 | 19 => shop_reply(cfg, games, req, query, mut library.sections)
         6 | 20 | 21 | 22 => json(cached_json(mut library.listing) { catalog_json(games) })
         7 => json(cached_json(mut library.titles) { titles_json(games) })

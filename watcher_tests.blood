@@ -1,0 +1,159 @@
+namespace ownfoil
+
+test "watcher_settings_parse_and_validate" {
+    let d = default_watcher_settings()
+    assert d.enabled
+    assert d.polling_interval == 60u64
+
+    assert parse_watcher_settings("")? == d
+    assert parse_watcher_settings("{}")? == d
+
+    let custom = parse_watcher_settings(r#"{"enabled":false,"polling_interval":15}"#)?
+    assert !custom.enabled
+    assert custom.polling_interval == 15u64
+
+    let bad_zero = try { parse_watcher_settings(r#"{"polling_interval":0}"#)? }
+    assert bad_zero.is_err()
+    let bad_type = try { parse_watcher_settings(r#"{"enabled":"yes"}"#)? }
+    assert bad_type.is_err()
+    let bad_json = try { parse_watcher_settings("[]")? }
+    assert bad_json.is_err()
+}
+
+test "watcher_snapshot_and_polling_in_memfs" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/lib")?
+        std.sys.Fs.write("/lib/Alpha [0100000000000000][v0].nsp", std.bytes.of_str("one"))?
+        std.sys.Fs.write("/lib/readme.txt", std.bytes.of_str("ignore"))?
+
+        // Under MemFs, native inotify is disabled and watcher falls back cleanly to polling.
+        let watcher = LibraryWatcher.open(["/lib", "/lib/", "/offline"])
+        defer watcher.close()
+        assert !watcher.is_native()
+        assert watcher.last_snapshot.file_count == 1u64
+        assert watcher.last_snapshot.available_roots == ["/lib"]
+        assert watcher.last_snapshot.missing_roots == ["/offline"]
+
+        // Unchanged poll reports no changes.
+        let calm = watcher.poll_changes()
+        assert !calm.changed
+
+        // Unsupported file addition does NOT change fingerprint.
+        std.sys.Fs.write("/lib/notes.md", std.bytes.of_str("still ignored"))?
+        assert !watcher.poll_changes().changed
+
+        // Adding a supported content file triggers poll change.
+        std.sys.Fs.write("/lib/Beta [0100000000002000][v0].nsz", std.bytes.of_str("two"))?
+        let added = watcher.poll_changes()
+        assert added.changed
+        assert added.need_rescan
+        assert added.snapshot.file_count == 2u64
+
+        // Previously missing root coming online triggers poll change even if empty.
+        std.sys.Fs.make_dir_all("/offline")?
+        let online = watcher.poll_changes()
+        assert online.changed
+        assert online.snapshot.available_roots.len() == 2u64
+        assert online.snapshot.missing_roots.is_empty()
+
+        // sync_roots returns false when normalized roots are identical, true when changed.
+        assert !watcher.sync_roots(["/lib/", "/offline"])
+        assert watcher.sync_roots(["/lib"])
+        assert watcher.roots == ["/lib"]
+    }
+}
+
+test "watcher_stability_checks_and_cancellation" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/lib")?
+        std.sys.Fs.write("/lib/Game [0100000000000000][v0].nsp", std.bytes.of_str("steady"))?
+        assert wait_for_stable_roots(["/lib"], 10u64, 3u64)
+    }
+
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/lib")?
+        let stop = std.sync.Channel.new<()>(1u64)
+        defer stop.release()
+        stop.close()
+        // Closed stop channel cancels immediately and returns false.
+        assert !wait_for_stable_roots_cancellable(["/lib"], 5_000u64, 12u64, stop)
+    }
+}
+
+test "watcher_native_inotify_detects_events_and_subdirs" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("ownfoil-watch-native-")?
+        defer { std.r#test.TempDir.close(move dir) ?? () }
+        let root = dir.path()
+
+        let watcher = LibraryWatcher.open([root.clone()])
+        defer watcher.close()
+        if !watcher.is_native() {
+            // Non-Linux host fallback: verify polling still works on real TempDir.
+            std.sys.Fs.write(std.path.join(root, "Game [0100000000000000][v0].nsp"), std.bytes.of_str("a"))?
+            assert watcher.poll_changes().changed
+            return
+        }
+
+        // 1. Non-content file does not mark library changed.
+        std.sys.Fs.write(std.path.join(root, "ignore.txt"), std.bytes.of_str("txt"))?
+        let ignored = watcher.poll_events(100i32)
+        assert !ignored.changed
+
+        // 2. Creating a supported content file fires an immediate native event.
+        let f1 = std.path.join(root, "Alpha [0100000000000000][v0].nsp")
+        std.sys.Fs.write(f1, std.bytes.of_str("alpha"))?
+        let created = watcher.poll_events(500i32)
+        assert created.changed
+        assert !created.events.is_empty()
+        assert !watch_outcome_only_removals(created)
+
+        // 3. Creating a new nested subdirectory registers a watch dynamically and flags rescan.
+        let sub = std.path.join(root, "Nested")
+        std.sys.Fs.make_dir_all(sub)?
+        let dir_ev = watcher.poll_events(500i32)
+        assert dir_ev.changed
+        assert dir_ev.need_rescan
+
+        // 4. Adding a file inside the newly created subdirectory triggers a native event.
+        let f2 = std.path.join(sub, "Beta [0100000000002000][v0].nsz")
+        std.sys.Fs.write(f2, std.bytes.of_str("beta"))?
+        let nested_ev = watcher.poll_events(500i32)
+        assert nested_ev.changed
+        assert !nested_ev.events.is_empty()
+
+        // 5. Renaming a content file fires a move event.
+        let f1_renamed = std.path.join(root, "AlphaRenamed [0100000000000000][v0].nsp")
+        std.sys.Fs.rename(f1, f1_renamed)?
+        let moved = watcher.poll_events(500i32)
+        assert moved.changed
+        assert !moved.events.is_empty()
+
+        // 6. Removing a file reports a pure removal outcome.
+        std.sys.Fs.remove(f1_renamed)?
+        let removed = watcher.poll_events(500i32)
+        assert removed.changed
+        assert watch_outcome_only_removals(removed)
+    }
+}
+
+test "watcher_open_empty_then_sync_roots_matches_scan_timer_lifecycle" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("ownfoil-watch-sync-")?
+        defer { std.r#test.TempDir.close(move dir) ?? () }
+        let root = dir.path()
+
+        let watcher = LibraryWatcher.open([])
+        defer watcher.close()
+        assert watcher.sync_roots([root.clone()])
+        assert !watcher.sync_roots([root.clone()])
+        if watcher.is_native() {
+            std.sys.Fs.write(std.path.join(root, "Synced [0100000000000000][v0].nsp"), std.bytes.of_str("ok"))?
+            let ev = watcher.poll_events(500i32)
+            assert ev.changed
+        } else {
+            std.sys.Fs.write(std.path.join(root, "Synced [0100000000000000][v0].nsp"), std.bytes.of_str("ok"))?
+            assert watcher.poll_changes().changed
+        }
+    }
+}

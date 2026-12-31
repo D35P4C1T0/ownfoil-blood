@@ -14,7 +14,7 @@ priv fn setup_page() -> str {
   <main class="shell">
     <header class="header">
       <div><h1>Client setup</h1><p>Connection details for supported clients.</p></div>
-      <nav class="nav" aria-label="Main navigation"><a href="/admin">Library</a><a href="/setup" aria-current="page">Setup</a><label class="sr-only" for="theme">Color theme</label><select id="theme" class="theme" data-theme-picker><option value="dark">Dark</option><option value="light">Light</option><option value="ownfoil">Ownfoil</option></select></nav>
+      <!--nav-->
     </header>
     <section class="panel">
       <div role="group" aria-label="Connection location"><button id="local" aria-pressed="true">Local network</button><button id="remote" aria-pressed="false">Remote access</button></div><p id="connection-note"></p><p>Use these addresses in your client. Add <code>/base</code>, <code>/update</code>, <code>/dlc</code>, or <code>/multi</code> to filter content.</p>
@@ -62,7 +62,7 @@ priv fn setup_page() -> str {
   </script>
 </body>
 </html>
-"###.replace("<!--theme-->", theme())
+"###.replace("<!--theme-->", browser_theme()).replace("<!--nav-->", browser_nav("setup"))
 }
 
 priv fn theme() -> str {

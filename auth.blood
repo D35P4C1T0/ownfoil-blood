@@ -11,6 +11,12 @@ namespace ownfoil
 priv const MAX_AUTH_HEADER_BYTES: u64 = 8192
 priv const MAX_SCRYPT_HASH_BYTES: u64 = 1024
 priv const MAX_SCRYPT_OUT_LEN: u64 = 64
+priv const MAX_SCRYPT_SALT_BYTES: u64 = 128
+priv const MAX_SCRYPT_LOG_N: u8 = 18
+priv const MAX_SCRYPT_R: u64 = 64
+priv const MAX_SCRYPT_P: u64 = 16
+priv const MAX_SCRYPT_COST: u64 = 16_777_216
+priv const SCRYPT_MAX_MEM: u64 = 134_220_800
 
 /// Resource access class corresponding to upstream `http::auth::Access`.
 @derive(Copy, Eq, Show)
@@ -325,9 +331,9 @@ pub fn parse_auth_toml(path: str, raw: str) -> Vec<AuthUser> fails { std.sys.IoE
     let cur_user: Option<str> = .None
     let cur_pass: Option<str> = .None
     let cur_hash: Option<str> = .None
-    let cur_admin: bool = true
-    let cur_shop: bool = true
-    let cur_backup: bool = true
+    let cur_admin: Option<bool> = .None
+    let cur_shop: Option<bool> = .None
+    let cur_backup: Option<bool> = .None
 
     let raw_users: Vec<AuthUser> = []
 
@@ -346,9 +352,9 @@ pub fn parse_auth_toml(path: str, raw: str) -> Vec<AuthUser> fails { std.sys.IoE
                         cur_user,
                         cur_pass,
                         cur_hash,
-                        cur_admin,
-                        cur_shop,
-                        cur_backup,
+                        cur_admin ?? true,
+                        cur_shop ?? true,
+                        cur_backup ?? true,
                         true,
                     )?
                     if built is .Some(u) {
@@ -359,9 +365,9 @@ pub fn parse_auth_toml(path: str, raw: str) -> Vec<AuthUser> fails { std.sys.IoE
                 cur_user = .None
                 cur_pass = .None
                 cur_hash = .None
-                cur_admin = true
-                cur_shop = true
-                cur_backup = true
+                cur_admin = .None
+                cur_shop = .None
+                cur_backup = .None
                 i += 1
                 continue
             }
@@ -433,9 +439,24 @@ pub fn parse_auth_toml(path: str, raw: str) -> Vec<AuthUser> fails { std.sys.IoE
                     }
                     cur_hash = .Some(expect_toml_str(path, val)?)
                 }
-                "admin_access" => cur_admin = expect_toml_bool(path, val)?
-                "shop_access" => cur_shop = expect_toml_bool(path, val)?
-                "backup_access" => cur_backup = expect_toml_bool(path, val)?
+                "admin_access" => {
+                    if cur_admin.is_some() {
+                        fail std.sys.IoError { kind: .Invalid, path: path.clone() }
+                    }
+                    cur_admin = .Some(expect_toml_bool(path, val)?)
+                }
+                "shop_access" => {
+                    if cur_shop.is_some() {
+                        fail std.sys.IoError { kind: .Invalid, path: path.clone() }
+                    }
+                    cur_shop = .Some(expect_toml_bool(path, val)?)
+                }
+                "backup_access" => {
+                    if cur_backup.is_some() {
+                        fail std.sys.IoError { kind: .Invalid, path: path.clone() }
+                    }
+                    cur_backup = .Some(expect_toml_bool(path, val)?)
+                }
                 _ => fail std.sys.IoError { kind: .Invalid, path: path.clone() }
             }
         }
@@ -447,9 +468,9 @@ pub fn parse_auth_toml(path: str, raw: str) -> Vec<AuthUser> fails { std.sys.IoE
             cur_user,
             cur_pass,
             cur_hash,
-            cur_admin,
-            cur_shop,
-            cur_backup,
+            cur_admin ?? true,
+            cur_shop ?? true,
+            cur_backup ?? true,
             true,
         )?
         if built is .Some(u) {
@@ -568,11 +589,28 @@ priv fn upsert_user(mut users: Vec<AuthUser>, move user: AuthUser) {
     users.push(move user)
 }
 
-priv fn has_any_admin(users: Vec<AuthUser>) -> bool {
-    for u in users {
-        if u.admin_access && u.is_valid() {
-            return true
+priv fn is_last_user_index(users: Vec<AuthUser>, idx: u64) -> bool {
+    let name = users[idx].username
+    let j = idx + 1
+    while j < users.len() {
+        if users[j].username == name {
+            return false
         }
+        j += 1
+    }
+    true
+}
+
+priv fn has_any_admin(users: Vec<AuthUser>) -> bool {
+    let i: u64 = 0
+    while i < users.len() {
+        if is_last_user_index(users, i) {
+            let u = users[i]
+            if u.admin_access && u.is_valid() {
+                return true
+            }
+        }
+        i += 1
     }
     false
 }
@@ -588,14 +626,26 @@ priv fn find_last_user(users: Vec<AuthUser>, username: str) -> Option<AuthUser> 
     .None
 }
 
+priv fn has_ctrl_char(s: str) -> bool {
+    for c in s.chars() {
+        let u: u32 = c
+        if u < 32u32 || (u >= 127u32 && u <= 159u32) {
+            return true
+        }
+    }
+    false
+}
+
 priv fn is_valid_username(username: str) -> bool {
     if username.is_empty() || username.len() > MAX_AUTH_HEADER_BYTES {
         return false
     }
+    if has_ctrl_char(username) {
+        return false
+    }
     let i: u64 = 0
     while i < username.len() {
-        let b = username.byte(i)
-        if b == ':' || b == 0 || b == '\r' || b == '\n' {
+        if username.byte(i) == ':' {
             return false
         }
         i += 1
@@ -655,6 +705,15 @@ priv struct ParsedPhcScrypt {
     expected: Vec<u8>
 }
 
+priv fn scrypt_params_within_budget(log_n: u8, r: u64, p: u64) -> bool {
+    if log_n < 1 || log_n > MAX_SCRYPT_LOG_N || r < 1 || r > MAX_SCRYPT_R || p < 1 || p > MAX_SCRYPT_P {
+        return false
+    }
+    let one: u64 = 1
+    let n: u64 = one << log_n.to_u64()
+    n * r * p <= MAX_SCRYPT_COST
+}
+
 priv fn parse_phc_scrypt(encoded: str) -> Option<ParsedPhcScrypt> {
     if !encoded.starts_with("$$scrypt$$") {
         return .None
@@ -708,9 +767,12 @@ priv fn parse_phc_scrypt(encoded: str) -> Option<ParsedPhcScrypt> {
     let .Some(ln) = ln_opt else { return .None }
     let .Some(r) = r_opt else { return .None }
     let .Some(p) = p_opt else { return .None }
+    if !scrypt_params_within_budget(ln, r.to_u64(), p.to_u64()) {
+        return .None
+    }
     let params = try {
         // Rust scrypt 0.11 defaults require 128 MiB plus 3072 bytes of working space.
-        std.crypto.ScryptParams.new(ln, r, p, 134220800)?
+        std.crypto.ScryptParams.new(ln, r, p, SCRYPT_MAX_MEM)?
     } catch {
         std.crypto.ScryptError.InvalidLogN
         | std.crypto.ScryptError.InvalidBlockSize
@@ -724,6 +786,9 @@ priv fn parse_phc_scrypt(encoded: str) -> Option<ParsedPhcScrypt> {
         std.enc.base64_decode_vec_with(salt_raw.view_of(), std.enc.Base64.StandardNoPad, std.enc.Base64Mode.Strict)?
     } catch {
         std.Malformed { .. } => return .None
+    }
+    if salt.is_empty() || salt.len() > MAX_SCRYPT_SALT_BYTES {
+        return .None
     }
     let hash_raw = std.bytes.of_str(parts[4])
     let expected = try {
@@ -770,7 +835,7 @@ priv fn parse_werkzeug_scrypt(encoded: str) -> Option<ParsedWerkzeugScrypt> {
     let method = parts[0].clone()
     let salt = parts[1].clone()
     let expected_hex = parts[2].clone()
-    if salt.is_empty() || expected_hex.is_empty() || (expected_hex.len() % 2) != 0 {
+    if salt.is_empty() || salt.len() > MAX_SCRYPT_SALT_BYTES || expected_hex.is_empty() || (expected_hex.len() % 2) != 0 {
         return .None
     }
     let out_len = expected_hex.len() / 2
@@ -791,8 +856,11 @@ priv fn parse_werkzeug_scrypt(encoded: str) -> Option<ParsedWerkzeugScrypt> {
         return .None
     }
     let log_n = ilog2_pow2(n)
+    if !scrypt_params_within_budget(log_n, r, p) {
+        return .None
+    }
     let params = try {
-        std.crypto.ScryptParams.new(log_n, r.to_u32(), p.to_u32())?
+        std.crypto.ScryptParams.new(log_n, r.to_u32(), p.to_u32(), SCRYPT_MAX_MEM)?
     } catch {
         std.crypto.ScryptError.InvalidLogN
         | std.crypto.ScryptError.InvalidBlockSize

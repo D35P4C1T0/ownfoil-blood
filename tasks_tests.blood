@@ -1,0 +1,29 @@
+namespace ownfoil
+
+test "interrupted scans are retained and pending jobs stay queued" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/jobs")?
+        let log = TaskLog { next_id: 3, tasks: [ScanJob { id: 1, status: "running" }, ScanJob { id: 2 }] }
+        save_tasks("/jobs", log)?
+        let restored = load_tasks("/jobs")?
+        assert restored.next_id == 3
+        assert restored.tasks[0].status == "interrupted"
+        assert restored.tasks[1].status == "queued"
+        assert load_tasks("/jobs")?.tasks[0].status == "interrupted"
+    }
+}
+
+test "malformed job history fails before rewriting any row" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/jobs")?
+        for bad in [
+            TaskLog { next_id: 1, tasks: [ScanJob { id: 1 }] }
+            TaskLog { next_id: 2, tasks: [ScanJob { id: 1, status: "unknown" }] }
+            TaskLog { next_id: 2, tasks: [ScanJob { id: 1, status: "running" }, ScanJob { id: 1 }] }
+        ] {
+            save_tasks("/jobs", bad)?
+            assert (try load_tasks("/jobs")).is_err()
+            assert read_state("/jobs/blood-tasks.json")? == std.json.encode(bad)
+        }
+    }
+}

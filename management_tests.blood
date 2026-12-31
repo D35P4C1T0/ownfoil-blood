@@ -1,0 +1,300 @@
+namespace ownfoil
+
+priv fn mgmt_test_req(raw: str) -> http.Request {
+    let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    rx.push_str(raw)
+    let scan_off: u64 = 0u64
+    match http.next_request(rx.view_of(), mut scan_off, 65_536u64) {
+        .Whole { req: wire } => http.Request.from_wire(wire, move rx)
+        _ => {
+            assert false
+            let empty_rx: std.bytes.Bytes = std.bytes.Bytes.new()
+            let empty_span = std.bytes.Span { off: 0u32, len: 0u32 }
+            let head = http.RequestHead {
+                method: .Post
+                target: empty_span
+                path_len: 0u32
+                minor: 1u8
+                headers: empty_span
+                header_count: 0u32
+                content_length: 0u64
+                chunked: false
+                keep_alive: false
+            }
+            http.Request.from_wire(http.WireRequest { head, body: empty_span }, move empty_rx)
+        }
+    }
+}
+
+priv fn mgmt_post_preview(body: str, extra_headers: str = "") -> http.Request {
+    let raw = "POST /api/library/organize/preview HTTP/1.1\r\nHost: 127.0.0.1:8465\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n${extra_headers}\r\n${body}"
+    mgmt_test_req(raw)
+}
+
+priv fn mgmt_body_str(res: http.Response) -> str {
+    std.text.from_utf8_slice(res.body.as_bytes()) ?? ""
+}
+
+@derive(std.Json)
+priv struct PreviewReply {
+    priv success: bool
+    priv moves: Vec<MovePreview>
+}
+
+test "management_settings_defaults_merge_and_validation" {
+    let d = default_management_settings()
+    assert !d.compression.enabled
+    assert d.compression.level == 18
+    assert d.compression.mode == "auto"
+    assert d.compression.block_size_exponent == 20u64
+    assert d.verification.enabled
+    assert d.verification.depth == "hash"
+    assert !d.delete_older_updates
+    assert !d.deduplication.prefer_multicontent
+    assert !d.organizer.enabled
+    assert !d.organizer.remove_empty_folders
+    assert !d.organizer.windows_compatible
+    assert d.organizer.templates.base == "{titleName}/{titleName} [{appId}][v{appVersion}]"
+    assert d.organizer.templates.dlc == "{titleName}/{appName} [{appId}][v{appVersion}]"
+    assert d.organizer.templates.multi == "{titleName}/{titleName} [{titleId}]"
+
+    // Empty and "{}" produce exact defaults.
+    assert parse_management_settings("")? == d
+    assert parse_management_settings("{}")? == d
+
+    // Partial merge preserves unspecified defaults and migrates legacy compress_files.
+    let partial = parse_management_settings(r#"{"compress_files":true,"delete_older_updates":true,"organizer":{"windows_compatible":true,"templates":{"base":"Custom/{titleId}"}}}"#)?
+    assert partial.compression.enabled
+    assert partial.compression.level == 18
+    assert partial.delete_older_updates
+    assert partial.organizer.windows_compatible
+    assert !partial.organizer.enabled
+    assert partial.organizer.templates.base == "Custom/{titleId}"
+    assert partial.organizer.templates.update == d.organizer.templates.update
+
+    // Invalid ranges and wrong types must fail.
+    let bad_inputs: Vec<str> = [
+        r#"{"compression":{"level":0}}"#,
+        r#"{"compression":{"level":23}}"#,
+        r#"{"compression":{"block_size_exponent":13}}"#,
+        r#"{"compression":{"mode":"invalid"}}"#,
+        r#"{"verification":{"depth":"crc"}}"#,
+        r#"{"delete_older_updates":"yes"}"#,
+        r#"{"deduplication":{"prefer_multicontent":"bogus"}}"#,
+        r#"{"organizer":{"templates":"bad"}}"#,
+        r#"[]"#,
+        r#"{bad"#,
+    ]
+    for raw in bad_inputs {
+        let r = try { parse_management_settings(raw)? }
+        assert r.is_err()
+    }
+}
+
+test "management_preview_uses_cfg_management_json_and_fs_collisions" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/lib/inbox")?
+        std.sys.Fs.make_dir_all("/lib/Games")?
+        std.sys.Fs.write("/lib/inbox/Zelda [0100000000000000][v0].nsp", std.bytes.of_str("a"))?
+        std.sys.Fs.write("/lib/Games/0100000000000000.nsp", std.bytes.of_str("occupied"))?
+
+        let cfg = Config {
+            roots: ["/lib"]
+            management_json: r#"{"organizer":{"templates":{"base":"Games/{titleId}"}}}"#
+        }
+        let games: Vec<Game> = [
+            Game {
+                id: 1u64
+                root: "/lib"
+                relative_path: "inbox/Zelda [0100000000000000][v0].nsp"
+                name: "Zelda [0100000000000000][v0].nsp"
+                size: 1u64
+                title_id: Option.Some("0100000000000000")
+                version: Option.Some(0u64)
+                kind: "base"
+            },
+        ]
+
+        let res = management_preview(cfg, games, mgmt_post_preview("{}"))
+        assert res.status == 200u16
+        let decoded = std.json.decode<PreviewReply>(mgmt_body_str(res))?
+        assert decoded.success
+        assert decoded.moves.len() == 1u64
+        assert decoded.moves[0].source == "inbox/Zelda [0100000000000000][v0].nsp"
+        assert decoded.moves[0].destination == "Games/0100000000000000(2).nsp"
+
+        // Empty body (no JSON payload) also succeeds.
+        let empty_res = management_preview(cfg, games, mgmt_post_preview(""))
+        assert empty_res.status == 200u16
+        let empty_decoded = std.json.decode<PreviewReply>(mgmt_body_str(empty_res))?
+        assert empty_decoded.moves == decoded.moves
+    }
+}
+
+test "management_preview_supports_request_override_and_rejects_invalid_requests" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/lib/inbox")?
+        std.sys.Fs.write("/lib/inbox/A:B [0100000000000800][v131072].nsz", std.bytes.of_str("u"))?
+        let cfg = Config { roots: ["/lib"] }
+        let games = scan(["/lib"])?
+
+        // Direct management patch in POST body overrides templates & windows_compatible.
+        let body = r#"{"organizer":{"windows_compatible":true,"templates":{"update":"Upd/{titleName}/p{patchLevel}"}}}"#
+        let res = management_preview(cfg, games, mgmt_post_preview(body))
+        assert res.status == 200u16
+        let decoded = std.json.decode<PreviewReply>(mgmt_body_str(res))?
+        assert decoded.success
+        assert decoded.moves.len() == 1u64
+        assert decoded.moves[0].destination == "Upd/A_B/p2.nsz"
+
+        // Nested {"management": {...}} wrapper also works.
+        let wrapped = r#"{"management":{"organizer":{"templates":{"update":"Wrapped/{appId}"}}}}"#
+        let res2 = management_preview(cfg, games, mgmt_post_preview(wrapped))
+        assert res2.status == 200u16
+        let decoded2 = std.json.decode<PreviewReply>(mgmt_body_str(res2))?
+        assert decoded2.moves[0].destination == "Wrapped/0100000000000800.nsz"
+
+        // Cross-origin request rejected with 403.
+        let csrf = management_preview(
+            cfg,
+            games,
+            mgmt_post_preview("{}", "Origin: https://evil.example\r\n"),
+        )
+        assert csrf.status == 403u16
+
+        // Malformed JSON, non-object JSON, and invalid settings return 400.
+        assert management_preview(cfg, games, mgmt_post_preview("{bad")).status == 400u16
+        assert management_preview(cfg, games, mgmt_post_preview("[]")).status == 400u16
+        assert management_preview(cfg, games, mgmt_post_preview(r#"{"compression":{"level":99}}"#)).status == 400u16
+
+        // Corrupted server cfg.management_json fails closed with 500.
+        let bad_cfg = Config { roots: ["/lib"], management_json: "{corrupt" }
+        assert management_preview(bad_cfg, games, mgmt_post_preview("{}")).status == 500u16
+    }
+}
+
+test "management_outdated_update_cleanup_enforces_all_safety_invariants" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("ownfoil-mgmt-cleanup-")?
+        defer { std.r#test.TempDir.close(move dir) ?? () }
+        let root_a = std.path.join(dir.path(), "root_a")
+        let root_b = std.path.join(dir.path(), "root_b")
+        std.sys.Fs.make_dir_all(root_a)?
+        std.sys.Fs.make_dir_all(root_b)?
+
+        // Root A: v1 old, v2 new, v2 copy (both v2 must stay), v1 bundle (multicontent excluded),
+        // base v0 & v65536 (bases never deleted), dlc v0 & v65536 (DLC never deleted),
+        // plus another title whose only newer update lives in Root B (must NOT delete Root A's v1).
+        let old_a = std.path.join(root_a, "Old [0100000000000800][v65536].nsp")
+        let new_a = std.path.join(root_a, "New [0100000000000800][v131072].nsp")
+        let copy_a = std.path.join(root_a, "Copy [0100000000000800][v131072].nsz")
+        let bundle_a = std.path.join(root_a, "Bundle [0100000000000800][v65536].nsp")
+        let base_v0 = std.path.join(root_a, "Base0 [0100000000000000][v0].nsp")
+        let base_v1 = std.path.join(root_a, "Base1 [0100000000000000][v65536].nsp")
+        let dlc_v0 = std.path.join(root_a, "Dlc0 [0100000000001001][v0].nsp")
+        let dlc_v1 = std.path.join(root_a, "Dlc1 [0100000000001001][v65536].nsp")
+        let cross_old = std.path.join(root_a, "CrossOld [0100000000002800][v65536].nsp")
+        let cross_new = std.path.join(root_b, "CrossNew [0100000000002800][v131072].nsp")
+        let corrupt_old = std.path.join(root_a, "GoodOld [0100000000003800][v65536].nsp")
+        let corrupt_new = std.path.join(root_a, "BadNew [0100000000003800][v131072].nsp")
+
+        for p in [
+            old_a.clone(), new_a.clone(), copy_a.clone(), bundle_a.clone(),
+            base_v0.clone(), base_v1.clone(), dlc_v0.clone(), dlc_v1.clone(),
+            cross_old.clone(), cross_new.clone(), corrupt_old.clone(), corrupt_new.clone(),
+        ] {
+            std.sys.Fs.write(p, std.bytes.of_str("dummy"))?
+        }
+
+        let games = scan([root_a.clone(), root_b.clone()])?
+        let bundle_id: u64 = 0u64
+        let corrupt_new_id: u64 = 0u64
+        for g in games {
+            if g.name == "Bundle [0100000000000800][v65536].nsp" {
+                bundle_id = g.id
+            }
+            if g.name == "BadNew [0100000000003800][v131072].nsp" {
+                corrupt_new_id = g.id
+            }
+        }
+        assert bundle_id != 0u64
+        assert corrupt_new_id != 0u64
+
+        let exclusions = cleanup_no_exclusions()
+        let _ = exclusions.multicontent_ids.insert(bundle_id)
+        let _ = exclusions.corrupt_ids.insert(corrupt_new_id)
+
+        // Opt-in disabled: zero deletions.
+        let disabled = default_management_settings()
+        assert plan_outdated_updates_with_exclusions(games, disabled, exclusions).is_empty()
+        let noop = cleanup_outdated_updates_with_exclusions(games, disabled, exclusions)?
+        assert noop.deleted.is_empty()
+        assert std.sys.Fs.exists(old_a)?
+
+        // Opt-in enabled: ONLY old_a is deleted; every other file is preserved.
+        let enabled = default_management_settings()
+        enabled.delete_older_updates = true
+        let report = cleanup_outdated_updates_with_exclusions(games, enabled, exclusions)?
+        assert report.deleted.len() == 1u64
+        assert report.deleted[0].relative_path == "Old [0100000000000800][v65536].nsp"
+        assert !std.sys.Fs.exists(old_a)?
+        for keep in [new_a, copy_a, bundle_a, base_v0, base_v1, dlc_v0, dlc_v1, cross_old, cross_new, corrupt_old, corrupt_new] {
+            assert std.sys.Fs.exists(keep)?
+        }
+    }
+}
+
+test "management_apply_config_management_organizes_and_cleans_up" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("ownfoil-mgmt-apply-")?
+        defer { std.r#test.TempDir.close(move dir) ?? () }
+        let root = dir.path()
+        std.sys.Fs.make_dir_all(std.path.join(root, "unsorted"))?
+        std.sys.Fs.write(std.path.join(root, "unsorted/Game [0100000000000800][v65536].nsp"), std.bytes.of_str("v1"))?
+        std.sys.Fs.write(std.path.join(root, "unsorted/Game [0100000000000800][v131072].nsp"), std.bytes.of_str("v2"))?
+
+        let cfg = Config {
+            roots: [root.clone()]
+            management_json: r#"{"delete_older_updates":true,"organizer":{"enabled":true,"remove_empty_folders":true}}"#
+        }
+        let games = scan(cfg.roots)?
+        let report = apply_config_management(cfg, games)?
+        assert report.organized
+        assert report.moves.len() == 2u64
+        assert report.deleted_updates.len() == 1u64
+        assert report.deleted_updates[0].version == 65_536u64
+        assert !std.sys.Fs.exists(std.path.join(root, "unsorted"))?
+        assert !std.sys.Fs.exists(std.path.join(root, "Game/Game [0100000000000800][v65536].nsp"))?
+        assert std.sys.Fs.exists(std.path.join(root, "Game/Game [0100000000000800][v131072].nsp"))?
+    }
+}
+
+test "management_outdated_update_cleanup_preserves_hardlinks_and_missing_replacements" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("ownfoil-mgmt-hardlink-")?
+        defer { std.r#test.TempDir.close(move dir) ?? () }
+        let root = dir.path()
+
+        let old_hl = std.path.join(root, "Hard [0100000000000800][v65536].nsp")
+        let new_hl = std.path.join(root, "Hard [0100000000000800][v131072].nsp")
+        std.sys.Fs.write(old_hl, std.bytes.of_str("shared-inode"))?
+        std.sys.Fs.link_os(std.path.OsPath.from_str(old_hl), std.path.OsPath.from_str(new_hl))?
+
+        let old_missing_rep = std.path.join(root, "Safe [0100000000005800][v65536].nsp")
+        let ghost_new = std.path.join(root, "Ghost [0100000000005800][v131072].nsp")
+        std.sys.Fs.write(old_missing_rep, std.bytes.of_str("keep-me"))?
+        std.sys.Fs.write(ghost_new, std.bytes.of_str("temporary"))?
+
+        let games = scan([root.clone()])?
+        // Delete ghost_new after scan to simulate stale catalog entry before cleanup runs.
+        std.sys.Fs.remove(ghost_new)?
+
+        let enabled = default_management_settings()
+        enabled.delete_older_updates = true
+        let report = cleanup_outdated_updates(games, enabled)?
+        assert report.deleted.is_empty()
+        assert std.sys.Fs.exists(old_hl)?
+        assert std.sys.Fs.exists(new_hl)?
+        assert std.sys.Fs.exists(old_missing_rep)?
+    }
+}

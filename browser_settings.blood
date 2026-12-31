@@ -1,0 +1,484 @@
+namespace ownfoil
+
+// Cohesive browser Settings page using Milestone 3 settings, library, and user APIs.
+priv fn settings_page() -> str {
+    let content = r###"<div id="status" class="toast" role="status" aria-live="polite" hidden></div>
+<div id="load-error" class="notice error" role="alert" hidden></div>
+
+<section>
+  <h2>Shop</h2>
+  <form id="shop">
+    <div class="row">
+      <fieldset><label for="setting-shop_name">Shop name</label><input id="setting-shop_name" name="name" placeholder="Ownfoil"></fieldset>
+      <fieldset><label for="setting-host">Remote host</label><input id="setting-host" name="host" placeholder="shop.example.com"></fieldset>
+      <fieldset><label for="setting-motd">MOTD</label><input id="setting-motd" name="motd" placeholder="Welcome message"></fieldset>
+    </div>
+    <div class="checks">
+      <label class="check"><input type="checkbox" id="setting-public" name="public">Public shop (no credentials required for shop access)</label>
+    </div>
+    <div id="client-summary" class="kv-list" hidden></div>
+    <div class="actions"><button type="submit">Save shop settings</button></div>
+  </form>
+</section>
+
+<section>
+  <h2>Local discovery</h2>
+  <form id="services">
+    <label class="check"><input type="checkbox" id="setting-discovery" name="discovery">Allow Sphaira to discover this server on the local network</label>
+    <div class="actions"><button type="submit">Save discovery settings</button></div>
+  </form>
+</section>
+
+<section>
+  <h2>Libraries</h2>
+  <div class="table-wrap">
+    <table>
+      <thead><tr><th>Path</th><th><span class="sr-only">Actions</span></th></tr></thead>
+      <tbody id="paths"><tr><td colspan="2" class="muted">Loading library paths…</td></tr></tbody>
+    </table>
+  </div>
+  <form id="path-add" class="row">
+    <fieldset><label for="setting-path">Add directory</label><input id="setting-path" name="path" placeholder="/path/to/library" required></fieldset>
+    <button type="submit">Add library</button>
+  </form>
+  <div class="actions">
+    <button type="button" id="scan">Scan all now</button>
+
+  </div>
+</section>
+
+<section>
+  <h2>Organization</h2>
+  <p>Preview file moves before you apply saved settings. Saving alone leaves files in place.</p>
+  <form id="organization">
+    <div class="checks">
+      <label class="check"><input type="checkbox" name="enabled">Organize files</label>
+      <label class="check"><input type="checkbox" name="windows_compatible">Use Windows-compatible names</label>
+      <label class="check"><input type="checkbox" name="remove_empty_folders">Remove empty folders</label>
+      <label class="check"><input type="checkbox" name="delete_older_updates">Delete older updates on apply</label>
+    </div>
+    <div class="row">
+      <fieldset><label for="base-template">Base game template</label><input id="base-template" name="base" required></fieldset>
+      <fieldset><label for="update-template">Update template</label><input id="update-template" name="update" required></fieldset>
+      <fieldset><label for="dlc-template">DLC template</label><input id="dlc-template" name="dlc" required></fieldset>
+      <fieldset><label for="multi-template">Multi-content template</label><input id="multi-template" name="multi" required></fieldset>
+    </div>
+    <div class="actions">
+      <button type="button" id="preview" class="secondary">Preview moves</button>
+      <button type="submit">Save organization settings</button>
+      <button type="button" id="apply" class="secondary" disabled>Apply saved settings</button>
+    </div>
+  </form>
+  <pre id="preview-output"></pre>
+</section>
+
+<section>
+  <h2>Keys file</h2>
+  <p id="key-state"></p>
+  <form id="key-upload" enctype="multipart/form-data">
+    <label for="keys">Choose a .txt or .keys file up to 1 MiB</label>
+    <input required type="file" id="keys" name="file" accept=".txt,.keys">
+    <button type="submit">Upload keys</button>
+  </form>
+</section>
+
+<section>
+  <h2>File watcher</h2>
+  <form id="watcher">
+    <label class="check"><input type="checkbox" id="setting-watcher_enabled" name="enabled">Enable file watcher</label>
+    <fieldset><label for="setting-polling_interval">Polling interval (seconds)</label><input id="setting-polling_interval" name="polling_interval" type="number" min="1" step="1" value="60" required></fieldset>
+    <div class="actions"><button type="submit">Save watcher</button></div>
+  </form>
+</section>
+
+<section>
+  <h2>Users</h2>
+  <div class="table-wrap">
+    <table>
+      <thead><tr><th>User</th><th>Admin</th><th>Shop</th><th>Backup</th><th><span class="sr-only">Actions</span></th></tr></thead>
+      <tbody id="users"><tr><td colspan="5" class="muted">Loading users…</td></tr></tbody>
+    </table>
+  </div>
+  <form id="user-add">
+    <div class="row">
+      <fieldset><label for="setting-user">Username</label><input id="setting-user" name="user" autocomplete="username" required></fieldset>
+      <fieldset><label for="setting-password">Password</label><input id="setting-password" name="password" type="password" autocomplete="new-password" required></fieldset>
+    </div>
+    <div class="checks">
+      <label class="check"><input type="checkbox" name="admin_access">Admin</label>
+      <label class="check"><input type="checkbox" name="shop_access" checked>Shop</label>
+      <label class="check"><input type="checkbox" name="backup_access">Backup</label>
+    </div>
+    <div class="actions"><button type="submit">Add user</button></div>
+  </form>
+</section>
+
+<section id="server-info" hidden>
+  <h2>Server details</h2>
+  <dl id="server-meta" class="stat-grid"></dl>
+</section>"###
+
+    let script = r###"(()=>{
+'use strict';
+const byId=id=>document.getElementById(id);
+let statusTimer;
+function showStatus(msg,isError=false){
+  const el=byId('status');
+  clearTimeout(statusTimer);
+  el.textContent=msg;
+  el.classList.toggle('error',isError);
+  el.setAttribute('role',isError?'alert':'status');
+  el.hidden=false;
+  statusTimer=setTimeout(()=>{el.hidden=true;},3500);
+}
+function formatErrors(data,fallback){
+  if(data&&typeof data.error==='string'&&data.error)return data.error;
+  if(data&&Array.isArray(data.errors)&&data.errors.length){
+    return data.errors.map(item=>typeof item==='string'?item:(item&&item.error?item.error:JSON.stringify(item))).join('; ');
+  }
+  return fallback;
+}
+async function api(url,opt={}){
+  const init={
+    credentials:'same-origin',
+    ...opt,
+    headers:{
+      ...(typeof opt.body==='string'?{'Content-Type':'application/json'}:{}),
+      ...(opt.headers||{})
+    }
+  };
+  const res=await fetch(url,init);
+  if(res.status===401){location.href='/login';throw Error('Sign in required.');}
+  const text=await res.text();
+  let data=null;
+  if(text){try{data=JSON.parse(text);}catch(_){}}
+  if(!res.ok)throw Error(formatErrors(data,text||'Request failed ('+res.status+').'));
+  if(data&&data.success===false)throw Error(formatErrors(data,'Operation failed.'));
+  return data;
+}
+function renderClientSummary(clients){
+  const box=byId('client-summary');
+  if(!clients||typeof clients!=='object'){box.hidden=true;return;}
+  const items=[];
+  if(clients.tinfoil)items.push(['Tinfoil',clients.tinfoil.enabled?'Enabled':'Disabled']);
+  if(clients.tinfoil&&typeof clients.tinfoil.encrypt==='boolean')items.push(['Tinfoil encryption',clients.tinfoil.encrypt?'Enabled':'Disabled']);
+  if(clients.cyberfoil)items.push(['CyberFoil',clients.cyberfoil.enabled?'Enabled':'Disabled']);
+  if(clients.sphaira)items.push(['Sphaira',clients.sphaira.enabled?'Enabled':'Disabled']);
+  if(!items.length){box.hidden=true;return;}
+  const frag=document.createDocumentFragment();
+  for(const [label,val] of items){
+    const span=document.createElement('span');
+    span.append(label+': ');
+    const strong=document.createElement('strong');
+    strong.textContent=val;
+    span.append(strong);
+    frag.append(span);
+  }
+  box.replaceChildren(frag);
+  box.hidden=false;
+}
+function renderServerMeta(settings){
+  const section=byId('server-info');
+  const dl=byId('server-meta');
+  const rows=[];
+  if(settings&&settings.server&&settings.server.uid)rows.push(['Server UID',String(settings.server.uid)]);
+  if(settings&&settings.titles&&settings.titles.region)rows.push(['TitleDB region',String(settings.titles.region)]);
+  if(settings&&settings.titles&&settings.titles.language)rows.push(['TitleDB language',String(settings.titles.language)]);
+  if(!rows.length){section.hidden=true;return;}
+  const frag=document.createDocumentFragment();
+  for(const [label,val] of rows){
+    const div=document.createElement('div');
+    const dt=document.createElement('dt');
+    dt.textContent=label;
+    const dd=document.createElement('dd');
+    dd.textContent=val;
+    div.append(dt,dd);
+    frag.append(div);
+  }
+  dl.replaceChildren(frag);
+  section.hidden=false;
+}
+function renderPaths(paths){
+  const tbody=byId('paths');
+  const frag=document.createDocumentFragment();
+  if(!Array.isArray(paths)||!paths.length){
+    const tr=document.createElement('tr');
+    const td=document.createElement('td');
+    td.colSpan=2;
+    td.className='muted';
+    td.textContent='No libraries configured.';
+    tr.append(td);
+    frag.append(tr);
+  }else{
+    for(const p of paths){
+      const pathStr=String(p);
+      const tr=document.createElement('tr');
+      const tdPath=document.createElement('td');
+      const code=document.createElement('code');
+      code.textContent=pathStr;
+      tdPath.append(code);
+      const tdAct=document.createElement('td');
+      const wrap=document.createElement('div');
+      wrap.className='inline-actions';
+      const scanBtn=document.createElement('button');
+      scanBtn.type='button';
+      scanBtn.className='secondary';
+      scanBtn.textContent='Scan';
+      scanBtn.addEventListener('click',async()=>{
+        scanBtn.disabled=true;
+        showStatus('Scanning '+pathStr+'…');
+        try{
+          await api('/api/library/scan',{method:'POST',body:JSON.stringify({path:pathStr})});
+          showStatus('Library scan complete.');
+        }catch(err){showStatus(err.message,true);}
+        finally{scanBtn.disabled=false;}
+      });
+      const removeBtn=document.createElement('button');
+      removeBtn.type='button';
+      removeBtn.className='secondary';
+      removeBtn.textContent='Remove';
+      removeBtn.addEventListener('click',async()=>{
+        removeBtn.disabled=true;
+        try{
+          await api('/api/settings/library/paths',{method:'DELETE',body:JSON.stringify({path:pathStr})});
+          showStatus('Library removed.');
+          await loadPaths();
+        }catch(err){
+          showStatus(err.message,true);
+          removeBtn.disabled=false;
+        }
+      });
+      wrap.append(scanBtn,removeBtn);
+      tdAct.append(wrap);
+      tr.append(tdPath,tdAct);
+      frag.append(tr);
+    }
+  }
+  tbody.replaceChildren(frag);
+}
+async function loadPaths(fallbackPaths){
+  try{
+    const d=await api('/api/settings/library/paths');
+    const list=d&&Array.isArray(d.paths)?d.paths:(Array.isArray(fallbackPaths)?fallbackPaths:[]);
+    renderPaths(list);
+  }catch(err){
+    if(Array.isArray(fallbackPaths)){
+      renderPaths(fallbackPaths);
+    }else{
+      showStatus(err.message,true);
+    }
+  }
+}
+async function loadUsers(){
+  const tbody=byId('users');
+  const list=await api('/api/users');
+  const frag=document.createDocumentFragment();
+  if(!Array.isArray(list)||!list.length){
+    const tr=document.createElement('tr');
+    const td=document.createElement('td');
+    td.colSpan=5;
+    td.className='muted';
+    td.textContent='No users configured.';
+    tr.append(td);
+    frag.append(tr);
+  }else{
+    for(const u of list){
+      const tr=document.createElement('tr');
+      const tdUser=document.createElement('td');
+      tdUser.textContent=String(u.user);
+      const tdAdmin=document.createElement('td');
+      tdAdmin.textContent=u.admin_access?'✓':'—';
+      const tdShop=document.createElement('td');
+      tdShop.textContent=u.shop_access?'✓':'—';
+      const tdBackup=document.createElement('td');
+      tdBackup.textContent=u.backup_access?'✓':'—';
+      const tdAct=document.createElement('td');
+      if(Number(u.id)<4294967296){
+        const btn=document.createElement('button');
+        btn.type='button';
+        btn.className='secondary';
+        btn.textContent='Delete user';
+        btn.addEventListener('click',async()=>{
+          if(typeof confirm==='function'&&!confirm('Delete user '+String(u.user)+'?'))return;
+          btn.disabled=true;
+          try{
+            await api('/api/user',{method:'DELETE',body:JSON.stringify({user_id:Number(u.id)})});
+            showStatus('User deleted.');
+            await loadUsers();
+          }catch(err){
+            showStatus(err.message,true);
+            btn.disabled=false;
+          }
+        });
+        tdAct.append(btn);
+      }else{
+        const ext=document.createElement('span');
+        ext.className='badge';
+        ext.textContent='External';
+        tdAct.append(ext);
+      }
+      tr.append(tdUser,tdAdmin,tdShop,tdBackup,tdAct);
+      frag.append(tr);
+    }
+  }
+  tbody.replaceChildren(frag);
+}
+async function load(){
+  const loadError=byId('load-error');
+  loadError.hidden=true;
+  const settings=await api('/api/settings');
+  const shop=settings&&settings.shop?settings.shop:{};
+  const shopForm=byId('shop');
+  shopForm.elements.name.value=shop.name!=null?String(shop.name):'';
+  shopForm.elements.host.value=shop.host!=null?String(shop.host):'';
+  shopForm.elements.motd.value=shop.motd!=null?String(shop.motd):'';
+  shopForm.elements.public.checked=Boolean(shop.public);
+  renderClientSummary(shop.clients);
+
+  const discoveryEnabled=Boolean(settings&&settings.services&&settings.services.discovery&&settings.services.discovery.enabled);
+  byId('services').elements.discovery.checked=discoveryEnabled;
+
+  const watcher=settings&&settings.library&&settings.library.watcher?settings.library.watcher:{};
+  const watcherForm=byId('watcher');
+  watcherForm.elements.enabled.checked=Boolean(watcher.enabled);
+  const poll=Number(watcher.polling_interval);
+  watcherForm.elements.polling_interval.value=Number.isFinite(poll)&&poll>=1?String(poll):'60';
+
+  const m=settings.library?.management||{};
+  const org=m.organizer||{};
+  const fields=byId('organization').elements;
+  for(const name of ['enabled','windows_compatible','remove_empty_folders']) fields[name].checked=Boolean(org[name]);
+  for(const kind of ['base','update','dlc','multi']) fields[kind].value=org.templates?.[kind]||'';
+  fields.delete_older_updates.checked=Boolean(m.delete_older_updates);
+  byId('apply').disabled=!(org.enabled||m.delete_older_updates);
+  byId('key-state').textContent=settings.titles?.valid_keys==null?'No readable keys file.':settings.titles.valid_keys?'Keys file accepted.':'Check your keys file for invalid entries.';
+  renderServerMeta(settings);
+  const fallbackPaths=settings&&settings.library&&Array.isArray(settings.library.paths)?settings.library.paths:null;
+  await Promise.all([loadPaths(fallbackPaths),loadUsers()]);
+}
+function bindForm(formId,url,build,options={}){
+  const form=byId(formId);
+  form.addEventListener('submit',async event=>{
+    event.preventDefault();
+    const btn=form.querySelector('button[type="submit"],button:not([type])');
+    if(btn)btn.disabled=true;
+    try{
+      const payload=build(form.elements);
+      await api(url,{method:'POST',body:JSON.stringify(payload)});
+      if(options.reset)form.reset();
+      showStatus(options.message||'Settings saved.');
+      if(options.after)await options.after();
+      else await load();
+    }catch(err){
+      showStatus(err.message,true);
+    }finally{
+      if(btn)btn.disabled=false;
+    }
+  });
+}
+bindForm('shop','/api/settings/shop',f=>({
+  name:f.name.value,
+  host:f.host.value,
+  public:f.public.checked,
+  motd:f.motd.value
+}),{message:'Shop settings saved.'});
+
+bindForm('services','/api/settings/services',f=>({
+  discovery:{enabled:f.discovery.checked}
+}),{message:'Discovery settings saved.'});
+
+bindForm('watcher','/api/settings/library/watcher',f=>{
+  const interval=Math.max(1,Math.floor(Number(f.polling_interval.value)||60));
+  return {enabled:f.enabled.checked,polling_interval:interval};
+},{message:'Watcher settings saved.'});
+
+bindForm('path-add','/api/settings/library/paths',f=>({
+  path:f.path.value.trim()
+}),{reset:true,message:'Library added.',after:()=>loadPaths()});
+
+bindForm('user-add','/api/user/signup',f=>({
+  user:f.user.value,
+  password:f.password.value,
+  admin_access:f.admin_access.checked,
+  shop_access:f.shop_access.checked,
+  backup_access:f.backup_access.checked
+}),{reset:true,message:'User added.',after:()=>loadUsers()});
+
+byId('scan').addEventListener('click',async event=>{
+  const btn=event.currentTarget;
+  btn.disabled=true;
+  showStatus('Scanning all libraries…');
+  try{
+    await api('/api/library/scan',{method:'POST',body:JSON.stringify({})});
+    showStatus('Scan complete.');
+  }catch(err){
+    showStatus(err.message,true);
+  }finally{
+    btn.disabled=false;
+  }
+});
+
+function organization(f){
+  return {
+    organizer:{enabled:f.enabled.checked,windows_compatible:f.windows_compatible.checked,
+      remove_empty_folders:f.remove_empty_folders.checked,
+      templates:{base:f.base.value,update:f.update.value,dlc:f.dlc.value,multi:f.multi.value}},
+    delete_older_updates:f.delete_older_updates.checked
+  };
+}
+bindForm('organization','/api/settings/library/management',organization);
+byId('organization').addEventListener('input',()=>{byId('apply').disabled=true;});
+byId('apply').addEventListener('click',async ()=>{
+  const remove=byId('organization').elements.delete_older_updates.checked;
+  if(!confirm(remove?'Apply saved settings and permanently delete older updates across all libraries?':'Apply saved organization settings across all libraries?'))return;
+  byId('apply').disabled=true;
+  try{
+    const result=await api('/api/library/organize/apply',{method:'POST',body:JSON.stringify({confirm:true,confirm_delete:remove})});
+    showStatus('Applied settings. Moved '+result.moves.length+' files and removed '+result.deleted_updates+' older updates.');
+    byId('preview-output').textContent='';
+    await load();
+  }catch(err){showStatus(err.message,true);}
+});
+byId('key-upload').addEventListener('submit',async event=>{
+  event.preventDefault();
+  const file=byId('keys').files[0];
+  if(!file||!file.size||file.size>1048576){showStatus('Choose a nonempty file up to 1 MiB.',true);return;}
+  if(!confirm('Replace the server keys file?'))return;
+  try{
+    await api('/api/upload',{method:'POST',body:new FormData(event.currentTarget)});
+    byId('key-upload').reset();
+    await load();
+    showStatus('Keys file uploaded.');
+  }catch(err){showStatus(err.message,true);}
+});
+byId('preview').addEventListener('click',async event=>{
+  const btn=event.currentTarget;
+  btn.disabled=true;
+  try{
+    const d=await api('/api/library/organize/preview',{method:'POST',body:JSON.stringify(organization(byId('organization').elements))});
+    const moves=Array.isArray(d&&d.moves)?d.moves:[];
+    byId('preview-output').textContent=moves.map(m=>String(m.source)+' → '+String(m.destination)).join('\n')||'No moves planned.';
+  }catch(err){
+    showStatus(err.message,true);
+  }finally{
+    btn.disabled=false;
+  }
+});
+
+load().catch(err=>{
+  const box=byId('load-error');
+  box.textContent=err&&err.message?err.message:'Unable to load settings.';
+  box.hidden=false;
+});
+})();"###
+
+    render_browser_page(BrowserPage {
+        title: "Settings",
+        heading: "Settings",
+        subtitle: "Library, shop, discovery, watcher, and access controls",
+        active: "settings",
+        body_class: "settings",
+        content,
+        script,
+    })
+}

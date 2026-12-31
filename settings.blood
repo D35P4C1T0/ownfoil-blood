@@ -1,0 +1,193 @@
+namespace ownfoil
+
+// Store only the supported, administrator-edited values. Never serialize Config,
+// which also contains credentials and deployment-specific key paths.
+@derive(Copy, std.Json)
+priv struct ClientPatch {
+    priv enabled: Option<bool>
+    priv encrypt: Option<bool>
+}
+
+@derive(std.Json)
+priv struct ClientsPatch {
+    priv tinfoil: Option<ClientPatch>
+    priv sphaira: Option<ClientPatch>
+    priv cyberfoil: Option<ClientPatch>
+}
+
+@derive(std.Json)
+priv struct ShopPatch {
+    priv name: Option<str>
+    priv host: Option<str>
+    priv motd: Option<str>
+    priv public: Option<bool>
+    priv clients: Option<ClientsPatch>
+}
+
+@derive(Copy, std.Json)
+priv struct WatcherPatch {
+    priv enabled: Option<bool>
+    priv polling_interval: Option<u64>
+}
+
+@derive(std.Json)
+priv struct ServicePatch { priv discovery: ClientPatch }
+
+@derive(std.Json)
+priv struct LibraryPath { priv path: str }
+
+@derive(std.Json)
+priv struct Overrides {
+    priv name: Option<str> = .None
+    priv host: Option<str> = .None
+    priv motd: Option<str> = .None
+    priv public_shop: Option<bool> = .None
+    priv tinfoil: Option<bool> = .None
+    priv encrypt: Option<bool> = .None
+    priv cyberfoil: Option<bool> = .None
+    priv sphaira: Option<bool> = .None
+    priv discovery: Option<bool> = .None
+    priv watcher: Option<bool> = .None
+    priv interval: Option<u64> = .None
+    priv roots: Option<Vec<str>> = .None
+    priv management: Option<LibraryManagementSettings> = .None
+}
+
+priv struct Administration {
+    priv cfg: Config
+    priv edits: Overrides
+    priv tasks: TaskLog
+    priv tasks_changed: bool = false
+    priv subscribers: Vec<(http.ConnId, str)> = []
+}
+
+priv fn apply_settings(mut cfg: Config, edits: Overrides) {
+    if edits.name is .Some(v) { cfg.shop_name = v.clone() }
+    if edits.host is .Some(v) { cfg.shop_host = v.clone() }
+    if edits.motd is .Some(v) { cfg.motd = v.clone() }
+    if edits.public_shop is .Some(v) { cfg.public_shop = v }
+    if edits.tinfoil is .Some(v) { cfg.tinfoil_enabled = v }
+    if edits.encrypt is .Some(v) { cfg.shop_encrypt = v }
+    if edits.cyberfoil is .Some(v) { cfg.cyberfoil_enabled = v }
+    if edits.sphaira is .Some(v) { cfg.sphaira_enabled = v }
+    if edits.discovery is .Some(v) { cfg.discovery_enabled = v }
+    if edits.watcher is .Some(v) { cfg.watcher_enabled = v }
+    if edits.interval is .Some(v) { cfg.scan_interval_seconds = v }
+    if edits.roots is .Some(v) { cfg.roots = v.clone() }
+    if edits.management is .Some(v) { cfg.management_json = std.json.encode(v) }
+}
+
+priv fn administration(move cfg: Config) -> Administration needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let path = std.path.join(cfg.data_dir, "blood-settings.json")
+    let edits = if std.sys.Fs.exists(path)? {
+        std.json.decode<Overrides>(read_state(path)?) ?? fail std.sys.io(.Invalid, path)
+    } else { Overrides {} }
+    apply_settings(mut cfg, edits)
+    cfg.management_json = std.json.encode(management_settings_for(cfg)?)
+    if cfg.roots.is_empty() || cfg.scan_interval_seconds == 0 { fail std.sys.io(.Invalid, path) }
+    for root in cfg.roots { validate_library_root(root)? }
+    if read_env_bool("OWNFOIL_DISCOVERY")? is .Some(v) { cfg.discovery_enabled = v }
+    if read_env_bool_pair("OWNFOIL_PUBLIC", "AEROFOIL_PUBLIC")? is .Some(v) { cfg.public_shop = v }
+    let tasks = load_tasks(cfg.data_dir)?
+    Administration { cfg, edits, tasks }
+}
+
+priv fn watcher_json(cfg: Config) -> str {
+    "{\"enabled\":${cfg.watcher_enabled},\"polling_interval\":${cfg.scan_interval_seconds}}"
+}
+
+priv fn settings_json(cfg: Config) -> str needs { std.sys.Fs } {
+    let name = std.json.encode(cfg.shop_name)
+    let host = std.json.encode(cfg.shop_host)
+    let motd = std.json.encode(cfg.motd)
+    let uid = std.json.encode(cfg.server_uid)
+    let paths = std.json.encode(cfg.roots)
+    let watcher = watcher_json(cfg)
+    let clients = "{\"tinfoil\":{\"enabled\":${cfg.tinfoil_enabled},\"encrypt\":${cfg.shop_encrypt}},\"cyberfoil\":{\"enabled\":${cfg.cyberfoil_enabled}},\"sphaira\":{\"enabled\":${cfg.sphaira_enabled}}}"
+    let shop = "{\"name\":$name,\"host\":$host,\"public\":${cfg.public_shop},\"motd\":$motd,\"clients\":$clients}"
+    let library = "{\"paths\":$paths,\"watcher\":$watcher,\"management\":${cfg.management_json}}"
+    let keys = inspect_keys_file(cfg.keys_path)
+    let titles = "{\"valid_keys\":${std.json.encode(keys.valid_keys)},\"missing_keys\":${std.json.encode(keys.missing_keys)},\"corrupt_keys\":${std.json.encode(keys.corrupt_keys)},\"region\":${std.json.encode(cfg.titledb_region)},\"language\":${std.json.encode(cfg.titledb_language)}}"
+    "{\"library\":$library,\"shop\":$shop,\"titles\":$titles,\"server\":{\"uid\":$uid},\"services\":{\"discovery\":{\"enabled\":${cfg.discovery_enabled}}}}"
+}
+
+priv fn settings_error(path: str, message: str) -> http.Response {
+    json("{\"success\":false,\"errors\":[{\"path\":${std.json.encode(path)},\"error\":${std.json.encode(message)}}]}")
+}
+
+priv fn patch_shop(mut edits: Overrides, patch: ShopPatch) {
+    if patch.name.is_some() { edits.name = patch.name.clone() }
+    if patch.host is .Some(raw) {
+        let host = raw.trim()
+        if (try std.text.split_once(host, "://")) is .Ok(parts) { host = parts.after.clone() }
+        edits.host = .Some(host)
+    }
+    if patch.motd.is_some() { edits.motd = patch.motd.clone() }
+    if patch.public.is_some() { edits.public_shop = patch.public }
+    if patch.clients is .Some(clients) {
+        if clients.tinfoil is .Some(t) {
+            if t.enabled.is_some() { edits.tinfoil = t.enabled }
+            if t.encrypt.is_some() { edits.encrypt = t.encrypt }
+        }
+        if clients.cyberfoil is .Some(c) && c.enabled.is_some() { edits.cyberfoil = c.enabled }
+        if clients.sphaira is .Some(s) && s.enabled.is_some() { edits.sphaira = s.enabled }
+    }
+}
+
+priv fn save_settings(mut admin: Administration, req: http.Request) -> http.Response needs { std.sys.Fs } {
+    let edits = admin.edits.clone()
+    match req.route_id {
+        42 => {
+            let patch = req.json<ShopPatch>() ?? return settings_error("shop", "Invalid shop settings")
+            patch_shop(mut edits, patch)
+        }
+        43 => {
+            let patch = req.json<ServicePatch>() ?? return settings_error("services.discovery.enabled", "Expected a boolean")
+            if patch.discovery.enabled.is_none() { return settings_error("services.discovery.enabled", "Expected a boolean") }
+            edits.discovery = patch.discovery.enabled
+        }
+        44 => {
+            let patch = req.json<WatcherPatch>() ?? return settings_error("library/watcher", "Invalid watcher settings")
+            if patch.polling_interval is .Some(n) {
+                if n == 0 || n > 86400 { return settings_error("library/watcher", "Polling interval must be 1 to 86400 seconds") }
+                edits.interval = .Some(n)
+            }
+            if patch.enabled.is_some() { edits.watcher = patch.enabled }
+        }
+        45 => {
+            let value = req.json<Map<str, std.json.Value>>() ?? return settings_error("library/management", "Expected an object")
+            let base = management_settings_for(admin.cfg) ?? return http.Response.empty(500)
+            let next = merge_management_json(base, std.json.encode(value)) ?? return settings_error("library/management", "Invalid management settings")
+            edits.management = .Some(next)
+        }
+        _ => return http.Response.empty(404)
+    }
+    let path = std.path.join(admin.cfg.data_dir, "blood-settings.json")
+    std.sys.Fs.write_atomic(path, std.json.encode(edits)) ?? return http.Response.empty(500)
+    apply_settings(mut admin.cfg, edits)
+    admin.edits = move edits
+    json(r#"{"success":true,"errors":[]}"#)
+}
+
+priv fn profile_json(user: AuthUser) -> str {
+    "{\"user\":${std.json.encode(user.username)},\"admin_access\":${user.admin_access},\"shop_access\":${user.shop_access},\"backup_access\":${user.backup_access}}"
+}
+
+priv fn admin_request(mut admin: Administration, a: Accounts, req: http.Request) -> http.Response
+    needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(user) = request_user(admin.cfg, a, req) else { return challenge() }
+    if !same_origin(req) { return http.Response.empty(403) }
+    if req.route_id == 41 { return json(profile_json(user)) }
+    if !user.has_access(.Admin) { return http.Response.empty(403) }
+    match req.route_id {
+        38 => return json("{\"success\":true,\"errors\":[],\"paths\":${std.json.encode(admin.cfg.roots)},\"watcher\":${watcher_json(admin.cfg)}}")
+        40 => return json(settings_json(admin.cfg))
+        53 => return json(task_snapshot(admin.tasks))
+        _ => ()
+    }
+    let mime = req.header("content-type") ?? ""
+    if mime.split(";")[0].trim() != "application/json" { return http.Response.empty(415) }
+    if req.body_bytes().len() > 65536 { return http.Response.empty(413) }
+    if req.route_id == 54 || req.route_id == 55 { return task_request(mut admin, req) }
+    save_settings(mut admin, req)
+}

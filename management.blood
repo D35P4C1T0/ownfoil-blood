@@ -1,0 +1,643 @@
+namespace ownfoil
+
+// Upstream-compatible library management settings, preview endpoint handler,
+// and safe opt-in outdated-update cleanup.
+
+@derive(Eq, Show, std.Json)
+priv struct CompressionSettings {
+    priv enabled: bool = false
+    priv level: i64 = 18
+    priv long_distance: bool = false
+    priv mode: str = "auto"
+    priv block_size_exponent: u64 = 20
+    priv threads: u64 = 0
+}
+
+@derive(Eq, Show, std.Json)
+priv struct VerificationSettings {
+    priv enabled: bool = true
+    priv depth: str = "hash"
+}
+
+@derive(Copy, Eq, Show, std.Json)
+priv struct DeduplicationSettings {
+    priv prefer_multicontent: bool = false
+}
+
+@derive(Eq, Show, std.Json)
+priv struct OrganizerTemplates {
+    priv base: str = "{titleName}/{titleName} [{appId}][v{appVersion}]"
+    priv update: str = "{titleName}/{titleName} [{appId}][v{appVersion}]"
+    priv dlc: str = "{titleName}/{appName} [{appId}][v{appVersion}]"
+    priv multi: str = "{titleName}/{titleName} [{titleId}]"
+}
+
+@derive(Eq, Show, std.Json)
+priv struct OrganizerSettings {
+    priv enabled: bool = false
+    priv remove_empty_folders: bool = false
+    priv windows_compatible: bool = false
+    priv templates: OrganizerTemplates = OrganizerTemplates {}
+}
+
+@derive(Eq, Show, std.Json)
+priv struct LibraryManagementSettings {
+    priv compression: CompressionSettings = CompressionSettings {}
+    priv verification: VerificationSettings = VerificationSettings {}
+    priv delete_older_updates: bool = false
+    priv deduplication: DeduplicationSettings = DeduplicationSettings {}
+    priv organizer: OrganizerSettings = OrganizerSettings {}
+}
+
+priv fn default_management_settings() -> LibraryManagementSettings {
+    LibraryManagementSettings {}
+}
+
+priv fn mgmt_expect_bool(v: std.json.Value, label: str) -> bool fails { std.sys.IoError } {
+    let .Some(b) = v.as_bool() else {
+        fail std.sys.io(.Invalid, label)
+    }
+    b
+}
+
+priv fn mgmt_expect_str(v: std.json.Value, label: str) -> str fails { std.sys.IoError } {
+    let .Some(s) = v.as_str() else {
+        fail std.sys.io(.Invalid, label)
+    }
+    s
+}
+
+priv fn mgmt_expect_i64(v: std.json.Value, label: str) -> i64 fails { std.sys.IoError } {
+    let .Some(n) = v.as_i64() else {
+        fail std.sys.io(.Invalid, label)
+    }
+    n
+}
+
+priv fn mgmt_expect_u64(v: std.json.Value, label: str) -> u64 fails { std.sys.IoError } {
+    let .Some(n) = v.as_u64() else {
+        fail std.sys.io(.Invalid, label)
+    }
+    n
+}
+
+priv fn mgmt_merge_compression(
+    mut target: CompressionSettings,
+    obj: std.json.Value,
+) fails { std.sys.IoError } {
+    if !obj.is_object() {
+        fail std.sys.io(.Invalid, "library.management.compression")
+    }
+    if obj.get_view("enabled") is .Some(v) {
+        target.enabled = mgmt_expect_bool(v.to_owned(), "compression.enabled")?
+    }
+    if obj.get_view("level") is .Some(v) {
+        target.level = mgmt_expect_i64(v.to_owned(), "compression.level")?
+    }
+    if obj.get_view("long_distance") is .Some(v) {
+        target.long_distance = mgmt_expect_bool(v.to_owned(), "compression.long_distance")?
+    }
+    if obj.get_view("mode") is .Some(v) {
+        target.mode = mgmt_expect_str(v.to_owned(), "compression.mode")?
+    }
+    if obj.get_view("block_size_exponent") is .Some(v) {
+        target.block_size_exponent = mgmt_expect_u64(v.to_owned(), "compression.block_size_exponent")?
+    }
+    if obj.get_view("threads") is .Some(v) {
+        target.threads = mgmt_expect_u64(v.to_owned(), "compression.threads")?
+    }
+}
+
+priv fn mgmt_merge_verification(
+    mut target: VerificationSettings,
+    obj: std.json.Value,
+) fails { std.sys.IoError } {
+    if !obj.is_object() {
+        fail std.sys.io(.Invalid, "library.management.verification")
+    }
+    if obj.get_view("enabled") is .Some(v) {
+        target.enabled = mgmt_expect_bool(v.to_owned(), "verification.enabled")?
+    }
+    if obj.get_view("depth") is .Some(v) {
+        target.depth = mgmt_expect_str(v.to_owned(), "verification.depth")?
+    }
+}
+
+priv fn mgmt_merge_deduplication(
+    mut target: DeduplicationSettings,
+    obj: std.json.Value,
+) fails { std.sys.IoError } {
+    if !obj.is_object() {
+        fail std.sys.io(.Invalid, "library.management.deduplication")
+    }
+    if obj.get_view("prefer_multicontent") is .Some(v) {
+        target.prefer_multicontent = mgmt_expect_bool(v.to_owned(), "deduplication.prefer_multicontent")?
+    }
+}
+
+priv fn mgmt_merge_templates(
+    mut target: OrganizerTemplates,
+    obj: std.json.Value,
+) fails { std.sys.IoError } {
+    if !obj.is_object() {
+        fail std.sys.io(.Invalid, "organizer.templates")
+    }
+    if obj.get_view("base") is .Some(v) {
+        target.base = mgmt_expect_str(v.to_owned(), "organizer.templates.base")?
+    }
+    if obj.get_view("update") is .Some(v) {
+        target.update = mgmt_expect_str(v.to_owned(), "organizer.templates.update")?
+    }
+    if obj.get_view("dlc") is .Some(v) {
+        target.dlc = mgmt_expect_str(v.to_owned(), "organizer.templates.dlc")?
+    }
+    if obj.get_view("multi") is .Some(v) {
+        target.multi = mgmt_expect_str(v.to_owned(), "organizer.templates.multi")?
+    }
+}
+
+priv fn mgmt_merge_organizer(
+    mut target: OrganizerSettings,
+    obj: std.json.Value,
+) fails { std.sys.IoError } {
+    if !obj.is_object() {
+        fail std.sys.io(.Invalid, "library.management.organizer")
+    }
+    if obj.get_view("enabled") is .Some(v) {
+        target.enabled = mgmt_expect_bool(v.to_owned(), "organizer.enabled")?
+    }
+    if obj.get_view("remove_empty_folders") is .Some(v) {
+        target.remove_empty_folders = mgmt_expect_bool(v.to_owned(), "organizer.remove_empty_folders")?
+    }
+    if obj.get_view("windows_compatible") is .Some(v) {
+        target.windows_compatible = mgmt_expect_bool(v.to_owned(), "organizer.windows_compatible")?
+    }
+    if obj.get_view("templates") is .Some(v) {
+        mgmt_merge_templates(mut target.templates, v.to_owned())?
+    }
+}
+
+priv fn mgmt_merge_value(
+    mut target: LibraryManagementSettings,
+    obj: std.json.Value,
+) fails { std.sys.IoError } {
+    if !obj.is_object() {
+        fail std.sys.io(.Invalid, "library.management")
+    }
+    let has_compression_enabled = false
+    if obj.get_view("compression") is .Some(comp_v) {
+        let comp = comp_v.to_owned()
+        if comp.is_object() && comp.get_view("enabled").is_some() {
+            has_compression_enabled = true
+        }
+        mgmt_merge_compression(mut target.compression, comp)?
+    }
+    // Legacy settings.yaml key migration: `compress_files` -> `compression.enabled`.
+    if !has_compression_enabled {
+        if obj.get_view("compress_files") is .Some(v) {
+            target.compression.enabled = mgmt_expect_bool(v.to_owned(), "compress_files")?
+        }
+    }
+    if obj.get_view("verification") is .Some(v) {
+        mgmt_merge_verification(mut target.verification, v.to_owned())?
+    }
+    if obj.get_view("delete_older_updates") is .Some(v) {
+        target.delete_older_updates = mgmt_expect_bool(v.to_owned(), "delete_older_updates")?
+    }
+    if obj.get_view("deduplication") is .Some(v) {
+        mgmt_merge_deduplication(mut target.deduplication, v.to_owned())?
+    }
+    if obj.get_view("organizer") is .Some(v) {
+        mgmt_merge_organizer(mut target.organizer, v.to_owned())?
+    }
+}
+
+/// Validate management settings matching upstream `Settings::validate()`.
+/// Returns `.None` when valid, or `.Some(error_message)` on invalid fields.
+priv fn validate_management_settings(settings: LibraryManagementSettings) -> Option<str> {
+    let c = settings.compression
+    if c.level < 1 || c.level > 22 {
+        return Option.Some("Invalid compression level, mode, or block size")
+    }
+    if c.block_size_exponent < 14u64 || c.block_size_exponent > 32u64 {
+        return Option.Some("Invalid compression level, mode, or block size")
+    }
+    if c.mode != "auto" && c.mode != "solid" && c.mode != "block" {
+        return Option.Some("Invalid compression level, mode, or block size")
+    }
+    if settings.verification.depth != "hash" && settings.verification.depth != "signature" {
+        return Option.Some("Verification depth must be hash or signature")
+    }
+    .None
+}
+
+/// Deep-merge a JSON `library.management` object (partial or full) over `base` and validate.
+priv fn merge_management_json(
+    base: LibraryManagementSettings,
+    raw: str,
+) -> LibraryManagementSettings fails { std.sys.IoError } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return base.clone()
+    }
+    let parsed = try {
+        std.json.Value.parse(trimmed)?
+    } catch {
+        std.json.Bad { .. } => fail std.sys.io(.Invalid, "management_json")
+    }
+    let next = base.clone()
+    mgmt_merge_value(mut next, parsed)?
+    if validate_management_settings(next) is .Some(msg) {
+        fail std.sys.io(.Invalid, msg)
+    }
+    next
+}
+
+/// Parse an upstream `library.management` JSON object (or empty/`"{}"` for defaults).
+priv fn parse_management_settings(raw: str) -> LibraryManagementSettings fails { std.sys.IoError } {
+    merge_management_json(default_management_settings(), raw)?
+}
+
+/// Resolve effective `LibraryManagementSettings` from `cfg.management_json`.
+priv fn management_settings_for(cfg: Config) -> LibraryManagementSettings fails { std.sys.IoError } {
+    parse_management_settings(cfg.management_json)?
+}
+
+/// Handle an authorized `POST /api/library/organize/preview` request.
+///
+/// - Enforces same-origin (`403` on cross-origin).
+/// - Loads base management settings from `cfg.management_json`.
+/// - Accepts empty body, `{}` (uses saved `cfg.management_json`), or a JSON preview patch
+///   (either direct `library.management` fields or `{"management": {...}}`) overlaid on
+///   `cfg.management_json` without mutating server settings or disk.
+/// - Returns `400` on malformed UTF-8/JSON or invalid settings values.
+/// - Returns `{"success":true,"moves":[...]}` with collision-aware and filesystem-aware moves.
+priv fn management_preview(cfg: Config, games: Vec<Game>, req: http.Request) -> http.Response needs { std.sys.Fs } {
+    if !same_origin(req) {
+        return http.Response.empty(403)
+    }
+    let settings = try {
+        management_settings_for(cfg)?
+    } catch {
+        std.sys.IoError { .. } => return http.Response.empty(500)
+    }
+    let raw_bytes = req.body_bytes()
+    if raw_bytes.len() > 0u64 {
+        let body = try {
+            std.text.from_utf8_slice(raw_bytes)?
+        } catch {
+            std.Malformed { .. } => return http.Response.empty(400)
+        }
+        let trimmed = body.trim()
+        if !trimmed.is_empty() {
+            let parsed = try {
+                std.json.Value.parse(trimmed)?
+            } catch {
+                std.json.Bad { .. } => return http.Response.empty(400)
+            }
+            if !parsed.is_object() {
+                return http.Response.empty(400)
+            }
+            let patch = if parsed.get_view("management") is .Some(inner) {
+                inner.to_owned()
+            } else {
+                parsed
+            }
+            let merged = try {
+                let candidate = settings.clone()
+                mgmt_merge_value(mut candidate, patch)?
+                if validate_management_settings(candidate).is_some() {
+                    fail std.sys.io(.Invalid, "management_preview")
+                }
+                candidate
+            } catch {
+                std.sys.IoError { .. } => return http.Response.empty(400)
+            }
+            settings = move merged
+        }
+    }
+    let moves = preview_moves_with_settings_fs(games, settings)
+    json("{\"success\":true,\"moves\":${std.json.encode(moves)}}")
+}
+
+// ---------------------------------------------------------------------------
+// Safe opt-in cleanup for outdated updates (`delete_older_updates`)
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show, std.Json)
+priv struct CleanupCandidate {
+    priv id: u64
+    priv root: str
+    priv relative_path: str
+    priv title_id: str
+    priv version: u64
+    priv replaced_by: str
+    priv replaced_version: u64
+}
+
+priv struct CleanupExclusions {
+    priv corrupt_ids: Set<u64>
+    priv multicontent_ids: Set<u64>
+}
+
+priv fn cleanup_no_exclusions() -> CleanupExclusions {
+    CleanupExclusions {
+        corrupt_ids: Set.new()
+        multicontent_ids: Set.new()
+    }
+}
+
+@derive(Eq, Show)
+priv struct CleanupReport {
+    priv deleted: Vec<CleanupCandidate>
+    priv skipped: u64
+}
+
+@derive(Eq, Show)
+priv struct ManagementReport {
+    priv organized: bool
+    priv recovered: bool
+    priv moves: Vec<MovePreview>
+    priv removed_dirs: u64
+    priv deleted_updates: Vec<CleanupCandidate>
+    priv skipped_updates: u64
+}
+
+priv struct LiveUpdateRef {
+    priv id: u64
+    priv relative_path: str
+    priv full_path: str
+    priv version: u64
+    priv file_id: Option<std.sys.FileId>
+}
+
+priv fn cleanup_update_group_key(norm_root: str, title_id: str) -> str {
+    let tid = std.text.ascii_upper_str(title_id)
+    "${norm_root.len()}:${norm_root}:${tid}"
+}
+
+priv fn cleanup_verify_live_file(root: str, rel_path: str) -> Option<(str, Option<std.sys.FileId>)> needs { std.sys.Fs } {
+    if root.is_empty() || !organizer_safe_relative(rel_path) {
+        return .None
+    }
+    let root_ok = organizer_is_real_dir(root) ?? false
+    if !root_ok {
+        return .None
+    }
+    let full = std.path.join(root, rel_path)
+    let inside = organizer_path_inside_root(root, full) ?? false
+    if !inside {
+        return .None
+    }
+    let st_opt = organizer_is_regular_file(full) ?? return .None
+    let .Some(st) = st_opt else {
+        return .None
+    }
+    Option.Some((full, st.file_id()))
+}
+
+priv fn cleanup_same_physical_file(
+    path_a: str,
+    fid_a: Option<std.sys.FileId>,
+    path_b: str,
+    fid_b: Option<std.sys.FileId>,
+) -> bool {
+    if path_a == path_b {
+        return true
+    }
+    match (fid_a, fid_b) {
+        (.Some(a), .Some(b)) => a == b
+        _ => false
+    }
+}
+
+/// Plan safe opt-in deletion of outdated UPDATE files without mutating disk.
+///
+/// Safety invariants (matching upstream `tasks::maintain` / `remove_outdated_updates`):
+/// - Returns empty when `settings.delete_older_updates` is false.
+/// - Considers ONLY `ContentKind.Update` files with both `title_id` and `version`.
+/// - Never deletes files listed in `exclusions.multicontent_ids`.
+/// - Requires a strictly newer (`version > old.version`) verified-present regular file
+///   with the SAME `title_id` in the SAME normalized library root, not in
+///   `exclusions.corrupt_ids`, and not the same physical inode/hardlink.
+/// - Keeps all copies at the highest version in each root.
+/// - Never targets symlinks or paths outside the canonical library root.
+priv fn plan_outdated_updates_with_exclusions(
+    games: Vec<Game>,
+    settings: LibraryManagementSettings,
+    exclusions: CleanupExclusions,
+) -> Vec<CleanupCandidate> needs { std.sys.Fs } {
+    if !settings.delete_older_updates {
+        return []
+    }
+    // Index all valid live update replacements by (norm_root, upper_title_id).
+    let best_by_group: Map<str, Vec<LiveUpdateRef>> = Map.new()
+    for g in games {
+        if !(g.content_kind() is .Update) {
+            continue
+        }
+        let .Some(tid) = g.title_id else {
+            continue
+        }
+        let .Some(ver) = g.version else {
+            continue
+        }
+        if exclusions.corrupt_ids.contains(g.id) {
+            continue
+        }
+        let .Some(live) = cleanup_verify_live_file(g.root, g.relative_path) else {
+            continue
+        }
+        let norm_root = std.path.normalize(g.root)
+        let key = cleanup_update_group_key(norm_root, tid)
+        let entry = LiveUpdateRef {
+            id: g.id
+            relative_path: g.relative_path.clone()
+            full_path: live.0
+            version: ver
+            file_id: live.1
+        }
+        if best_by_group.lookup(key) is .Some(existing) {
+            existing.push(move entry)
+            best_by_group.insert(move key, move existing)
+        } else {
+            best_by_group.insert(move key, [move entry])
+        }
+    }
+
+    let candidates: Vec<CleanupCandidate> = []
+    for g in games {
+        if !(g.content_kind() is .Update) {
+            continue
+        }
+        let .Some(tid) = g.title_id else {
+            continue
+        }
+        let .Some(ver) = g.version else {
+            continue
+        }
+        if exclusions.multicontent_ids.contains(g.id) {
+            continue
+        }
+        let .Some(old_live) = cleanup_verify_live_file(g.root, g.relative_path) else {
+            continue
+        }
+        let norm_root = std.path.normalize(g.root)
+        let key = cleanup_update_group_key(norm_root, tid)
+        let .Some(refs) = best_by_group.get_view(key) else {
+            continue
+        }
+        let best_ver: u64 = ver
+        let best_rel: Option<str> = .None
+        for r in refs {
+            if r.version <= best_ver {
+                continue
+            }
+            if cleanup_same_physical_file(old_live.0, old_live.1, r.full_path, r.file_id) {
+                continue
+            }
+            best_ver = r.version
+            best_rel = Option.Some(r.relative_path.clone())
+        }
+        if best_rel is .Some(rep_rel) {
+            candidates.push(CleanupCandidate {
+                id: g.id
+                root: g.root.clone()
+                relative_path: g.relative_path.clone()
+                title_id: std.text.ascii_upper_str(tid)
+                version: ver
+                replaced_by: rep_rel
+                replaced_version: best_ver
+            })
+        }
+    }
+    candidates.sort_by { a, b =>
+        let c1 = std.Ord.cmp(a.root, b.root)
+        if !(c1 is .Equal) { return c1 }
+        let c2 = std.Ord.cmp(a.title_id, b.title_id)
+        if !(c2 is .Equal) { return c2 }
+        let c3 = std.Ord.cmp(a.version, b.version)
+        if !(c3 is .Equal) { return c3 }
+        std.Ord.cmp(a.relative_path, b.relative_path)
+    }
+    move candidates
+}
+
+priv fn plan_outdated_updates(
+    games: Vec<Game>,
+    settings: LibraryManagementSettings,
+) -> Vec<CleanupCandidate> needs { std.sys.Fs } {
+    plan_outdated_updates_with_exclusions(games, settings, cleanup_no_exclusions())
+}
+
+/// Execute opt-in deletion of outdated UPDATE files, re-verifying both the target and
+/// its newer replacement on disk immediately before each unlink.
+priv fn cleanup_outdated_updates_with_exclusions(
+    games: Vec<Game>,
+    settings: LibraryManagementSettings,
+    exclusions: CleanupExclusions,
+) -> CleanupReport needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !settings.delete_older_updates {
+        return CleanupReport { deleted: [], skipped: 0u64 }
+    }
+    let plan = plan_outdated_updates_with_exclusions(games, settings, exclusions)
+    let deleted: Vec<CleanupCandidate> = []
+    let skipped: u64 = 0u64
+    for cand in move plan {
+        // Re-verify immediately before unlink that both the root, replacement, and
+        // old file still exist as distinct regular files inside the root.
+        let .Some(rep_live) = cleanup_verify_live_file(cand.root, cand.replaced_by) else {
+            skipped += 1u64
+            continue
+        }
+        let .Some(old_live) = cleanup_verify_live_file(cand.root, cand.relative_path) else {
+            skipped += 1u64
+            continue
+        }
+        if cleanup_same_physical_file(old_live.0, old_live.1, rep_live.0, rep_live.1) {
+            skipped += 1u64
+            continue
+        }
+        std.sys.Fs.remove(old_live.0)?
+        deleted.push(move cand)
+    }
+    CleanupReport { deleted, skipped }
+}
+
+priv fn cleanup_outdated_updates(
+    games: Vec<Game>,
+    settings: LibraryManagementSettings,
+) -> CleanupReport needs { std.sys.Fs } fails { std.sys.IoError } {
+    cleanup_outdated_updates_with_exclusions(games, settings, cleanup_no_exclusions())?
+}
+
+/// Run the full library management pass (journal recovery, opt-in template organization,
+/// opt-in outdated-update cleanup, and opt-in empty-folder removal) across `roots`.
+/// Callers should reconcile/rescan the library after a report where `organized`,
+/// `recovered`, or `!deleted_updates.is_empty()` is true.
+priv fn apply_library_management(
+    roots: Vec<str>,
+    games: Vec<Game>,
+    settings: LibraryManagementSettings,
+) -> ManagementReport needs { std.sys.Fs } fails { std.sys.IoError } {
+    let any_organized = false
+    let any_recovered = false
+    let all_moves: Vec<MovePreview> = []
+    let total_removed_dirs: u64 = 0u64
+
+    let seen_roots: Set<str> = Set.new()
+    let unique_roots: Vec<str> = []
+    for root in roots {
+        if root.is_empty() {
+            continue
+        }
+        let norm = std.path.normalize(root)
+        if seen_roots.insert(move norm) {
+            unique_roots.push(root.clone())
+        }
+    }
+
+    for root in unique_roots {
+        let rep = organize_root(root, games, settings)?
+        if rep.changed {
+            any_organized = true
+        }
+        if rep.recovered {
+            any_recovered = true
+        }
+        total_removed_dirs += rep.removed_dirs
+        for m in move rep.moves {
+            all_moves.push(move m)
+        }
+    }
+
+    let cleanup_games = if any_organized || any_recovered {
+        scan(unique_roots)?
+    } else {
+        games.clone()
+    }
+    let cleanup = cleanup_outdated_updates(cleanup_games, settings)?
+    if settings.organizer.enabled && settings.organizer.remove_empty_folders && !cleanup.deleted.is_empty() {
+        for root in unique_roots {
+            total_removed_dirs += remove_empty_folders(root)?
+        }
+    }
+
+    ManagementReport {
+        organized: any_organized
+        recovered: any_recovered
+        moves: all_moves
+        removed_dirs: total_removed_dirs
+        deleted_updates: cleanup.deleted
+        skipped_updates: cleanup.skipped
+    }
+}
+
+/// Convenience entry point for applying management settings parsed from `cfg.management_json`.
+priv fn apply_config_management(
+    cfg: Config,
+    games: Vec<Game>,
+) -> ManagementReport needs { std.sys.Fs } fails { std.sys.IoError } {
+    let settings = management_settings_for(cfg)?
+    apply_library_management(cfg.roots, games, settings)?
+}

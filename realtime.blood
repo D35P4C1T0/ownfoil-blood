@@ -1,0 +1,1255 @@
+/// Realtime task-event transports matching upstream `ownfoil-rs`:
+/// - WebSocket `/ws/realtime` & `/api/ws` (`http/activity.rs` + `tasks.html`)
+/// - SSE `/api/settings/titledb/progress` (`http/handlers.rs::titledb_progress_sse`)
+///
+namespace ownfoil
+
+/// Maximum rows emitted per realtime topic (matches upstream `rows.truncate(200)`).
+priv const REALTIME_MAX_ROWS: u64 = 200u64
+
+/// Server-to-client WebSocket Ping interval in milliseconds (matches upstream 25s).
+priv const REALTIME_HEARTBEAT_MS: u64 = 25_000u64
+
+/// Outbound write stall timeout for a WebSocket client in milliseconds (matches upstream 10s).
+priv const REALTIME_WRITE_TIMEOUT_MS: u64 = 10_000u64
+
+/// Maximum concurrent live WebSocket clients managed by one [[WsHub]].
+priv const REALTIME_MAX_CLIENTS: u64 = 64u64
+
+/// Maximum unattached WebSocket upgrade handoffs waiting for `Exchange.on_upgrade`.
+priv const REALTIME_MAX_PENDING_UPGRADES: u64 = 64u64
+
+/// Maximum queued outbound bytes per WebSocket client before disconnecting slow consumers.
+priv const REALTIME_MAX_CLIENT_TX_BYTES: u64 = 262_144u64
+
+/// Maximum inbound WebSocket frame payload and receive buffer bytes per client.
+priv const REALTIME_MAX_CLIENT_RX_BYTES: u64 = 65_536u64
+
+/// Maximum remembered revoked session tokens in [[WsHub]].
+priv const REALTIME_MAX_REVOKED_SESSIONS: u64 = 256u64
+
+/// Poller wake token reserved for [[WsHub]]'s `std.sys.Waker`.
+priv const REALTIME_WAKE_TOKEN: u64 = 0u64
+
+/// Poller wait slice in milliseconds so shutdown, heartbeats, and write deadlines stay prompt.
+priv const REALTIME_POLL_TICK_NS: u64 = 100_000_000u64
+
+/// SSE topic name for `/api/settings/titledb/progress`.
+priv const SSE_TITLEDB_TOPIC: str = "titledb_progress"
+
+/// Initial SSE message matching upstream `handlers.rs::titledb_progress_sse`.
+priv const SSE_TITLEDB_CONNECTED: str = "[titledb] connected, listening for progress..."
+
+/// Lag notice matching upstream `handlers.rs::titledb_progress_sse`.
+priv const SSE_TITLEDB_LAGGED: str = "[titledb] (lagged, some messages dropped)"
+
+/// SSE keep-alive interval in milliseconds (matches upstream 15s `KeepAlive`).
+priv const SSE_HEARTBEAT_MS: u64 = 15_000u64
+
+/// Maximum initial SSE messages unpacked from a snapshot payload.
+priv const SSE_MAX_INITIAL_MESSAGES: u64 = 64u64
+
+/// One normalized realtime row (`tasks` or `workers`) with canonical ID key and JSON encoding.
+@derive(Eq, Show)
+priv struct RealtimeRow {
+    priv id_key: str
+    priv json: str
+}
+
+/// Parsed and normalized snapshot for the two upstream realtime topics (`tasks` and `workers`).
+@derive(Eq, Show)
+priv struct RealtimeSnapshot {
+    priv tasks: Vec<RealtimeRow>
+    priv workers: Vec<RealtimeRow>
+}
+
+/// Key/raw-JSON pair used to emit normalized rows with deterministic key ordering.
+priv struct RawJsonField {
+    priv key: str
+    priv raw: str
+}
+
+/// WebSocket heartbeat state machine matching upstream `activity.rs::Heartbeat`.
+/// A peer must answer each empty Ping with an empty Pong before the next heartbeat interval.
+@derive(Copy, Eq, Show)
+priv struct WsHeartbeat {
+    priv awaiting_pong: bool = false
+}
+
+priv fn ws_heartbeat_next_ping(mut hb: WsHeartbeat) -> bool {
+    if hb.awaiting_pong {
+        return false
+    }
+    hb.awaiting_pong = true
+    true
+}
+
+priv fn ws_heartbeat_receive(mut hb: WsHeartbeat, opcode: u8, payload: [u8]) {
+    if opcode == http.WS_OPCODE_PONG && payload.len() == 0u64 {
+        hb.awaiting_pong = false
+    }
+}
+
+/// Parses `?topics=...` matching upstream `activity.rs::websocket`:
+/// defaults to `["tasks", "workers"]` when absent, filters to `"tasks"` / `"workers"`,
+/// and deduplicates while preserving order.
+priv fn parse_realtime_topics(query: str) -> Vec<str> {
+    let raw_opt = realtime_query_param(query, "topics")
+    let raw = match raw_opt {
+        .Some(v) => v,
+        .None => return ["tasks", "workers"],
+    }
+    let out: Vec<str> = []
+    for part in raw.split(",") {
+        let name = part.trim()
+        if (name == "tasks" || name == "workers") && !out.contains(name) {
+            out.push(name.clone())
+        }
+    }
+    out
+}
+
+/// Extracts and percent-decodes the first matching query parameter `key` from `query`.
+priv fn realtime_query_param(query: str, key: str) -> Option<str> {
+    if query.is_empty() {
+        return .None
+    }
+    for pair in query.split("&") {
+        if pair.is_empty() {
+            continue
+        }
+        let eq = try {
+            std.text.split_once(pair, "=")?
+        } catch {
+            NotFound { .. } => {
+                if pair == key {
+                    return .Some("")
+                }
+                continue
+            }
+        }
+        if eq.before == key {
+            let decoded = ""
+            let ok = try {
+                std.url.decode_segment(eq.after, mut decoded)?
+                true
+            } catch {
+                std.Malformed { .. } => false,
+            }
+            return .Some(if ok { move decoded } else { eq.after.clone() })
+        }
+    }
+    .None
+}
+
+/// Parses a JSON number or numeric string as `Option<i64>`, matching upstream `activity.rs::numeric_id`.
+priv fn realtime_numeric_id(c: std.json.Cursor) -> Option<i64> {
+    let k = try { c.kind()? } catch { std.json.Bad { .. } => return .None }
+    match k {
+        .Number => try { .Some(c.as_i64()?) } catch { std.json.Bad { .. } => .None },
+        .Str => {
+            let s = try { c.as_str()? } catch { std.json.Bad { .. } => return .None }
+            try { .Some(std.num.parse_i64(s)?) } catch {
+                std.Malformed { .. } => .None,
+                std.Overflow { .. } => .None,
+            }
+        }
+        _ => .None,
+    }
+}
+
+priv fn realtime_id_key(id: Option<i64>) -> str {
+    match id {
+        .Some(v) => "${v}",
+        .None => "null",
+    }
+}
+
+priv fn realtime_field_cmp(a: RawJsonField, b: RawJsonField) -> Ordering {
+    cmp_str(a.key, b.key)
+}
+
+/// Normalizes a single JSON object row for `"tasks"` or `"workers"` matching upstream
+/// `activity.rs::normalize_row`:
+/// - `"tasks"`: forces numeric/null `id` and `parentId`, ASCII-lowercases `status`.
+/// - `"workers"`: sets numeric/null `taskId` from `currentTask.id` (falling back to existing
+///   `taskId`), and strips `currentTask`.
+priv fn normalize_realtime_row(topic: str, raw_obj: [u8]) -> Option<RealtimeRow> {
+    let cur = std.json.Cursor.new(raw_obj)
+    let k = try { cur.kind()? } catch { std.json.Bad { .. } => return .None }
+    if k != .Object {
+        return .None
+    }
+
+    let id_val: Option<i64> = .None
+    let parent_id_val: Option<i64> = .None
+    let status_val: str = ""
+    let worker_task_id: Option<i64> = .None
+    let saw_current_task: bool = false
+    let extras: Vec<RawJsonField> = []
+
+    loop {
+        let next = try { cur.next_field()? } catch { std.json.Bad { .. } => return .None }
+        let .Some(field) = next else { break }
+        let key = try { field.key_str()? } catch { std.json.Bad { .. } => return .None }
+        let val = field.value
+        if topic == "tasks" {
+            if key == "id" {
+                id_val = realtime_numeric_id(val)
+            } else if key == "parentId" {
+                parent_id_val = realtime_numeric_id(val)
+            } else if key == "status" {
+                status_val = match (try val.as_str()) {
+                    .Ok(s) => std.text.ascii_lower_str(s),
+                    .Err(_) => "",
+                }
+            } else {
+                let raw_slice = try { val.raw()? } catch { std.json.Bad { .. } => return .None }
+                let raw_str = try { std.text.from_utf8_slice(raw_slice)? } catch { std.Malformed { .. } => return .None }
+                extras.push(RawJsonField { key: move key, raw: move raw_str })
+            }
+        } else {
+            if key == "currentTask" {
+                saw_current_task = true
+                let ct_id = try { val.opt_field("id")? } catch { std.json.Bad { .. } => .None }
+                worker_task_id = match ct_id {
+                    .Some(id_c) => realtime_numeric_id(id_c),
+                    .None => .None,
+                }
+            } else if key == "taskId" {
+                if !saw_current_task {
+                    worker_task_id = realtime_numeric_id(val)
+                }
+            } else {
+                if key == "id" {
+                    id_val = realtime_numeric_id(val)
+                }
+                let raw_slice = try { val.raw()? } catch { std.json.Bad { .. } => return .None }
+                let raw_str = try { std.text.from_utf8_slice(raw_slice)? } catch { std.Malformed { .. } => return .None }
+                extras.push(RawJsonField { key: move key, raw: move raw_str })
+            }
+        }
+    }
+
+    extras.sort_by(realtime_field_cmp)
+    let w = std.json.Writer.new()
+    w.begin_object()
+    if topic == "tasks" {
+        match id_val {
+            .Some(v) => w.field_i64("id", v),
+            .None => w.field_null("id"),
+        }
+        match parent_id_val {
+            .Some(v) => w.field_i64("parentId", v),
+            .None => w.field_null("parentId"),
+        }
+        w.field_str("status", status_val)
+    } else {
+        match worker_task_id {
+            .Some(v) => w.field_i64("taskId", v),
+            .None => w.field_null("taskId"),
+        }
+    }
+    for f in move extras {
+        let ok = try {
+            w.field_raw(f.key, f.raw)?
+            true
+        } catch {
+            std.json.Bad { .. } => false,
+        }
+        if !ok {
+            return .None
+        }
+    }
+    w.end_object()
+    let encoded = w.finish()
+    .Some(RealtimeRow { id_key: realtime_id_key(id_val), json: move encoded })
+}
+
+priv fn parse_realtime_topic_array(topic: str, arr_cur: std.json.Cursor) -> Vec<RealtimeRow> {
+    let out: Vec<RealtimeRow> = []
+    let k = try { arr_cur.kind()? } catch { std.json.Bad { .. } => return out }
+    if k != .Array {
+        return out
+    }
+    let cur = arr_cur
+    while out.len() < REALTIME_MAX_ROWS {
+        let next = try { cur.next_elem()? } catch { std.json.Bad { .. } => break }
+        let .Some(elem) = next else { break }
+        let raw_slice = try { elem.raw()? } catch { std.json.Bad { .. } => continue }
+        if normalize_realtime_row(topic, raw_slice) is .Some(row) {
+            out.push(move row)
+        }
+    }
+    out
+}
+
+/// Parses a JSON snapshot string into normalized `tasks` and `workers` rows (each capped at
+/// [[REALTIME_MAX_ROWS]] = 200). Accepts:
+/// - `{"tasks": [...], "workers": [...]}` (either field optional)
+/// - `[...]` (treated as `tasks` array with empty `workers`)
+/// - `""` (empty snapshot)
+priv fn parse_realtime_snapshot(snapshot_json: str) -> RealtimeSnapshot {
+    let trimmed = snapshot_json.trim()
+    if trimmed.is_empty() {
+        return RealtimeSnapshot { tasks: [], workers: [] }
+    }
+    let bytes: [u8] = trimmed
+    let root = std.json.Cursor.new(bytes)
+    let kind = try { root.kind()? } catch { std.json.Bad { .. } => return RealtimeSnapshot { tasks: [], workers: [] } }
+    match kind {
+        .Array => RealtimeSnapshot {
+            tasks: parse_realtime_topic_array("tasks", root),
+            workers: [],
+        },
+        .Object => {
+            let tasks: Vec<RealtimeRow> = match (try root.opt_field("tasks")) {
+                .Ok(.Some(tc)) => parse_realtime_topic_array("tasks", tc),
+                _ => [],
+            }
+            let workers: Vec<RealtimeRow> = match (try root.opt_field("workers")) {
+                .Ok(.Some(wc)) => parse_realtime_topic_array("workers", wc),
+                _ => [],
+            }
+            RealtimeSnapshot { tasks: move tasks, workers: move workers }
+        },
+        _ => RealtimeSnapshot { tasks: [], workers: [] },
+    }
+}
+
+priv fn realtime_encode_snapshot_event(topic: str, rows: [RealtimeRow]) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str("{\"topic\":\"")
+    out.push_str(topic)
+    out.push_str("\",\"type\":\"snapshot\",\"data\":[")
+    for i in 0u64..rows.len() {
+        if i > 0u64 {
+            out.push_byte(',')
+        }
+        out.push_str(rows[i].json)
+    }
+    out.push_str("]}")
+    out.to_str() ?? ""
+}
+
+priv fn realtime_encode_row_event(topic: str, kind: str, row_json: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str("{\"topic\":\"")
+    out.push_str(topic)
+    out.push_str("\",\"type\":\"")
+    out.push_str(kind)
+    out.push_str("\",\"data\":")
+    out.push_str(row_json)
+    out.push_byte('}')
+    out.to_str() ?? ""
+}
+
+priv fn realtime_find_row_by_id(rows: [RealtimeRow], id_key: str) -> Option<u64> {
+    for i in 0u64..rows.len() {
+        if rows[i].id_key == id_key {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Computes exact upstream `activity.rs::topic_events` JSON messages (`snapshot`, `add`,
+/// `update`, `remove`) between `previous` and `current`.
+priv fn realtime_topic_events(
+    topic: str,
+    previous: Option<[RealtimeRow]>,
+    current: [RealtimeRow],
+) -> Vec<str> {
+    let .Some(prev) = previous else {
+        return [realtime_encode_snapshot_event(topic, current)]
+    }
+    let events: Vec<str> = []
+    for i in 0u64..current.len() {
+        let row = current[i]
+        match realtime_find_row_by_id(prev, row.id_key) {
+            .None => events.push(realtime_encode_row_event(topic, "add", row.json)),
+            .Some(idx) => {
+                if prev[idx].json != row.json {
+                    events.push(realtime_encode_row_event(topic, "update", row.json))
+                }
+            }
+        }
+    }
+    for i in 0u64..prev.len() {
+        let old = prev[i]
+        if realtime_find_row_by_id(current, old.id_key).is_none() {
+            events.push(realtime_encode_row_event(topic, "remove", old.json))
+        }
+    }
+    events
+}
+
+// ---------------------------------------------------------------------------
+// RFC 6455 WebSocket handshake and live multiplexed hub (/ws/realtime, /api/ws)
+// ---------------------------------------------------------------------------
+
+priv fn ws_header_has_token(value: str, token: str) -> bool {
+    for part in value.split(",") {
+        if std.text.eq_ignore_ascii_case(part.trim(), token) {
+            return true
+        }
+    }
+    false
+}
+
+/// Validates RFC 6455 §4.2 client upgrade headers and returns the `Sec-WebSocket-Accept` key
+/// or an HTTP error response (`405` / `400`).
+priv fn validate_ws_upgrade(req: http.Request) -> Result<str, http.Response> {
+    if req.method() != .Get {
+        return .Err(http.Response.empty(405u16)
+            .with_header("Allow", "GET")
+            .with_header("Cache-Control", "private, no-store"))
+    }
+    let conn = req.header("connection") ?? ""
+    if !ws_header_has_token(conn, "upgrade") {
+        return .Err(api_error_reply(400u16, "invalid websocket handshake", false))
+    }
+    let upgrade = req.header("upgrade") ?? ""
+    if !ws_header_has_token(upgrade, "websocket") {
+        return .Err(api_error_reply(400u16, "invalid websocket handshake", false))
+    }
+    let version = (req.header("sec-websocket-version") ?? "").trim()
+    if version != "13" {
+        return .Err(api_error_reply(400u16, "invalid websocket handshake", false)
+            .with_header("Sec-WebSocket-Version", "13"))
+    }
+    let key = req.header("sec-websocket-key") ?? ""
+    let accept = http.websocket_accept_key(key)
+    if accept.is_empty() {
+        return .Err(api_error_reply(400u16, "invalid websocket handshake", false))
+    }
+    .Ok(move accept)
+}
+
+priv fn ws_upgrade_response_head(accept: str) -> http.ResponseHead {
+    let head = http.ResponseHead.new(101u16)
+    try {
+        head.headers.set("Upgrade", "websocket")?
+        head.headers.set("Connection", "Upgrade")?
+        head.headers.set("Sec-WebSocket-Accept", accept)?
+    } catch {
+        err => { let _ = err }
+    }
+    head
+}
+
+priv struct WsPendingUpgrade {
+    priv request_id: u64
+    priv topics: Vec<str>
+    priv tasks_prev: Vec<RealtimeRow>
+    priv workers_prev: Vec<RealtimeRow>
+    priv initial_wire: Vec<u8>
+    priv session_token: str
+    priv snapshot_seq: u64
+}
+
+priv linear struct WsIncomingClient {
+    priv fd: std.os.Fd
+    priv buffered: std.bytes.Bytes
+    priv topics: Vec<str>
+    priv tasks_prev: Vec<RealtimeRow>
+    priv workers_prev: Vec<RealtimeRow>
+    priv initial_wire: Vec<u8>
+    priv session_token: str
+    priv snapshot_seq: u64
+}
+
+priv fn ws_drop_incoming(move item: WsIncomingClient) needs { std.sys.Net } {
+    let WsIncomingClient { fd, .. } = move item
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv linear struct WsHubShared {
+    priv pending: Vec<WsPendingUpgrade>
+    priv incoming: Vec<WsIncomingClient>
+    priv waker: Option<std.sys.Waker>
+    priv runner_active: bool
+    priv client_count: u64
+    priv snapshot_seq: u64
+    priv latest_snapshot_json: str
+    priv revoked_sessions: Vec<str>
+}
+
+/// Thread-safe handle connecting `http.Exchange` (`handle` + `on_upgrade`), task publishers
+/// (`ws_realtime_publish`), session revokers (`ws_realtime_revoke_session`), and the multiplexed
+/// poller loop (`ws_realtime_run`).
+priv struct WsHub {
+    priv state: std.sync.Mutex<WsHubShared>
+}
+
+priv fn ws_hub_new() -> WsHub {
+    WsHub {
+        state: std.sync.Mutex.new(WsHubShared {
+            pending: [],
+            incoming: Vec.new_linear<WsIncomingClient>(),
+            waker: .None,
+            runner_active: false,
+            client_count: 0u64,
+            snapshot_seq: 0u64,
+            latest_snapshot_json: "",
+            revoked_sessions: [],
+        }),
+    }
+}
+
+priv fn ws_wake_and_release(move opt: Option<std.sys.Waker>) {
+    match move opt {
+        .Some(w) => {
+            w.wake()
+            w.release()
+        }
+        .None => ()
+    }
+}
+
+priv fn ws_release_opt_waker(move opt: Option<std.sys.Waker>) {
+    match move opt {
+        .Some(w) => w.release(),
+        .None => (),
+    }
+}
+
+/// Releases all owned resources (queued sockets and waker) held by `hub`.
+/// Call strictly outside tracked mutexes after `ws_realtime_run` has exited.
+priv fn ws_hub_close(move hub: WsHub) needs { std.sys.Net } {
+    let WsHub { state } = move hub
+    let WsHubShared { incoming, waker, .. } = state.into_inner()
+    incoming.drain_with { move item => ws_drop_incoming(move item) }
+    ws_release_opt_waker(move waker)
+}
+
+priv fn ws_encode_close_frame(code: u16) -> std.bytes.Bytes {
+    let payload: [u8; 2] = [((code >> 8u16) & 0xFFu16).to_u8(), (code & 0xFFu16).to_u8()]
+    http.ws_encode_frame(true, http.WS_OPCODE_CLOSE, payload, .None)
+}
+
+priv fn ws_encode_initial_snapshot(topics: [str], snap: RealtimeSnapshot) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0u64..topics.len() {
+        let topic = topics[i]
+        let payload = if topic == "tasks" {
+            realtime_encode_snapshot_event("tasks", snap.tasks.view_of())
+        } else {
+            realtime_encode_snapshot_event("workers", snap.workers.view_of())
+        }
+        let pb: [u8] = payload
+        http.ws_encode_frame_into(mut out, true, http.WS_OPCODE_TEXT, pb, .None)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Validates a WebSocket upgrade request for `/ws/realtime` or `/api/ws` (post-auth,
+/// post-same-origin) and stages initial snapshot frames derived from `snapshot_json`.
+priv fn ws_realtime_outcome(
+    hub: WsHub,
+    request_id: u64,
+    req: http.Request,
+    snapshot_json: str,
+    session_token: str = "",
+) -> http.Outcome {
+    let accept = match validate_ws_upgrade(req) {
+        .Ok(a) => move a,
+        .Err(resp) => return .Reply(move resp),
+    }
+    let query = std.text.from_utf8_slice(req.query()) ?? ""
+    let topics = parse_realtime_topics(query)
+    let snap = parse_realtime_snapshot(snapshot_json)
+    let initial_wire = ws_encode_initial_snapshot(topics.view_of(), snap)
+
+    let accepted = hub.state.with { mut st =>
+        if st.client_count >= REALTIME_MAX_CLIENTS {
+            false
+        } else {
+            if st.pending.len() >= REALTIME_MAX_PENDING_UPGRADES {
+                match (try st.pending.remove(0u64)) {
+                    .Ok(_) => ()
+                    .Err(_) => ()
+                }
+            }
+            st.pending.push(WsPendingUpgrade {
+                request_id,
+                topics: move topics,
+                tasks_prev: move snap.tasks,
+                workers_prev: move snap.workers,
+                initial_wire: move initial_wire,
+                session_token: session_token.clone(),
+                snapshot_seq: st.snapshot_seq,
+            })
+            true
+        }
+    }
+    if !accepted {
+        return .Reply(api_error_reply(503u16, "too many realtime connections", false))
+    }
+    .Upgrade {
+        head: ws_upgrade_response_head(accept),
+        flight: http.FlightId.new(request_id),
+    }
+}
+
+/// Hands a detached `101 Switching Protocols` socket from `Exchange.on_upgrade` into `hub`.
+/// Non-blocking when `ws_realtime_run` is active; when no runner is attached, writes the initial
+/// snapshot frames plus a clean `1000` close frame and closes the socket immediately.
+/// Call strictly outside other tracked mutexes so `Waker.wake()` satisfies Blood lockdep.
+priv fn ws_realtime_on_upgrade(
+    hub: WsHub,
+    flight: http.FlightId,
+    move detached: http.DetachedConn,
+) -> Option<http.DetachedConn> needs { std.sys.Net } {
+    let req_id = flight.raw()
+    let pending_opt: Option<WsPendingUpgrade> = hub.state.with { mut st =>
+        let found: Option<WsPendingUpgrade> = .None
+        for i in 0u64..st.pending.len() {
+            if st.pending[i].request_id == req_id {
+                found = try { .Some(st.pending.remove(i)?) } catch { NotFound { .. } => .None }
+                break
+            }
+        }
+        found
+    }
+    let .Some(pending) = pending_opt else {
+        return .Some(move detached)
+    }
+
+    let (fd, buffered) = http.DetachedConn.into_fd(move detached)
+    let WsPendingUpgrade {
+        topics,
+        tasks_prev,
+        workers_prev,
+        initial_wire,
+        session_token,
+        snapshot_seq,
+        ..
+    } = move pending
+
+    let wake_opt: Option<std.sys.Waker> = hub.state.with { mut st =>
+        if st.runner_active && st.client_count + st.incoming.len_linear() < REALTIME_MAX_CLIENTS {
+            std.sys.Net.set_nonblocking(fd, true) ?? ()
+            st.incoming.push_linear(WsIncomingClient {
+                fd,
+                buffered,
+                topics,
+                tasks_prev,
+                workers_prev,
+                initial_wire,
+                session_token,
+                snapshot_seq,
+            })
+            match st.waker {
+                .Some(w) => .Some(w.share()),
+                .None => .None,
+            }
+        } else {
+            // No live runner (or at capacity): flush initial snapshot + clean close directly.
+            std.sys.Net.set_nonblocking(fd, false) ?? ()
+            if !initial_wire.is_empty() {
+                std.sys.Net.send(fd, initial_wire.view_of()) ?? ()
+            }
+            let close_f = ws_encode_close_frame(1000u16)
+            std.sys.Net.send(fd, close_f.view_of()) ?? ()
+            std.sys.Net.close_quiet(move fd)
+            .None
+        }
+    }
+    ws_wake_and_release(move wake_opt)
+    .None
+}
+
+/// Publishes a fresh JSON snapshot to all connected WebSocket clients in `hub`.
+/// Call strictly outside other tracked mutexes.
+priv fn ws_realtime_publish(hub: WsHub, snapshot_json: str) {
+    let wake_opt: Option<std.sys.Waker> = hub.state.with { mut st =>
+        st.latest_snapshot_json = snapshot_json.clone()
+        st.snapshot_seq += 1u64
+        match st.waker {
+            .Some(w) => .Some(w.share()),
+            .None => .None,
+        }
+    }
+    ws_wake_and_release(move wake_opt)
+}
+
+/// Marks `session_token` revoked so any live WebSocket authenticated by that cookie disconnects
+/// promptly with Close `1008 Policy Violation`. Call strictly outside other tracked mutexes.
+priv fn ws_realtime_revoke_session(hub: WsHub, session_token: str) {
+    if session_token.is_empty() {
+        return
+    }
+    let wake_opt: Option<std.sys.Waker> = hub.state.with { mut st =>
+        if !st.revoked_sessions.contains(session_token) {
+            if st.revoked_sessions.len() >= REALTIME_MAX_REVOKED_SESSIONS {
+                match (try st.revoked_sessions.remove(0u64)) {
+                    .Ok(_) => ()
+                    .Err(_) => ()
+                }
+            }
+            st.revoked_sessions.push(session_token.clone())
+        }
+        match st.waker {
+            .Some(w) => .Some(w.share()),
+            .None => .None,
+        }
+    }
+    ws_wake_and_release(move wake_opt)
+}
+
+/// Current number of active WebSocket clients managed by `hub`.
+priv fn ws_realtime_client_count(hub: WsHub) -> u64 {
+    hub.state.with { st => st.client_count }
+}
+
+priv linear struct WsLiveClient {
+    priv token_id: u64
+    priv fd: std.os.Fd
+    priv rx: std.bytes.Bytes
+    priv tx: std.bytes.Bytes
+    priv tx_at: u64
+    priv topics: Vec<str>
+    priv tasks_prev: Vec<RealtimeRow>
+    priv workers_prev: Vec<RealtimeRow>
+    priv session_token: str
+    priv heartbeat: WsHeartbeat
+    priv next_ping_ns: u64
+    priv write_since_ns: Option<u64>
+    priv closing: bool
+    priv interest_writable: bool
+}
+
+priv fn ws_close_live_client(mut poller: std.sys.Poller, move c: WsLiveClient) needs { std.sys.Net, std.sys.Poll } {
+    let WsLiveClient { fd, .. } = move c
+    match (try std.sys.Poll.deregister_fd(mut poller, fd.borrow())) {
+        .Ok(_) => ()
+        .Err(_) => ()
+    }
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn ws_client_queue_frame(mut c: WsLiveClient, opcode: u8, payload: [u8], now_ns: u64) -> bool {
+    let pending = if c.tx_at < c.tx.len() { c.tx.len() - c.tx_at } else { 0u64 }
+    let needed = payload.len() + 14u64
+    if pending + needed > REALTIME_MAX_CLIENT_TX_BYTES {
+        return false
+    }
+    if c.tx_at > 0u64 && c.tx_at >= c.tx.len() {
+        c.tx.clear()
+        c.tx_at = 0u64
+    } else if c.tx_at >= 65_536u64 {
+        c.tx.consume(c.tx_at)
+        c.tx_at = 0u64
+    }
+    http.ws_encode_frame_into(mut c.tx, true, opcode, payload, .None)
+    if c.write_since_ns.is_none() {
+        c.write_since_ns = .Some(now_ns)
+    }
+    true
+}
+
+priv fn ws_client_flush(mut c: WsLiveClient, now_ns: u64) -> bool needs { std.sys.Net } {
+    while c.tx_at < c.tx.len() {
+        let res: Result<u64, std.sys.IoError> = try {
+            std.sys.Net.send_from(c.fd, c.tx, c.tx_at)?
+        }
+        match res {
+            .Ok(n) => {
+                if n == 0u64 {
+                    return false
+                }
+                c.tx_at += n
+                c.write_since_ns = if c.tx_at < c.tx.len() { .Some(now_ns) } else { .None }
+            }
+            .Err(err) => {
+                if err.kind == .WouldBlock || err.kind.is_interrupted() {
+                    break
+                }
+                return false
+            }
+        }
+    }
+    if c.tx_at >= c.tx.len() {
+        c.tx.clear()
+        c.tx_at = 0u64
+        c.write_since_ns = .None
+        if c.closing {
+            return false
+        }
+    }
+    true
+}
+
+priv fn ws_client_sync_interest(mut poller: std.sys.Poller, mut c: WsLiveClient) -> bool needs { std.sys.Poll } {
+    let want_w = c.tx_at < c.tx.len()
+    if want_w == c.interest_writable {
+        return true
+    }
+    let interest = if want_w {
+        std.sys.Interest.of(.Readable).with(.Writable)
+    } else {
+        std.sys.Interest.of(.Readable)
+    }
+    let res: Result<(), std.sys.IoError> = try {
+        std.sys.Poll.modify_fd(mut poller, c.fd.borrow(), std.sys.Token { raw: c.token_id }, interest)?
+    }
+    if res is .Err(_) {
+        return false
+    }
+    c.interest_writable = want_w
+    true
+}
+
+/// Processes complete incoming WebSocket frames already buffered in `c.rx`.
+/// Returns `false` when the connection should be closed.
+priv fn ws_client_process_rx(mut c: WsLiveClient, now_ns: u64) -> bool {
+    loop {
+        let dec = http.ws_decode_frame(c.rx.view_of(), REALTIME_MAX_CLIENT_RX_BYTES)
+        match move dec {
+            .Incomplete => return true,
+            .TooLarge { .. } => {
+                let code: [u8; 2] = [0x03u8, 0xF1u8] // 1009 Message Too Big
+                let _ = ws_client_queue_frame(mut c, http.WS_OPCODE_CLOSE, code, now_ns)
+                c.closing = true
+                return true
+            }
+            .Malformed => {
+                let code: [u8; 2] = [0x03u8, 0xEAu8] // 1002 Protocol Error
+                let _ = ws_client_queue_frame(mut c, http.WS_OPCODE_CLOSE, code, now_ns)
+                c.closing = true
+                return true
+            }
+            .Frame { frame, consumed } => {
+                c.rx.consume(consumed)
+                if !frame.masked {
+                    let code: [u8; 2] = [0x03u8, 0xEAu8] // 1002 Protocol Error (RFC 6455 §5.1)
+                    let _ = ws_client_queue_frame(mut c, http.WS_OPCODE_CLOSE, code, now_ns)
+                    c.closing = true
+                    return true
+                }
+                ws_heartbeat_receive(mut c.heartbeat, frame.opcode, frame.payload.view_of())
+                if frame.opcode == http.WS_OPCODE_PING {
+                    if !ws_client_queue_frame(mut c, http.WS_OPCODE_PONG, frame.payload.view_of(), now_ns) {
+                        return false
+                    }
+                } else if frame.opcode == http.WS_OPCODE_CLOSE {
+                    let reply_payload: [u8] = if frame.payload.len() >= 2u64 {
+                        frame.payload.view_of()[0u64..2u64]
+                    } else {
+                        b""
+                    }
+                    let _ = ws_client_queue_frame(mut c, http.WS_OPCODE_CLOSE, reply_payload, now_ns)
+                    c.closing = true
+                    return true
+                }
+            }
+        }
+    }
+}
+
+priv fn ws_client_read(mut c: WsLiveClient, now_ns: u64) -> bool needs { std.sys.Net } {
+    loop {
+        if c.rx.len() >= REALTIME_MAX_CLIENT_RX_BYTES {
+            let code: [u8; 2] = [0x03u8, 0xF1u8] // 1009
+            let _ = ws_client_queue_frame(mut c, http.WS_OPCODE_CLOSE, code, now_ns)
+            c.closing = true
+            return true
+        }
+        let room = REALTIME_MAX_CLIENT_RX_BYTES - c.rx.len()
+        let want = if room < 8_192u64 { room } else { 8_192u64 }
+        let res: Result<u64, std.sys.IoError> = try {
+            std.sys.Net.recv_upto(c.fd, mut c.rx, want)?
+        }
+        match res {
+            .Ok(0u64) => return false,
+            .Ok(_) => {
+                if !ws_client_process_rx(mut c, now_ns) {
+                    return false
+                }
+                if c.closing {
+                    return true
+                }
+            }
+            .Err(err) => {
+                if err.kind == .WouldBlock || err.kind.is_interrupted() {
+                    return true
+                }
+                return false
+            }
+        }
+    }
+}
+
+priv fn ws_client_apply_snapshot(mut c: WsLiveClient, snap: RealtimeSnapshot, now_ns: u64) -> bool {
+    let tasks_cur = snap.tasks.view_of()
+    let workers_cur = snap.workers.view_of()
+    for topic in c.topics {
+        let events = if topic == "tasks" {
+            let evs = realtime_topic_events("tasks", .Some(c.tasks_prev.view_of()), tasks_cur)
+            if !evs.is_empty() {
+                c.tasks_prev = tasks_cur.to_vec()
+            }
+            move evs
+        } else {
+            let evs = realtime_topic_events("workers", .Some(c.workers_prev.view_of()), workers_cur)
+            if !evs.is_empty() {
+                c.workers_prev = workers_cur.to_vec()
+            }
+            move evs
+        }
+        for msg in move events {
+            let mb: [u8] = msg
+            if !ws_client_queue_frame(mut c, http.WS_OPCODE_TEXT, mb, now_ns) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// Runs the multiplexed non-blocking WebSocket poller loop for `hub` until `stop` closes.
+/// Spawn inside `run_server`'s `scope { ... }` alongside `scan_timer`.
+priv fn ws_realtime_run(
+    hub: WsHub,
+    stop: std.sync.Channel<()>,
+    heartbeat_ms: u64,
+    authorized_stream: (str) -> bool,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let poller_res: Result<std.sys.Poller, std.sys.IoError> = try { std.sys.Poll.open()? }
+    let .Ok(poller) = poller_res else { return }
+    let waker_res: Result<std.sys.Waker, std.sys.IoError> = try {
+        poller.waker(std.sys.Token { raw: REALTIME_WAKE_TOKEN })?
+    }
+    let .Ok(waker) = waker_res else {
+        match (try std.sys.Poll.close(mut poller)) {
+            .Ok(_) => ()
+            .Err(_) => ()
+        }
+        return
+    }
+
+    let prev_waker: Option<std.sys.Waker> = hub.state.with { mut st =>
+        st.runner_active = true
+        std.mem.replace(mut st.waker, .Some(move waker))
+    }
+    ws_release_opt_waker(move prev_waker)
+
+    let hb_ns = (if heartbeat_ms == 0u64 { REALTIME_HEARTBEAT_MS } else { heartbeat_ms }) * 1_000_000u64
+    let write_timeout_ns = REALTIME_WRITE_TIMEOUT_MS * 1_000_000u64
+    let clients = Vec.new_linear<WsLiveClient>()
+    let next_token: u64 = 1u64
+    let applied_seq: u64 = 0u64
+    let last_snap: Option<RealtimeSnapshot> = .None
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(64u64)
+
+    while !stop.is_closed() {
+        let now_ns = std.sys.Clock.now()
+
+        // 1. Adopt newly upgraded detached sockets.
+        let batch = hub.state.with { mut st =>
+            std.mem.replace(mut st.incoming, Vec.new_linear<WsIncomingClient>())
+        }
+        batch.drain_with { move inc =>
+            let WsIncomingClient {
+                fd,
+                buffered,
+                topics,
+                tasks_prev,
+                workers_prev,
+                initial_wire,
+                session_token,
+                snapshot_seq,
+            } = move inc
+            let tid = next_token
+            next_token += 1u64
+            let tx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(initial_wire.len())
+            tx.push_bytes(initial_wire.view_of())
+            let want_w = tx.len() > 0u64
+            let interest = if want_w {
+                std.sys.Interest.of(.Readable).with(.Writable)
+            } else {
+                std.sys.Interest.of(.Readable)
+            }
+            let reg: Result<(), std.sys.IoError> = try {
+                std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: tid }, interest)?
+            }
+            if reg is .Err(_) {
+                std.sys.Net.close_quiet(move fd)
+            } else {
+                let c = WsLiveClient {
+                    token_id: tid,
+                    fd,
+                    rx: buffered,
+                    tx,
+                    tx_at: 0u64,
+                    topics,
+                    tasks_prev,
+                    workers_prev,
+                    session_token,
+                    heartbeat: WsHeartbeat {},
+                    next_ping_ns: now_ns + hb_ns,
+                    write_since_ns: if want_w { .Some(now_ns) } else { .None },
+                    closing: false,
+                    interest_writable: want_w,
+                }
+                let alive = true
+                if snapshot_seq < applied_seq {
+                    if last_snap is .Some(snap) {
+                        alive = ws_client_apply_snapshot(mut c, snap, now_ns)
+                    }
+                }
+                if alive {
+                    alive = ws_client_process_rx(mut c, now_ns)
+                        && ws_client_flush(mut c, now_ns)
+                        && ws_client_sync_interest(mut poller, mut c)
+                }
+                if alive {
+                    clients.push_linear(move c)
+                } else {
+                    ws_close_live_client(mut poller, move c)
+                }
+            }
+        }
+
+        // 2. Check for published snapshots and revoked sessions.
+        let (pub_opt, revoked): (Option<(u64, str)>, Vec<str>) = hub.state.with { mut st =>
+            let snap_update: Option<(u64, str)> = if st.snapshot_seq > applied_seq {
+                .Some((st.snapshot_seq, st.latest_snapshot_json.clone()))
+            } else {
+                .None
+            }
+            let rev = st.revoked_sessions.clone()
+            (move snap_update, move rev)
+        }
+        let parsed_update: Option<RealtimeSnapshot> = match pub_opt {
+            .Some((seq, json_str)) => {
+                applied_seq = seq
+                let parsed = parse_realtime_snapshot(json_str)
+                last_snap = .Some(parsed.clone())
+                .Some(move parsed)
+            }
+            .None => .None,
+        }
+
+        // 3. Apply revocations, deltas, heartbeats, and write timeouts across active clients.
+        let kept = Vec.new_linear<WsLiveClient>()
+        clients.drain_with { move c =>
+            let alive = true
+            if !c.closing && !c.session_token.is_empty() && (revoked.contains(c.session_token) || !authorized_stream(c.session_token)) {
+                let code: [u8; 2] = [0x03u8, 0xF0u8] // 1008 Policy Violation
+                let _ = ws_client_queue_frame(mut c, http.WS_OPCODE_CLOSE, code, now_ns)
+                c.closing = true
+            }
+            if alive && !c.closing {
+                if parsed_update is .Some(snap) {
+                    alive = ws_client_apply_snapshot(mut c, snap, now_ns)
+                }
+            }
+            if alive && !c.closing && now_ns >= c.next_ping_ns {
+                if ws_heartbeat_next_ping(mut c.heartbeat) {
+                    alive = ws_client_queue_frame(mut c, http.WS_OPCODE_PING, b"", now_ns)
+                    c.next_ping_ns = now_ns + hb_ns
+                } else {
+                    alive = false
+                }
+            }
+            if alive {
+                if c.write_since_ns is .Some(since) && now_ns >= since && now_ns - since >= write_timeout_ns {
+                    alive = false
+                }
+            }
+            if alive {
+                alive = ws_client_flush(mut c, now_ns) && ws_client_sync_interest(mut poller, mut c)
+            }
+            if alive {
+                kept.push_linear(move c)
+            } else {
+                ws_close_live_client(mut poller, move c)
+            }
+        }
+        clients = move kept
+
+        let cur_count = clients.len_linear()
+        hub.state.with { mut st => st.client_count = cur_count }
+
+        if stop.is_closed() {
+            break
+        }
+
+        // 4. Wait for socket readiness or wake signal.
+        match (try std.sys.Poll.wait(mut poller, mut events, .Some(REALTIME_POLL_TICK_NS))) {
+            .Ok(_) => ()
+            .Err(_) => ()
+        }
+        let after_ns = std.sys.Clock.now()
+
+        for ev in events {
+            if ev.token.raw == REALTIME_WAKE_TOKEN {
+                continue
+            }
+            let target = ev.token.raw
+            let idx_opt: Option<u64> = .None
+            for i in 0u64..clients.len_linear() {
+                if clients.view_linear()[i].token_id == target {
+                    idx_opt = .Some(i)
+                    break
+                }
+            }
+            let .Some(idx) = idx_opt else { continue }
+            let .Ok(c) = (try clients.swap_remove(idx)) else { continue }
+            let alive = !ev.error
+            if alive && (ev.readable || ev.hangup) {
+                alive = ws_client_read(mut c, after_ns)
+            }
+            if alive && (ev.writable || c.tx_at < c.tx.len()) {
+                alive = ws_client_flush(mut c, after_ns)
+            }
+            if alive {
+                alive = ws_client_sync_interest(mut poller, mut c)
+            }
+            if alive {
+                clients.push_linear(move c)
+            } else {
+                ws_close_live_client(mut poller, move c)
+            }
+        }
+    }
+
+    // Shutdown: best-effort Close 1001 Going Away and close all sockets cleanly.
+    let going_away = ws_encode_close_frame(1001u16)
+    clients.drain_with { move c =>
+        match (try std.sys.Net.send_from(c.fd, going_away, 0u64)) {
+            .Ok(_) => ()
+            .Err(_) => ()
+        }
+        ws_close_live_client(mut poller, move c)
+    }
+    let old_waker: Option<std.sys.Waker> = hub.state.with { mut st =>
+        st.runner_active = false
+        st.client_count = 0u64
+        std.mem.replace(mut st.waker, .None)
+    }
+    ws_release_opt_waker(move old_waker)
+    match (try std.sys.Poll.close(mut poller)) {
+        .Ok(_) => ()
+        .Err(_) => ()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SSE transport (/api/settings/titledb/progress)
+// ---------------------------------------------------------------------------
+
+/// Extracts initial SSE data payloads from `snapshot_json`, always starting with
+/// upstream's `"[titledb] connected, listening for progress..."`.
+priv fn titledb_sse_initial_messages(snapshot_json: str) -> Vec<str> {
+    let out: Vec<str> = [SSE_TITLEDB_CONNECTED]
+    let trimmed = snapshot_json.trim()
+    if trimmed.is_empty() {
+        return out
+    }
+    let bytes: [u8] = trimmed
+    let root = std.json.Cursor.new(bytes)
+    let kind = try { root.kind()? } catch { std.json.Bad { .. } => {
+        out.push(trimmed.clone())
+        return out
+    } }
+    if kind == .Object {
+        let list_opt: Option<std.json.Cursor> = match (try root.opt_field("events")) {
+            .Ok(.Some(ec)) => .Some(ec),
+            _ => match (try root.opt_field("messages")) {
+                .Ok(.Some(mc)) => .Some(mc),
+                _ => .None,
+            },
+        }
+        if list_opt is .Some(arr) {
+            let ak = try { arr.kind()? } catch { std.json.Bad { .. } => .Null }
+            if ak == .Array {
+                let cur = arr
+                while out.len() < SSE_MAX_INITIAL_MESSAGES {
+                    let next = try { cur.next_elem()? } catch { std.json.Bad { .. } => break }
+                    let .Some(el) = next else { break }
+                    let s = try { el.as_str()? } catch { std.json.Bad { .. } => continue }
+                    out.push(move s)
+                }
+                return out
+            }
+        }
+        if (try root.opt_str("message")) is .Ok(.Some(msg)) {
+            if !msg.is_empty() {
+                out.push(move msg)
+                return out
+            }
+        }
+    }
+    out.push(trimmed.clone())
+    out
+}
+
+/// Formats a single-shot `text/event-stream` HTTP 200 response for `/api/settings/titledb/progress`
+/// (used under `TestServer` or when `http.SseHub.None` is active).
+priv fn titledb_progress_sse_reply(req: http.Request, snapshot_json: str) -> http.Response {
+    if req.method() != .Get {
+        return http.Response.empty(405u16)
+            .with_header("Allow", "GET")
+            .with_header("Cache-Control", "private, no-store")
+    }
+    let body: std.bytes.Bytes = std.bytes.Bytes.new()
+    for msg in titledb_sse_initial_messages(snapshot_json) {
+        http.sse_event(mut body, "", "", msg)
+    }
+    let text = body.to_str() ?? ""
+    http.Response.ok(move text)
+        .with_content_type("text/event-stream")
+        .with_header("Cache-Control", "no-cache")
+        .with_header("X-Accel-Buffering", "no")
+}
+
+/// Handles `GET /api/settings/titledb/progress` (post-auth, post-same-origin).
+/// Under an active `http.SseHub.Memory(...)`, subscribes `meta.conn_id`, queues the initial
+/// connected + snapshot messages, and returns `http.Outcome.Sse` with 15s keep-alive heartbeats.
+/// Under `http.SseHub.None`, falls back to [[titledb_progress_sse_reply]].
+///
+/// **Lockdep requirement:** Call without holding any tracked mutex (`SseHub.push_to` signals
+/// `OffloadWake`).
+priv fn titledb_progress_sse_outcome(
+    meta: http.RequestMeta,
+    req: http.Request,
+    snapshot_json: str,
+) -> http.Outcome needs { http.SseHub } {
+    if req.method() != .Get {
+        return .Reply(http.Response.empty(405u16)
+            .with_header("Allow", "GET")
+            .with_header("Cache-Control", "private, no-store"))
+    }
+    if !http.SseHub.is_active() {
+        return .Reply(titledb_progress_sse_reply(req, snapshot_json))
+    }
+    if !http.SseHub.subscribe(meta.conn_id, SSE_TITLEDB_TOPIC) {
+        return .Reply(api_error_reply(503u16, "too many sse subscribers", false))
+    }
+    for msg in move titledb_sse_initial_messages(snapshot_json) {
+        let _ = http.SseHub.push_to(meta.conn_id, http.SseFrame.data(move msg))
+    }
+    .Sse {
+        head: http.ResponseHead.sse(),
+        config: http.SseConfig {
+            max_queue_bytes: 262_144u64,
+            heartbeat_ms: SSE_HEARTBEAT_MS,
+            write_timeout_ms: 30_000u64,
+        },
+        flight: http.FlightId.new(meta.request_id),
+    }
+}
+
+/// Broadcasts a single progress line to all active `/api/settings/titledb/progress` SSE clients.
+/// Call without holding tracked mutexes.
+priv fn titledb_progress_publish(message: str) -> u64 needs { http.SseHub } {
+    http.SseHub.publish(SSE_TITLEDB_TOPIC, http.SseFrame.data(message.clone()))
+}
+
+/// Broadcasts upstream's lag warning message to `/api/settings/titledb/progress` SSE clients.
+priv fn titledb_progress_publish_lagged() -> u64 needs { http.SseHub } {
+    http.SseHub.publish(SSE_TITLEDB_TOPIC, http.SseFrame.data(SSE_TITLEDB_LAGGED.clone()))
+}

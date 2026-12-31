@@ -1,0 +1,96 @@
+namespace ownfoil
+
+priv fn assert_common_shell(html: str, expected_title: str, active_href: str) {
+    assert html.starts_with("<!doctype html>\n<html lang=\"en\" data-theme=\"dark\">")
+    assert html.ends_with("</script></body></html>")
+    assert html.contains("<title>Ownfoil — ${expected_title}</title>")
+    assert !html.contains("<!--theme-->")
+    assert html.contains("data-theme-picker")
+    assert html.contains("ownfoil-theme")
+    assert html.contains("<option value=\"dark\">Dark</option>")
+    assert html.contains("<option value=\"light\">Light</option>")
+    assert html.contains("<option value=\"ownfoil\">Ownfoil</option>")
+    assert html.contains("href=\"/admin\"")
+    assert html.contains("href=\"/setup\"")
+    assert html.contains("href=\"/profile\"")
+    assert html.contains("href=\"/admin/settings\"")
+    assert html.contains("href=\"/admin/tasks\"")
+    assert html.contains("href=\"/admin/stats\"")
+    assert html.contains("href=\"/logout\"")
+    assert html.contains("href=\"${active_href}\" aria-current=\"page\"")
+}
+
+priv fn assert_safe_scripts(html: str) {
+    assert !html.contains("innerHTML")
+    assert !html.contains("outerHTML")
+    assert !html.contains("insertAdjacentHTML")
+    assert !html.contains("document.write")
+    assert !html.contains("eval(")
+    assert !html.contains("new Function")
+}
+
+test "library page renders cohesive shell and safe catalog controls" {
+    let html = library_page()
+    assert_common_shell(html, "Library", "/admin")
+    assert_safe_scripts(html)
+    assert html.contains("<h1>Library</h1>")
+    assert html.contains("/api/catalog")
+    assert html.contains("/api/users")
+    assert html.contains("user/signup")
+    assert html.contains("library/scan")
+    assert html.contains("library/organize/preview")
+    assert html.contains("isSafeRelativeUrl")
+}
+
+test "settings page wires milestone 3 settings and user endpoints" {
+    let html = settings_page()
+    assert_common_shell(html, "Settings", "/admin/settings")
+    assert_safe_scripts(html)
+    assert html.contains("<h1>Settings</h1>")
+    assert html.contains("/api/settings")
+    assert html.contains("/api/settings/shop")
+    assert html.contains("/api/settings/services")
+    assert html.contains("/api/settings/library/watcher")
+    assert html.contains("/api/settings/library/paths")
+    assert html.contains("/api/library/scan")
+    assert html.contains("/api/library/organize/preview")
+    assert html.contains("/api/users")
+    assert html.contains("/api/user/signup")
+    assert html.contains("/api/user")
+    assert html.contains("polling_interval")
+    assert html.contains("discovery:{enabled:")
+}
+
+test "profile page wires profile api and role visibility" {
+    let html = profile_page()
+    assert_common_shell(html, "Profile", "/profile")
+    assert_safe_scripts(html)
+    assert html.contains("<h1>Profile</h1>")
+    assert html.contains("/api/profile")
+    assert html.contains("admin_access")
+    assert html.contains("shop_access")
+    assert html.contains("backup_access")
+    assert html.contains("data-admin-link")
+}
+
+test "stats page wires catalog api and breakdowns" {
+    let html = stats_page()
+    assert_common_shell(html, "Stats", "/admin/stats")
+    assert_safe_scripts(html)
+    assert html.contains("<h1>Library stats</h1>")
+    assert html.contains("/api/catalog")
+    assert html.contains("Files by content type")
+    assert html.contains("Files by format")
+    assert html.contains("Largest files")
+}
+
+test "tasks page wires tasks api and safe cancel endpoint" {
+    let html = tasks_page()
+    assert_common_shell(html, "Tasks", "/admin/tasks")
+    assert_safe_scripts(html)
+    assert html.contains("<h1>Tasks</h1>")
+    assert html.contains("/api/tasks")
+    assert html.contains("encodeURIComponent")
+    assert html.contains("+'/cancel'")
+    assert html.contains("/api/tasks/scan")
+}

@@ -1,112 +1,381 @@
 namespace ownfoil
 
+// Cohesive browser UI theme, navigation shell, and Library screen.
+// Builds on the shared MIT-licensed theme() from setup.blood.
+priv fn browser_theme() -> str {
+    let out = theme()
+    out.push(r###"<style>
+.brand{display:flex;align-items:center;gap:.75rem}.brand svg{width:1.65rem;height:1.65rem;flex:0 0 auto;color:var(--accent)}
+.section-head{display:flex;align-items:center;justify-content:space-between;gap:1rem;flex-wrap:wrap;margin-bottom:1rem}
+.section-head h2{margin:0}.toolbar{display:flex;align-items:center;gap:.75rem;flex-wrap:wrap;margin:0 0 1.25rem;padding:1rem 1.15rem;border:1px solid var(--border);border-radius:12px;background:var(--surface)}
+.toolbar input[type=search]{flex:2 1 220px}.toolbar select{flex:0 1 180px}.toolbar button{flex:0 0 auto}
+.entry-list{border:1px solid var(--border);border-radius:12px;background:var(--surface);overflow:hidden}
+.entry-list:empty{display:none}.entry{display:flex;align-items:center;gap:1rem;padding:1rem 1.25rem;border-bottom:1px solid var(--border);transition:background .15s}
+.entry:last-child{border-bottom:0}.entry:hover{background:var(--raised)}
+.entry-info{flex:1;min-width:0;overflow-wrap:anywhere}.entry-title{display:flex;align-items:center;gap:.5rem;flex-wrap:wrap;font-weight:600}
+.entry-meta{margin-top:.35rem;color:var(--muted);font:.8rem/1.5 ui-monospace,SFMono-Regular,monospace;overflow-wrap:anywhere}
+.entry-action{flex:0 0 auto;white-space:nowrap}
+.badge.ok{color:var(--success);border-color:var(--success)}.badge.warn{color:var(--accent);border-color:var(--accent)}.badge.err{color:var(--error);border-color:var(--error)}
+.role-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,220px),1fr));gap:1rem;margin-top:1rem}
+.role-card{padding:1rem 1.15rem;border:1px solid var(--border);border-radius:10px;background:var(--bg);display:flex;flex-direction:column;gap:.45rem}
+.role-card-head{display:flex;align-items:center;justify-content:space-between;gap:.75rem}.role-card p{margin:0;font-size:.82rem;color:var(--muted)}
+.kv-list{display:flex;flex-wrap:wrap;gap:.75rem 1.5rem;margin-top:1rem;padding-top:1rem;border-top:1px solid var(--border);font-size:.82rem;color:var(--muted)}
+.kv-list strong{color:var(--text);font-weight:600}.inline-actions{display:inline-flex;align-items:center;gap:.45rem;justify-content:flex-end;flex-wrap:wrap}
+.bar-cell{display:flex;align-items:center;gap:.65rem;min-width:8rem}.bar-track{flex:1;height:.45rem;border-radius:999px;background:var(--raised);overflow:hidden}
+.bar-fill{height:100%;border-radius:999px;background:var(--accent)}
+.status-bar{display:flex;align-items:center;justify-content:space-between;gap:1rem;flex-wrap:wrap;margin:0 0 1.25rem}
+.status-bar p{margin:0;color:var(--muted);font-size:.85rem}
+.admin-panel{margin:0 0 1.5rem;border:1px solid var(--border);border-radius:12px;background:var(--surface);padding:1rem 1.25rem}
+.admin-panel summary{font-weight:600;color:var(--text);font-size:.95rem}.admin-panel[open]>summary{margin-bottom:1rem}
+#management .user-row{display:flex;align-items:center;justify-content:space-between;gap:.75rem;padding:.65rem 0;border-bottom:1px solid var(--border);flex-wrap:wrap}
+#management .user-row:last-child{border-bottom:0}#feedback{margin-top:.85rem;color:var(--muted);white-space:pre-wrap;overflow-wrap:anywhere;max-height:15rem;overflow:auto;font-size:.82rem}
+#feedback:empty{display:none}.filter-select{width:auto;min-width:9.5rem}
+@media(max-width:620px){.entry{flex-wrap:wrap}.entry-info{flex-basis:100%}.toolbar input[type=search],.toolbar select,.toolbar button{flex:1 1 100%}}
+</style>"###)
+    out
+}
+
+priv fn browser_nav_link(href: str, label: str, active: bool, admin_only: bool) -> str {
+    let out = "<a href=\""
+    out.push(href)
+    out.push("\"")
+    if active {
+        out.push(" aria-current=\"page\"")
+    }
+    if admin_only {
+        out.push(" data-admin-link")
+    }
+    out.push(">")
+    out.push(label)
+    out.push("</a>")
+    out
+}
+
+priv fn browser_nav(active: str) -> str {
+    let out = "<nav class=\"nav\" aria-label=\"Main navigation\">"
+    out.push(browser_nav_link("/admin", "Library", active == "library", false))
+    out.push(browser_nav_link("/setup", "Setup", active == "setup", false))
+    out.push(browser_nav_link("/profile", "Profile", active == "profile", false))
+    out.push(browser_nav_link("/admin/settings", "Settings", active == "settings", true))
+    out.push(browser_nav_link("/admin/tasks", "Tasks", active == "tasks", true))
+    out.push(browser_nav_link("/admin/stats", "Stats", active == "stats", true))
+    out.push(r###"<label class="sr-only" for="theme">Color theme</label><select id="theme" class="theme" data-theme-picker><option value="dark">Dark</option><option value="light">Light</option><option value="ownfoil">Ownfoil</option></select><a href="/logout">Logout</a></nav>"###)
+    out
+}
+
+priv struct BrowserPage {
+    priv title: str
+    priv heading: str
+    priv subtitle: str
+    priv active: str
+    priv body_class: str = ""
+    priv main_class: str = "shell"
+    priv content: str
+    priv script: str
+}
+
+priv fn render_browser_page(page: BrowserPage) -> str {
+    let out = "<!doctype html>\n<html lang=\"en\" data-theme=\"dark\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Ownfoil — "
+    out.push(page.title)
+    out.push("</title>")
+    out.push(browser_theme())
+    out.push("</head><body")
+    if !page.body_class.is_empty() {
+        out.push(" class=\"")
+        out.push(page.body_class)
+        out.push("\"")
+    }
+    out.push("><main class=\"")
+    out.push(page.main_class)
+    out.push("\"><header class=\"header\"><div class=\"brand\"><svg viewBox=\"0 0 32 32\" fill=\"currentColor\" aria-hidden=\"true\"><path d=\"M1 14 29 2 17 30l-4-12 12-12-15 10z\"/></svg><div><h1>")
+    out.push(page.heading)
+    out.push("</h1><p>")
+    out.push(page.subtitle)
+    out.push("</p></div></div>")
+    out.push(browser_nav(page.active))
+    out.push("</header>")
+    out.push(page.content)
+    out.push("</main><script>")
+    out.push(page.script)
+    out.push("</script></body></html>")
+    out
+}
+
 priv fn library_page() -> str {
-    r##"<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Library · Ownfoil</title>
-<style>
-*{box-sizing:border-box}body{margin:0;background:#f6f7f9;color:#192838;font:15px system-ui,sans-serif}
-header{background:#152737;color:white}main,nav{max-width:1120px;margin:auto;padding:0 5%}
-nav,.tools,.entry,.title{display:flex;align-items:center;gap:16px}
-nav{height:70px;font-size:21px;font-weight:750;letter-spacing:-.7px}nav svg{width:30px}
-.title{margin:46px 0 24px}h1{font-size:36px;margin:0;letter-spacing:-1.6px}
-#count,small{font-size:14px;color:#577086}.tools{margin-bottom:20px;flex-wrap:wrap}
-input,select,button{color:inherit;border:1px solid #d5dee5;border-radius:8px;font:inherit;background:white;padding:11px 14px}
-input{flex:1;min-width:190px}button,a{cursor:pointer}button:hover,select:hover{border-color:#047664}
-.entry{background:white;padding:18px;border-bottom:1px solid #e0e6ea}.entry:first-child{border-radius:12px 12px 0 0}
-.entry:last-child{border-radius:0 0 12px 12px}.info{flex:1;min-width:0;overflow-wrap:anywhere}
-small{display:block;margin-top:6px}a{color:#006854;font-weight:650;text-decoration:none}
-a:hover{text-decoration:underline}#notice{padding:24px 0}main{padding-bottom:50px}
-@media(max-width:600px){.entry{flex-wrap:wrap}.info{flex-basis:100%}input{flex-basis:100%}h1{font-size:30px}}
-details{margin:0 0 24px}summary{cursor:pointer;color:#006854;font-weight:650}
-#management{padding:18px;background:white;border-radius:10px;margin-top:12px}
-#management form,#people div{display:flex;align-items:center;gap:12px;margin:12px 0;flex-wrap:wrap}
-#management input[type=checkbox]{min-width:0}#people button{padding:5px 10px;margin-left:auto}
-#feedback{color:#394e64;white-space:pre-wrap;overflow-wrap:anywhere;max-height:15rem;overflow:auto}
-nav a{font-size:14px;letter-spacing:0;color:#8cead6}nav{gap:10px}
-</style></head>
-<body><header><nav><svg viewBox="0 0 32 32" fill="#63e7bd" aria-hidden="true"><path d="M1 14 29 2 17 30l-4-12 12-12-15 10z"/></svg>Ownfoil<a style="margin-left:auto" href="/admin">Admin</a><a href="/setup">Client setup</a><a href="/logout">Sign out</a></nav></header>
-<main><div class="title"><h1>Library</h1><span id="count" aria-live="polite"></span></div>
-<details id="admin" hidden><summary>Manage library and users</summary><div id="management">
-<div class="tools"><button id="scan">Scan library</button><button id="preview">Preview organization</button></div>
-<h3>Users</h3><div id="people"></div>
-<form id="create"><input name="user" aria-label="Username" placeholder="Username" required autocomplete="off">
-<input type="password" name="password" aria-label="New password" placeholder="Password" required autocomplete="new-password">
-<label><input name="shop" type="checkbox" checked> Shop</label><label><input name="backup" type="checkbox"> Backup</label>
-<label><input name="admin" type="checkbox"> Admin</label><button>Create user</button></form>
-<p role="status" id="feedback"></p></div></details>
-<div class="tools"><input type="search" id="search" aria-label="Search library" placeholder="Search by name or title ID">
-<select id="kind" aria-label="Content type"><option value="">All types</option><option value="base">Games</option><option value="update">Updates</option><option value="dlc">DLC</option><option value="unknown">Unknown</option></select>
-<select id="sort" aria-label="Sort by"><option value="name">Name A–Z</option><option value="size">Largest first</option><option value="version">Highest version</option></select>
-<button id="reload">Refresh</button></div><div id="notice" role="status">Loading library…</div><div id="list"></div></main>
-<script>
+    let content = r###"<div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+<details id="admin" class="admin-panel" hidden>
+  <summary>Quick library and user management</summary>
+  <div id="management">
+    <div class="actions">
+      <button type="button" id="scan">Scan library</button>
+      <button type="button" id="preview" class="secondary">Preview organization</button>
+      <a class="button secondary" href="/admin/settings">Full settings</a>
+    </div>
+    <h3>Users</h3>
+    <div id="people"></div>
+    <form id="create">
+      <div class="row">
+        <fieldset><label for="create-user">Username</label><input id="create-user" name="user" placeholder="Username" required autocomplete="off"></fieldset>
+        <fieldset><label for="create-password">New password</label><input id="create-password" type="password" name="password" placeholder="Password" required autocomplete="new-password"></fieldset>
+      </div>
+      <div class="checks">
+        <label class="check"><input name="shop" type="checkbox" checked>Shop</label>
+        <label class="check"><input name="backup" type="checkbox">Backup</label>
+        <label class="check"><input name="admin" type="checkbox">Admin</label>
+      </div>
+      <div class="actions"><button type="submit">Create user</button></div>
+    </form>
+    <pre id="feedback" role="status"></pre>
+  </div>
+</details>
+<div class="toolbar">
+  <input type="search" id="search" aria-label="Search library" placeholder="Search by name or title ID">
+  <select id="kind" aria-label="Content type">
+    <option value="">All types</option>
+    <option value="base">Games</option>
+    <option value="update">Updates</option>
+    <option value="dlc">DLC</option>
+    <option value="unknown">Unknown</option>
+  </select>
+  <select id="sort" aria-label="Sort by">
+    <option value="name">Name A–Z</option>
+    <option value="size">Largest first</option>
+    <option value="version">Highest version</option>
+  </select>
+  <button type="button" id="reload" class="secondary">Refresh</button>
+  <span id="count" class="badge" aria-live="polite"></span>
+</div>
+<div id="notice" class="empty" role="status">Loading library…</div>
+<div id="list" class="entry-list" aria-label="Library files"></div>"###
+
+    let script = r###"(()=>{
+'use strict';
 const byId=id=>document.getElementById(id);
 let entries=[];
+let toastTimer;
+function showToast(msg,isError=false){
+  const el=byId('toast');
+  clearTimeout(toastTimer);
+  el.textContent=msg;
+  el.classList.toggle('error',isError);
+  el.setAttribute('role',isError?'alert':'status');
+  el.hidden=false;
+  toastTimer=setTimeout(()=>{el.hidden=true;},3500);
+}
+function formatBytes(bytes){
+  const n=Number(bytes)||0;
+  if(n<1024)return n+' B';
+  const units=['KiB','MiB','GiB','TiB'];
+  let val=n/1024, idx=0;
+  while(val>=1024&&idx<units.length-1){val/=1024;idx++;}
+  return val.toFixed(val>=100?0:val>=10?1:2)+' '+units[idx];
+}
+function isSafeRelativeUrl(u){
+  return typeof u==='string'&&u.startsWith('/')&&!u.startsWith('//');
+}
+function formatErrors(data,fallback){
+  if(data&&typeof data.error==='string'&&data.error)return data.error;
+  if(data&&Array.isArray(data.errors)&&data.errors.length){
+    return data.errors.map(item=>typeof item==='string'?item:(item&&item.error?item.error:JSON.stringify(item))).join('; ');
+  }
+  return fallback;
+}
 function draw(){
- const query=byId('search').value.toLowerCase(), kind=byId('kind').value, key=byId('sort').value;
- const matches=entries.filter(e=>(!kind||e.kind===kind)&&(e.name+' '+(e.title_id||'')).toLowerCase().includes(query));
- matches.sort((a,b)=>key==='name'?a.name.localeCompare(b.name):Number(b[key]||0)-Number(a[key]||0));
- byId('count').textContent=matches.length+' of '+entries.length;
- byId('notice').hidden=matches.length>0;
- byId('notice').textContent=entries.length?'No matching files.':'No files in the library.';
- const rows=document.createDocumentFragment();
- for(const e of matches){
-  const row=document.createElement('div'), info=document.createElement('div'), meta=document.createElement('small'), link=document.createElement('a');
-  row.className='entry';info.className='info';info.textContent=e.name;
-  meta.textContent=[e.kind.toUpperCase(),e.title_id,e.version==null?'':'v'+e.version,e.size.toLocaleString()+' bytes'].filter(Boolean).join(' · ');
-  info.append(meta);link.textContent='Download ↓';link.href=e.url;link.download=e.name;
-  row.append(info,link);rows.append(row);
- }
- byId('list').replaceChildren(rows);
+  const query=byId('search').value.trim().toLowerCase();
+  const kind=byId('kind').value;
+  const key=byId('sort').value;
+  const matches=entries.filter(e=>(!kind||e.kind===kind)&&(String(e.name||'')+' '+String(e.title_id||'')).toLowerCase().includes(query));
+  matches.sort((a,b)=>key==='name'?String(a.name||'').localeCompare(String(b.name||'')):Number(b[key]||0)-Number(a[key]||0));
+  byId('count').textContent=matches.length+' of '+entries.length+' files';
+  const notice=byId('notice');
+  notice.hidden=matches.length>0;
+  notice.textContent=entries.length?'No matching files.':'No files in the library.';
+  const frag=document.createDocumentFragment();
+  for(const e of matches){
+    const row=document.createElement('div');
+    row.className='entry';
+    const info=document.createElement('div');
+    info.className='entry-info';
+    const titleRow=document.createElement('div');
+    titleRow.className='entry-title';
+    const nameEl=document.createElement('span');
+    nameEl.textContent=String(e.name||'Unnamed file');
+    const badge=document.createElement('span');
+    const k=String(e.kind||'unknown').toLowerCase();
+    badge.className='badge'+(k==='base'?' ok':k==='update'?' warn':'');
+    badge.textContent=k.toUpperCase();
+    titleRow.append(nameEl,badge);
+    const meta=document.createElement('div');
+    meta.className='entry-meta';
+    const parts=[
+      e.title_id?String(e.title_id):'',
+      e.version!=null?'v'+String(e.version):'',
+      formatBytes(e.size)
+    ].filter(Boolean);
+    meta.textContent=parts.join(' · ');
+    meta.title=(Number(e.size)||0).toLocaleString()+' bytes';
+    info.append(titleRow,meta);
+    row.append(info);
+    if(isSafeRelativeUrl(e.url)){
+      const link=document.createElement('a');
+      link.className='button secondary entry-action';
+      link.textContent='Download';
+      link.href=e.url;
+      link.download=String(e.name||'download');
+      row.append(link);
+    }
+    frag.append(row);
+  }
+  byId('list').replaceChildren(frag);
 }
 async function load(){
- try{const res=await fetch('/api/catalog');if(!res.ok)throw Error();entries=(await res.json()).entries;draw()}
- catch{byId('notice').hidden=false;byId('notice').textContent='Unable to load the library. Try refreshing.'}
+  const notice=byId('notice');
+  try{
+    const res=await fetch('/api/catalog',{credentials:'same-origin'});
+    if(res.status===401){location.href='/login';return;}
+    if(!res.ok)throw Error('Unable to load library ('+res.status+').');
+    const data=await res.json();
+    entries=Array.isArray(data.entries)?data.entries:(Array.isArray(data.files)?data.files:[]);
+    draw();
+  }catch(err){
+    notice.hidden=false;
+    notice.textContent=err&&err.message?err.message:'Unable to load the library. Try refreshing.';
+  }
 }
-for(const id of ['search','kind','sort'])byId(id).oninput=draw;
-byId('reload').onclick=load;load();
+for(const id of ['search','kind','sort'])byId(id).addEventListener('input',draw);
+byId('reload').addEventListener('click',load);
+load();
+
 const feedback=byId('feedback');
 async function change(path,body,method='POST'){
- const res=await fetch('/api/'+path,{method,headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
- if(!res.ok)throw Error('Request failed ('+res.status+').');
- const data=await res.json();
- if(!data.success)throw Error(data.error||'Unable to apply this change. Check that an administrator will remain.');
- return data;
+  const res=await fetch('/api/'+path,{
+    method,
+    credentials:'same-origin',
+    headers:{'Content-Type':'application/json'},
+    body:JSON.stringify(body)
+  });
+  const text=await res.text();
+  let data=null;
+  if(text){try{data=JSON.parse(text);}catch(_){}}
+  if(!res.ok)throw Error(formatErrors(data,text||'Request failed ('+res.status+').'));
+  if(data&&data.success===false)throw Error(formatErrors(data,'Unable to apply this change. Check that an administrator will remain.'));
+  return data||{success:true};
 }
-async function users(){
- const res=await fetch('/api/users');
- if(!res.ok)return;
- byId('admin').hidden=false;byId('people').replaceChildren();
- for(const u of await res.json()){
-  const row=document.createElement('div');
-  row.textContent=u.user+' · '+(u.admin_access?'Admin':[u.shop_access?'Shop':'',u.backup_access?'Backup':''].filter(Boolean).join(', ')||'No permissions');
-  if(u.id<4294967296){
-   const remove=document.createElement('button');remove.textContent='Remove';
-   remove.onclick=async()=>{
-    if(!confirm('Remove '+u.user+'?'))return;
-    try{await change('user',{user_id:u.id},'DELETE');feedback.textContent='User removed.';await users()}
-    catch(e){feedback.textContent=e.message}
-   };row.append(remove);
-  }else row.append(' · Managed externally');
-  byId('people').append(row)
- }
+async function loadUsers(){
+  const res=await fetch('/api/users',{credentials:'same-origin'});
+  if(!res.ok)return;
+  const list=await res.json();
+  byId('admin').hidden=false;
+  const container=byId('people');
+  const frag=document.createDocumentFragment();
+  if(!Array.isArray(list)||!list.length){
+    const empty=document.createElement('p');
+    empty.className='muted';
+    empty.textContent='No users configured.';
+    frag.append(empty);
+  }else{
+    for(const u of list){
+      const row=document.createElement('div');
+      row.className='user-row';
+      const label=document.createElement('span');
+      const roles=u.admin_access?'Admin':[u.shop_access?'Shop':'',u.backup_access?'Backup':''].filter(Boolean).join(', ')||'No permissions';
+      label.textContent=String(u.user)+' · '+roles;
+      row.append(label);
+      if(Number(u.id)<4294967296){
+        const remove=document.createElement('button');
+        remove.type='button';
+        remove.className='secondary';
+        remove.textContent='Remove';
+        remove.addEventListener('click',async()=>{
+          if(typeof confirm==='function'&&!confirm('Remove '+String(u.user)+'?'))return;
+          remove.disabled=true;
+          try{
+            await change('user',{user_id:Number(u.id)},'DELETE');
+            feedback.textContent='User removed.';
+            showToast('User removed.');
+            await loadUsers();
+          }catch(e){
+            feedback.textContent=e.message;
+            showToast(e.message,true);
+            remove.disabled=false;
+          }
+        });
+        row.append(remove);
+      }else{
+        const ext=document.createElement('span');
+        ext.className='badge';
+        ext.textContent='Managed externally';
+        row.append(ext);
+      }
+      frag.append(row);
+    }
+  }
+  container.replaceChildren(frag);
 }
-byId('create').onsubmit=async event=>{
- event.preventDefault();const f=event.currentTarget.elements;
- try{
-  await change('user/signup',{user:f.user.value,password:f.password.value,shop_access:f.shop.checked,backup_access:f.backup.checked,admin_access:f.admin.checked});
-  byId('create').reset();feedback.textContent='User created.';await users();
- }catch(e){feedback.textContent=e.message}
-};
-byId('scan').onclick=async()=>{
- feedback.textContent='Scanning…';
- try{await change('library/scan',{});await load();feedback.textContent='Scan complete.'}
- catch(e){feedback.textContent=e.message}
-};
-byId('preview').onclick=async()=>{
- try{const data=await change('library/organize/preview',{});feedback.textContent=data.moves.map(m=>m.source+' → '+m.destination).join('\n')||'No moves suggested.'}
- catch(e){feedback.textContent=e.message}
-};
-if(location.pathname==='/admin')users().catch(e=>{feedback.textContent=e.message});
-</script></body></html>"##
+byId('create').addEventListener('submit',async event=>{
+  event.preventDefault();
+  const form=event.currentTarget;
+  const f=form.elements;
+  const btn=form.querySelector('button[type="submit"]');
+  if(btn)btn.disabled=true;
+  try{
+    await change('user/signup',{
+      user:f.user.value,
+      password:f.password.value,
+      shop_access:f.shop.checked,
+      backup_access:f.backup.checked,
+      admin_access:f.admin.checked
+    });
+    form.reset();
+    feedback.textContent='User created.';
+    showToast('User created.');
+    await loadUsers();
+  }catch(e){
+    feedback.textContent=e.message;
+    showToast(e.message,true);
+  }finally{
+    if(btn)btn.disabled=false;
+  }
+});
+byId('scan').addEventListener('click',async event=>{
+  const btn=event.currentTarget;
+  btn.disabled=true;
+  feedback.textContent='Scanning…';
+  try{
+    await change('library/scan',{});
+    await load();
+    feedback.textContent='Scan complete.';
+    showToast('Library scan complete.');
+  }catch(e){
+    feedback.textContent=e.message;
+    showToast(e.message,true);
+  }finally{
+    btn.disabled=false;
+  }
+});
+byId('preview').addEventListener('click',async event=>{
+  const btn=event.currentTarget;
+  btn.disabled=true;
+  try{
+    const data=await change('library/organize/preview',{});
+    const moves=Array.isArray(data.moves)?data.moves:[];
+    feedback.textContent=moves.map(m=>String(m.source)+' → '+String(m.destination)).join('\n')||'No moves suggested.';
+  }catch(e){
+    feedback.textContent=e.message;
+    showToast(e.message,true);
+  }finally{
+    btn.disabled=false;
+  }
+});
+if(location.pathname==='/admin')loadUsers().catch(e=>{feedback.textContent=e.message;});
+})();"###
+
+    render_browser_page(BrowserPage {
+        title: "Library",
+        heading: "Library",
+        subtitle: "Browse, search, and download files in your collection",
+        active: "library",
+        content,
+        script,
+    })
 }

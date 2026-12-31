@@ -53,7 +53,7 @@ def run(root, old):
             get("/api/catalog", 401, headers=credentials("disabled"))
             if not old:
                 get("/", 403, "OPTIONS", credentials("backup"))
-            get("/api/library/scan", 401, "POST", credentials("reader"), "{}")
+            get("/api/library/scan", 403, "POST", credentials("reader"), "{}")
         assert original == path.read_bytes()
     db.close()
     if not old:
