@@ -1,0 +1,89 @@
+namespace ownfoil
+
+priv const SOURCE_LIMIT: u64 = 134_217_728
+
+// Only the operator's deployment file supplies a TitleDB URL. Never take
+// a URL from a request. Pass separate arguments, disable curlrc and globbing.
+priv fn fetch_source_bytes(url: str, limit: u64, release: bool) -> Vec<u8>
+    needs { std.sys.Process } fails { std.sys.IoError } {
+    if !url.starts_with("https://") || has_nul_byte(url) || url.len() > 4096 {
+        fail std.sys.io(.Invalid, "HTTPS required")
+    }
+    let cmd = std.sys.command("/usr/bin/curl")
+    for arg in ["-q", "--silent", "--fail", "--globoff", "--proto", "=https", "--connect-timeout", "6", "--max-time", "60", "--max-filesize", "${limit}"] {
+        std.sys.arg(mut cmd, arg)
+    }
+    if release {
+        for arg in ["--location", "--max-redirs", "3", "--proto-redir", "=https"] { std.sys.arg(mut cmd, arg) }
+    }
+    std.sys.arg(mut cmd, "--url")
+    std.sys.arg(mut cmd, url)
+    std.sys.timeout(mut cmd, 65_000_000_000)
+    let out = std.sys.run_bytes(cmd, limit)?
+    if out.truncated || out.timed_out || !(out.status is .Code { code: 0 }) || out.stdout.is_empty() {
+        fail std.sys.io(.Invalid, "download failed")
+    }
+    move out.stdout
+}
+
+priv fn source_text(raw: [u8], area: str, language: str) -> str fails { std.sys.IoError } {
+    let bad = "Invalid TitleDB source"
+    if raw.len() > SOURCE_LIMIT || raw.is_empty() { fail std.sys.io(.Invalid, bad) }
+    if raw.len() >= 4 && raw[0] == 0x28 && raw[1] == 0xb5 && raw[2] == 0x2f && raw[3] == 0xfd {
+        let plain = std.compress.zstd.decompress(raw, SOURCE_LIMIT) ?? fail std.sys.io(.Invalid, bad)
+        return std.text.from_utf8_slice(plain.items.slice(0, plain.len())) ?? fail std.sys.io(.Invalid, bad)
+    }
+    if raw.len() >= 2 && raw[0] == 'P' && raw[1] == 'K' {
+        let opts = zip.Options { max_archive_bytes: SOURCE_LIMIT, max_entry_bytes: SOURCE_LIMIT, max_inflate_bytes: SOURCE_LIMIT, max_inflated_bytes: SOURCE_LIMIT }
+        let archive = zip.Archive.from_bytes_with(raw, opts) ?? fail std.sys.io(.Invalid, bad)
+        let short = "${area}.${language}.json"
+        let name = if archive.find("titles.$short").is_some() { "titles.$short" } else { short.clone() }
+        let plain = archive.bytes(name, opts) ?? fail std.sys.io(.Invalid, bad)
+        return std.text.from_utf8_slice(plain.items.slice(0, plain.len())) ?? fail std.sys.io(.Invalid, bad)
+    }
+    std.text.from_utf8_slice(raw) ?? fail std.sys.io(.Invalid, bad)
+}
+
+priv fn read_metadata_source(cfg: Config) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    if !cfg.titledb_enabled || !titledb_valid_region_or_language(cfg.titledb_region) || !titledb_valid_region_or_language(cfg.titledb_language) {
+        fail std.sys.io(.Invalid, "TitleDB settings")
+    }
+    for file in ["titledb.json", "titledb.json.zst", "titledb.zip"] {
+        let path = std.path.join(cfg.data_dir, file)
+        if std.sys.Fs.exists(path)? {
+            let raw = std.sys.Fs.read_regular_bounded_nofollow(path, SOURCE_LIMIT)?
+            return source_text(raw.view_of(), cfg.titledb_region, cfg.titledb_language)?
+        }
+    }
+    let regional = titledb_regional_source_path(cfg.data_dir, cfg.titledb_region, cfg.titledb_language)
+    if std.sys.Fs.exists(regional)? { return titledb_read_bounded_text(regional, SOURCE_LIMIT)? }
+    let url = cfg.titledb_url_override ?? fail std.sys.io(.Invalid, "No TitleDB source")
+    let release = url.ends_with("/releases/download/titledb")
+    let target = if release { "${url}/titles.${cfg.titledb_region}.${cfg.titledb_language}.json.zst" } else { url.clone() }
+    let raw = fetch_source_bytes(target, SOURCE_LIMIT, release)?
+    source_text(raw.items.slice(0, raw.len()), cfg.titledb_region, cfg.titledb_language)?
+}
+
+// Metadata and overrides can contain arbitrary strings. Fetch only known
+// artwork origins, without redirects, and never accept a client-supplied URL.
+priv fn artwork_source_allowed(url: str) -> bool {
+    url.starts_with("https://img-eshop.cdn.nintendo.net/") ||
+        url.starts_with("https://assets.nintendo.com/") ||
+        url.starts_with("https://images.nintendolife.com/")
+}
+
+priv fn artwork_timer(admin: std.sync.Mutex<Administration>, stop: std.sync.Channel<()>)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    while stop.recv_timeout(250_000_000) is .Err(.Timeout) {
+        let job: Option<(Config, MediaMissTarget)> = admin.with { mut a =>
+            if !a.cfg.local_media_enabled || a.artwork.is_empty() { return .None }
+            let target = a.artwork.remove(0) ?? return .None
+            .Some((a.cfg.clone(), move target))
+        }
+        let .Some((cfg, target)) = job else { continue }
+        let bytes = fetch_source_bytes(target.source_url, MEDIA_MAX_BYTES, false) ?? continue
+        if (try media_ingest_kind(cfg, target.kind, target.source_url, bytes.view_of())) is .Err(_) {
+            std.sys.Stdio.eprintln("Could not cache downloaded artwork")
+        }
+    }
+}

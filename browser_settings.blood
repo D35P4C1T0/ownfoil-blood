@@ -22,6 +22,24 @@ priv fn settings_page() -> str {
 </section>
 
 <section>
+  <h2>Title metadata</h2>
+  <form id="locale">
+    <div class="row">
+      <fieldset><label for="area">Region</label><input id="area" name="area" required maxlength="8" pattern="[A-Za-z0-9_\-]+"></fieldset>
+      <fieldset><label for="language">Language</label><input id="language" name="language" required maxlength="8" pattern="[A-Za-z0-9_\-]+"></fieldset>
+    </div>
+    <div class="actions"><button type="submit">Save region and language</button></div>
+  </form>
+  <form id="refresh-titles">
+    <p class="muted">Refresh uses the local TitleDB file when present. Otherwise it downloads from the configured source. Follow progress in Tasks.</p>
+    <button type="submit" class="secondary">Refresh TitleDB</button>
+  </form>
+  <form id="local-media" class="actions">
+    <label class="check"><input type="checkbox" name="enabled">Cache local artwork</label>
+    <button type="submit" class="secondary">Save artwork settings</button>
+  </form>
+</section>
+<section>
   <h2>Local discovery</h2>
   <form id="services">
     <label class="check"><input type="checkbox" id="setting-discovery" name="discovery">Allow Sphaira to discover this server on the local network</label>
@@ -338,6 +356,9 @@ async function load(){
   const discoveryEnabled=Boolean(settings&&settings.services&&settings.services.discovery&&settings.services.discovery.enabled);
   byId('services').elements.discovery.checked=discoveryEnabled;
 
+  byId('area').value=settings.titles?.region||'US';
+  byId('language').value=settings.titles?.language||'en';
+  byId('local-media').elements.enabled.checked=settings.local_media?.enabled!==false;
   const watcher=settings&&settings.library&&settings.library.watcher?settings.library.watcher:{};
   const watcherForm=byId('watcher');
   watcherForm.elements.enabled.checked=Boolean(watcher.enabled);
@@ -376,6 +397,10 @@ function bindForm(formId,url,build,options={}){
     }
   });
 }
+bindForm('locale','/api/settings/titles',f=>({region:f.area.value,language:f.language.value}),{message:'Locale saved. Refresh TitleDB to load this locale.'});
+bindForm('refresh-titles','/api/settings/titledb/refresh',()=>({}),{message:'TitleDB refresh queued.'});
+bindForm('local-media','/api/settings/local_media',f=>({enabled:f.enabled.checked}));
+
 bindForm('shop','/api/settings/shop',f=>({
   name:f.name.value,
   host:f.host.value,

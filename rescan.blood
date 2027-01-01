@@ -23,7 +23,7 @@ priv fn reconcile(admin: std.sync.Mutex<Administration>, state: std.sync.Mutex<L
 }
 
 priv fn scan_timer(admin: std.sync.Mutex<Administration>, state: std.sync.Mutex<Library>, writer: std.sync.Mutex<()>, stop: std.sync.Channel<()>)
-    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } {
     let last = std.sys.Clock.now()
     let watcher = LibraryWatcher.open([])
     let changed_at: Option<u64> = .None
@@ -43,13 +43,24 @@ priv fn scan_timer(admin: std.sync.Mutex<Administration>, state: std.sync.Mutex<
             let interval = std.num.clamp(a.cfg.scan_interval_seconds, 1, std.u64.MAX / 1_000_000_000) * 1_000_000_000
             a.cfg.watcher_enabled && now >= last && now - last >= interval
         }
-        let pending = admin.with { a =>
-            for task in a.tasks.tasks {
-                if task.status == "queued" { return true }
+        let epoch = std.time.wall_ns() / 1_000_000_000
+        let refresh_id: Option<u64> = admin.with { mut a =>
+            if refresh_due(a.cfg, a.tasks, epoch) {
+                if (try queue_refresh_at(a.cfg, a.tasks, epoch, "scheduled")) is .Ok(updated) {
+                    a.tasks = move updated
+                    a.tasks_changed = true
+                }
             }
-            false
+            let first = for task in a.tasks.tasks {
+                if task_is_runnable_at(task, epoch) { break task.name.clone() }
+            } else { "" }
+            if first == TASK_KIND_TITLEDB_REFRESH {
+                if claim_next_job(mut a, epoch) is .Some(job) { return .Some(job.id) }
+            }
+            .None
         }
-        if pending { run_job(admin, state, writer) }
+        if refresh_id is .Some(id) { refresh_metadata(admin, state, id) }
+        else if (admin.with { a => has_runnable_job(a.tasks, epoch) }) { run_job(admin, state, writer) }
         let settled = if changed_at is .Some(at) { now >= at && now - at >= 750_000_000 } else { false }
         if due || settled {
             if due { let _ = watcher.poll_changes() }
@@ -112,7 +123,8 @@ priv fn organize_library(admin: std.sync.Mutex<Administration>, state: std.sync.
         let mgmt = management_settings_for(cfg) ?? return http.Response.empty(500)
         if mgmt.delete_older_updates && body.confirm_delete != .Some(true) { return http.Response.empty(409) }
         let fresh = refresh(cfg) ?? return http.Response.empty(500)
-        let result = try apply_config_management(cfg, fresh)
+        let names = admin.with { a => titledb_enrich_title_names(a.db, fresh.view_of()) }
+        let result = try apply_config_management(cfg, fresh, names)
         let updated = refresh(cfg) ?? return http.Response.empty(500)
         let snapshot = library_snapshot(move updated)
         state.with { mut lib => lib = move snapshot }

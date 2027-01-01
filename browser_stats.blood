@@ -16,6 +16,11 @@ priv fn stats_page() -> str {
 </section>
 
 <section>
+  <h2>Background activity</h2>
+  <p id="workers" role="status">Loading workers…</p>
+</section>
+
+<section>
   <h2>Files by content type</h2>
   <div id="kinds"></div>
 </section>
@@ -215,9 +220,12 @@ async function load(){
       eRec.size+=size;
       byExt.set(ext,eRec);
     }
+    const activity=await fetch('/api/activity',{credentials:'same-origin'}).then(r=>r.ok?r.json():null).catch(()=>null);
+    const workers=Array.isArray(activity?.workers)?activity.workers:[];
+    byId('workers').textContent=workers.map(w=>[w.name||w.id,w.status||w.state].filter(Boolean).join(' · ')).join(' / ')||(activity?'No active workers.':'Worker status unavailable.');
     renderTotals({
-      totalFiles:entries.length,
-      totalSize,
+      totalFiles:activity?.stats?.totalFiles??entries.length,
+      totalSize:activity?.stats?.totalSize??totalSize,
       uniqueTitles:titles.size,
       identifiedFiles,
       unidentifiedFiles:entries.length-identifiedFiles,

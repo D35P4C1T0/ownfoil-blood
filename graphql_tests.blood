@@ -1,0 +1,551 @@
+namespace ownfoil
+
+// Comprehensive unit tests for graphql*.blood and graph_data.blood.
+
+priv fn gql_test_req(raw: str) -> http.Request {
+    let rx = std.bytes.Bytes.new()
+    rx.push_str(raw)
+    let scan: u64 = 0u64
+    match http.next_request(rx.view_of(), mut scan, 131_072u64) {
+        .Whole { req: wire } => http.Request.from_wire(wire, move rx)
+        _ => {
+            assert false
+            let empty_rx = std.bytes.Bytes.new()
+            let empty_span = std.bytes.Span { off: 0u32, len: 0u32 }
+            let head = http.RequestHead {
+                method: .Get
+                target: empty_span
+                path_len: 0u32
+                minor: 1u8
+                headers: empty_span
+                header_count: 0u32
+                content_length: 0u64
+                chunked: false
+                keep_alive: false
+            }
+            http.Request.from_wire(http.WireRequest { head, body: empty_span }, move empty_rx)
+        }
+    }
+}
+
+priv fn gql_test_post(body: str, extra_headers: str = "") -> http.Request {
+    gql_test_req("POST /api/graphql HTTP/1.1\r\nHost: 127.0.0.1:8465\r\nContent-Type: application/json\r\n${extra_headers}Content-Length: ${body.len()}\r\n\r\n${body}")
+}
+
+priv fn gql_test_get(path_and_query: str, extra_headers: str = "") -> http.Request {
+    gql_test_req("GET ${path_and_query} HTTP/1.1\r\nHost: 127.0.0.1:8465\r\n${extra_headers}\r\n")
+}
+
+priv fn gql_test_body(res: http.Response) -> str {
+    std.text.from_utf8_slice(res.body.as_bytes()) ?? ""
+}
+
+priv fn gql_test_json(res: http.Response) -> std.json.Value {
+    std.json.Value.parse(gql_test_body(res)) ?? .Null
+}
+
+priv fn gql_fixture_cfg() -> Config {
+    Config {
+        roots: ["/parity/games"]
+        data_dir: "/tmp/ownfoil-gql-test-nonexistent"
+    }
+}
+
+priv fn gql_fixture_games() -> Vec<Game> {
+    [
+        Game {
+            id: 1u64
+            root: "/parity/games"
+            relative_path: "Alpha.nsp"
+            name: "Alpha.nsp"
+            size: 3000u64
+            title_id: .Some("0100000000010000")
+            version: .Some(0u64)
+            kind: "base"
+        }
+        Game {
+            id: 2u64
+            root: "/parity/games"
+            relative_path: "Alpha[v65536].nsp"
+            name: "Alpha[v65536].nsp"
+            size: 1000u64
+            title_id: .Some("0100000000010800")
+            version: .Some(65536u64)
+            kind: "update"
+        }
+        Game {
+            id: 3u64
+            root: "/parity/games"
+            relative_path: "AlphaDLC.nsp"
+            name: "AlphaDLC.nsp"
+            size: 2000u64
+            title_id: .Some("0100000000011001")
+            version: .Some(0u64)
+            kind: "dlc"
+        }
+        Game {
+            id: 4u64
+            root: "/parity/games"
+            relative_path: "Beta.nsz"
+            name: "Beta.nsz"
+            size: 5000u64
+            title_id: .Some("0100000000020000")
+            version: .Some(0u64)
+            kind: "base"
+        }
+    ]
+}
+
+priv fn gql_fixture_records() -> Map<str, str> {
+    let m: Map<str, str> = Map.new()
+    m.insert("0100000000010000", r###"{"titleId":"0100000000010000","name":"Alpha Game","publisher":"Nintendo","intro":"Alpha intro","description":"Alpha desc","releaseDate":20210101,"category":["Action","RPG"],"numberOfPlayers":2,"size":4000,"rating":8,"region":"US","iconUrl":"https://cdn.example/alpha-icon.jpg","bannerUrl":"https://cdn.example/alpha-banner.jpg","screenshots":["https://cdn.example/s1.jpg","https://cdn.example/s2.png"],"versions":[65536,131072],"releaseDates":{"65536":"2021-06-01","131072":"2022-01-01"}}"###)
+    m.insert("0100000000011001", r###"{"titleId":"0100000000011001","name":"Alpha Extra Levels","publisher":"Nintendo","parentId":"0100000000010000","intro":"Extra stages","bannerUrl":"https://cdn.example/dlc-banner.jpg"}"###)
+    m.insert("0100000000020000", r###"{"titleId":"0100000000020000","name":"Beta Adventure","publisher":"Indie Co","size":"100","category":["Puzzle"]}"###)
+    m.insert("0100000000030000", r###"{"titleId":"0100000000030000","name":"Gamma Wishlist","publisher":"Nintendo","size":"9","category":["Action"]}"###)
+    m
+}
+
+priv fn gql_fixture_activity() -> str {
+    r###"{"tasks":[{"id":"1","taskName":"scan_libraries","displayName":"Scan Libraries","status":"completed","completionPct":100,"input":"{\"path\":\"/parity/games\"}"},{"id":"2","parentId":"1","taskName":"scan_library","displayName":"Scan Library","status":"running","completionPct":40}],"workers":[{"id":1,"pid":4242,"alive":true,"taskId":"2"}],"stats":{}}"###
+}
+
+test "graphql GET bare returns GraphiQL HTML and GET mutation returns 405" {
+    provide { std.sys.MemFs } {
+        let cfg = gql_fixture_cfg()
+        let games = gql_fixture_games()
+        let records = gql_fixture_records()
+        let act = gql_fixture_activity()
+
+        let bare = graphql_reply(cfg, games, records, act, gql_test_get("/api/graphql"), true, true)
+        assert bare.status == 200u16
+        assert (bare.header("content-type") ?? "").contains("text/html")
+        assert gql_test_body(bare).contains("GraphiQL")
+
+        let mut_get = graphql_reply(cfg, games, records, act, gql_test_get("/api/graphql?query=mutation+%7B+purgeFailedTasks+%7D"), true, true)
+        assert mut_get.status == 405u16
+        assert gql_test_body(mut_get).contains("POST")
+
+        let bad_vars = graphql_reply(cfg, games, records, act, gql_test_get("/api/graphql?query=%7B__typename%7D&variables=not-json"), true, true)
+        assert bad_vars.status == 400u16
+        let bv_json = gql_test_json(bad_vars)
+        assert gd_obj_get(bv_json, "errors").is_array()
+
+        let ok_get = graphql_reply(cfg, games, records, act, gql_test_get("/api/graphql?query=%7B__typename%7D"), true, true)
+        assert ok_get.status == 200u16
+        let ok_json = gql_test_json(ok_get)
+        assert gd_str_or(gd_obj_get(gd_obj_get(ok_json, "data"), "__typename"), "") == "Query"
+    }
+}
+
+test "graphql POST ETag and 304 Not Modified and malformed body 400" {
+    provide { std.sys.MemFs } {
+        let cfg = gql_fixture_cfg()
+        let games = gql_fixture_games()
+        let records = gql_fixture_records()
+        let act = gql_fixture_activity()
+
+        let bad_body = graphql_reply(cfg, games, records, act, gql_test_post("not json"), true, true)
+        assert bad_body.status == 400u16
+        assert gd_obj_get(gql_test_json(bad_body), "errors").is_array()
+
+        let missing_q = graphql_reply(cfg, games, records, act, gql_test_post("{}"), true, true)
+        assert missing_q.status == 400u16
+
+        let payload = "{\"query\":\"{ titles { total } }\"}"
+        let r1 = graphql_reply(cfg, games, records, act, gql_test_post(payload), true, true)
+        assert r1.status == 200u16
+        assert (r1.header("cache-control") ?? "") == "private, must-revalidate"
+        assert (r1.header("vary") ?? "") == "Authorization, Cookie"
+        let etag = r1.header("etag") ?? ""
+        assert etag.starts_with("\"") && etag.ends_with("\"") && etag.len() == 66u64
+
+        let r2 = graphql_reply(cfg, games, records, act, gql_test_post(payload, "If-None-Match: ${etag}\r\n"), true, true)
+        assert r2.status == 304u16
+        assert (r2.header("etag") ?? "") == etag
+    }
+}
+
+test "graphql introspection covers schema, Mutation, and nested ofType" {
+    provide { std.sys.MemFs } {
+        let cfg = gql_fixture_cfg()
+        let games = gql_fixture_games()
+        let records = gql_fixture_records()
+        let act = gql_fixture_activity()
+
+        let q = r###"{"query":"{ __typename __schema { queryType { name } mutationType { name } directives { name } types { name kind } } __type(name: \"Mutation\") { name kind fields { name type { kind name ofType { kind name } } args { name defaultValue } } } }"}"###
+        let res = graphql_reply(cfg, games, records, act, gql_test_post(q), true, true)
+        assert res.status == 200u16
+        let parsed = gql_test_json(res)
+        assert !gd_obj_has(parsed, "errors")
+        let data = gd_obj_get(parsed, "data")
+        assert gd_str_or(gd_obj_get(data, "__typename"), "") == "Query"
+        let schema = gd_obj_get(data, "__schema")
+        assert gd_str_or(gd_obj_get(gd_obj_get(schema, "queryType"), "name"), "") == "Query"
+        assert gd_str_or(gd_obj_get(gd_obj_get(schema, "mutationType"), "name"), "") == "Mutation"
+        assert gd_obj_get(schema, "types").len() >= 30u64
+
+        let mut_type = gd_obj_get(data, "__type")
+        assert gd_str_or(gd_obj_get(mut_type, "name"), "") == "Mutation"
+        assert gd_obj_get(mut_type, "fields").len() == 10u64
+    }
+}
+
+test "graphql Sphaira native search, updates, dlc, and detail/install queries" {
+    provide { std.sys.MemFs } {
+        let cfg = gql_fixture_cfg()
+        let games = gql_fixture_games()
+        let records = gql_fixture_records()
+        let act = gql_fixture_activity()
+
+        // 1. Sphaira all_NAME query with variables
+        let all_q = r###"{"query":"query($page:Int!,$pageSize:Int!){apps(owned:true,appType:[BASE],groupByAppId:true,orderBy:{field:NAME,direction:DESC},page:$page,pageSize:$pageSize){total items{appId displayVersion latestOwnedVersion{version displayVersion} titledb{name publisher icon(size:THUMB){url local} banner(size:THUMB){url local}}}}}","variables":{"page":1,"pageSize":10}}"###
+        let all_res = graphql_reply(cfg, games, records, act, gql_test_post(all_q), false, true)
+        assert all_res.status == 200u16
+        let all_json = gql_test_json(all_res)
+        assert !gd_obj_has(all_json, "errors")
+        let all_apps = gd_obj_get(gd_obj_get(all_json, "data"), "apps")
+        assert gd_u64_or(gd_obj_get(all_apps, "total"), 0u64) == 2u64
+        let all_items = gd_list_items(gd_obj_get(all_apps, "items"))
+        assert all_items.len() == 2u64
+        // DESC by NAME: Beta Adventure before Alpha Game
+        assert gd_str_or(gd_obj_get(all_items[0], "appId"), "") == "0100000000020000"
+        assert gd_str_or(gd_obj_get(all_items[1], "appId"), "") == "0100000000010000"
+        assert gd_u64_or(gd_obj_get(gd_obj_get(all_items[1], "latestOwnedVersion"), "version"), 0u64) == 65536u64
+        let icon = gd_obj_get(gd_obj_get(all_items[1], "titledb"), "icon")
+        assert gd_bool_or(gd_obj_get(icon, "local"), false)
+        assert gd_str_or(gd_obj_get(icon, "url"), "").starts_with("/api/media/0100000000010000/icon/0/thumb/")
+
+        // 2. Sphaira search_NAME query
+        let search_q = r###"{"query":"query($page:Int!,$pageSize:Int!,$search:String){apps(owned:true,appType:[BASE],groupByAppId:true,search:$search,orderBy:{field:NAME,direction:DESC},page:$page,pageSize:$pageSize){total items{appId titledb{name}}}}","variables":{"page":1,"pageSize":40,"search":"alpha"}}"###
+        let search_json = gql_test_json(graphql_reply(cfg, games, records, act, gql_test_post(search_q), false, true))
+        assert !gd_obj_has(search_json, "errors")
+        let s_apps = gd_obj_get(gd_obj_get(search_json, "data"), "apps")
+        assert gd_u64_or(gd_obj_get(s_apps, "total"), 0u64) == 1u64
+        assert gd_str_or(gd_obj_get(gd_list_items(gd_obj_get(s_apps, "items"))[0], "appId"), "") == "0100000000010000"
+
+        // 3. Sphaira updates_NAME with empty appIds: [] (in: [] matches all!)
+        let upd_q = r###"{"query":"query($page:Int!,$pageSize:Int!,$appIds:[String!]){apps(owned:true,appType:[UPDATE],groupByAppId:true,filter:{appId:{in:$appIds}},orderBy:{field:NAME,direction:DESC},page:$page,pageSize:$pageSize){total items{appId titleId appVersion title{name}}}}","variables":{"page":1,"pageSize":40,"appIds":[]}}"###
+        let upd_json = gql_test_json(graphql_reply(cfg, games, records, act, gql_test_post(upd_q), false, true))
+        assert !gd_obj_has(upd_json, "errors")
+        let u_apps = gd_obj_get(gd_obj_get(upd_json, "data"), "apps")
+        assert gd_u64_or(gd_obj_get(u_apps, "total"), 0u64) == 1u64
+        let u0 = gd_list_items(gd_obj_get(u_apps, "items"))[0]
+        assert gd_u64_or(gd_obj_get(u0, "appVersion"), 0u64) == 65536u64
+        assert gd_str_or(gd_obj_get(gd_obj_get(u0, "title"), "name"), "") == "Alpha Game"
+
+        // 4. Sphaira TITLE_QUERY detail & install with aliases
+        let detail_q = r###"{"query":"query($id:ID!){title(titleId:$id){name publisher intro description releaseDate category numberOfPlayers size rating region banner(size:CLIENT){url local} fullBanner:banner(size:SCREEN){url local} availableVersions{version releaseDate} screenshots(size:CLIENT){url local} full:screenshots(size:SCREEN){url local} base:apps(owned:true,appType:[BASE]){downloadSize downloadUrl downloadExtension latestOwnedVersion{version}} updates:apps(owned:true,appType:[UPDATE]){appVersion downloadUrl downloadExtension} dlc:apps(owned:true,appType:[DLC]){appId appVersion downloadUrl downloadExtension titledb{name intro banner(size:THUMB){url local}}}}}","variables":{"id":"0100000000010000"}}"###
+        let detail_json = gql_test_json(graphql_reply(cfg, games, records, act, gql_test_post(detail_q), false, true))
+        assert !gd_obj_has(detail_json, "errors")
+        let title = gd_obj_get(gd_obj_get(detail_json, "data"), "title")
+        assert gd_str_or(gd_obj_get(title, "name"), "") == "Alpha Game"
+        assert gd_str_or(gd_obj_get(title, "releaseDate"), "") == "20210101"
+        assert gd_str_or(gd_obj_get(gd_obj_get(title, "banner"), "url"), "").contains("/client/")
+        assert gd_str_or(gd_obj_get(gd_obj_get(title, "fullBanner"), "url"), "").contains("/screen/")
+        let shots = gd_list_items(gd_obj_get(title, "screenshots"))
+        assert shots.len() == 2u64
+        // s1.jpg is local, s2.png is remote_only -> local: false
+        assert gd_bool_or(gd_obj_get(shots[0], "local"), false)
+        assert !gd_bool_or(gd_obj_get(shots[1], "local"), true)
+        assert gd_str_or(gd_obj_get(shots[1], "url"), "") == "https://cdn.example/s2.png"
+        let base_apps = gd_list_items(gd_obj_get(title, "base"))
+        assert base_apps.len() == 1u64
+        assert gd_str_or(gd_obj_get(base_apps[0], "downloadUrl"), "") == "/api/get_game/1"
+        assert gd_u64_or(gd_obj_get(base_apps[0], "downloadSize"), 0u64) == 3000u64
+        assert gd_str_or(gd_obj_get(base_apps[0], "downloadExtension"), "") == "nsp"
+        let avail_vs = gd_list_items(gd_obj_get(title, "availableVersions"))
+        assert avail_vs.len() == 2u64
+        assert gd_u64_or(gd_obj_get(avail_vs[1], "version"), 0u64) == 131072u64
+        let dlc_apps = gd_list_items(gd_obj_get(title, "dlc"))
+        assert dlc_apps.len() == 1u64
+        assert gd_str_or(gd_obj_get(gd_obj_get(dlc_apps[0], "titledb"), "name"), "") == "Alpha Extra Levels"
+    }
+}
+
+test "graphql nested projection cycle prevention matches upstream parity" {
+    provide { std.sys.MemFs } {
+        let cfg = gql_fixture_cfg()
+        let games = gql_fixture_games()
+        let records = gql_fixture_records()
+        let act = gql_fixture_activity()
+
+        let q = r###"{"query":"{ titles(owned:true) { items { titleId apps { title { titleId } titledb { apps { id } availableVersions { version } availableDlc { appId } } files { library { id } apps { title { titleId } titledb { name } versions { version } files { filename } } } } } } tasks { id children { id children { id } } } files { items { id library { id path } } } }"}"###
+        let parsed = gql_test_json(graphql_reply(cfg, games, records, act, gql_test_post(q), true, true))
+        assert !gd_obj_has(parsed, "errors")
+        let data = gd_obj_get(parsed, "data")
+
+        let t_items = gd_list_items(gd_obj_get(gd_obj_get(data, "titles"), "items"))
+        assert t_items.len() == 2u64
+        let alpha_apps = gd_list_items(gd_obj_get(t_items[0], "apps"))
+        // Title -> apps -> title is null (_parentUnavailable)
+        assert gd_obj_get(alpha_apps[0], "title").is_null()
+        // Title -> apps -> titledb -> apps/availableVersions/availableDlc are null (_shallow)
+        let tdb = gd_obj_get(alpha_apps[0], "titledb")
+        assert gd_obj_get(tdb, "apps").is_null()
+        assert gd_obj_get(tdb, "availableVersions").is_null()
+        assert gd_obj_get(tdb, "availableDlc").is_null()
+        // Title -> apps -> files -> library is null (_backlink), and files -> apps -> title/titledb/versions/files are null
+        let a_files = gd_list_items(gd_obj_get(alpha_apps[0], "files"))
+        assert !a_files.is_empty()
+        assert gd_obj_get(a_files[0], "library").is_null()
+        let back_apps = gd_list_items(gd_obj_get(a_files[0], "apps"))
+        assert !back_apps.is_empty()
+        assert gd_obj_get(back_apps[0], "title").is_null()
+        assert gd_obj_get(back_apps[0], "titledb").is_null()
+        assert gd_obj_get(back_apps[0], "versions").is_null()
+        assert gd_obj_get(back_apps[0], "files").is_null()
+
+        // Top-level files -> library IS populated
+        let f_items = gd_list_items(gd_obj_get(gd_obj_get(data, "files"), "items"))
+        assert gd_str_or(gd_obj_get(gd_obj_get(f_items[0], "library"), "path"), "") == "/parity/games"
+
+        // Task -> children -> children is null (_shallow)
+        let tasks = gd_list_items(gd_obj_get(data, "tasks"))
+        assert tasks.len() == 1u64
+        let children = gd_list_items(gd_obj_get(tasks[0], "children"))
+        assert children.len() == 1u64
+        assert gd_obj_get(children[0], "children").is_null()
+    }
+}
+
+test "graphql independent role gating and taskName error rules" {
+    provide { std.sys.MemFs } {
+        let cfg = gql_fixture_cfg()
+        let games = gql_fixture_games()
+        let records = gql_fixture_records()
+        let act = gql_fixture_activity()
+
+        let q = r###"{"query":"{ titles(owned: true) { total } apps { total items { id files { filename } } } title(titleId: \"0100000000010000\") { titleId } files { total } libraries { id } workers { id } stats { totalTitles totalFiles appsByType { key } filesByExtension { key } } }"}"###
+
+        // Admin-only (can_admin=true, can_shop=false)
+        let adm = gql_test_json(graphql_reply(cfg, games, records, act, gql_test_post(q), true, false))
+        assert !gd_obj_has(adm, "errors")
+        let adm_d = gd_obj_get(adm, "data")
+        assert gd_u64_or(gd_obj_get(gd_obj_get(adm_d, "titles"), "total"), 99u64) == 0u64
+        assert gd_u64_or(gd_obj_get(gd_obj_get(adm_d, "apps"), "total"), 99u64) == 0u64
+        assert gd_obj_get(adm_d, "title").is_null()
+        assert gd_u64_or(gd_obj_get(gd_obj_get(adm_d, "files"), "total"), 0u64) == 4u64
+        assert gd_obj_get(adm_d, "libraries").len() == 1u64
+        assert gd_obj_get(adm_d, "workers").len() == 1u64
+        let adm_st = gd_obj_get(adm_d, "stats")
+        assert gd_u64_or(gd_obj_get(adm_st, "totalTitles"), 99u64) == 0u64
+        assert gd_u64_or(gd_obj_get(adm_st, "totalFiles"), 99u64) == 0u64
+        assert gd_obj_get(adm_st, "appsByType").is_null()
+        assert gd_obj_get(adm_st, "filesByExtension").is_null()
+
+        // Shop-only (can_admin=false, can_shop=true)
+        let shp = gql_test_json(graphql_reply(cfg, games, records, act, gql_test_post(q), false, true))
+        assert !gd_obj_has(shp, "errors")
+        let shp_d = gd_obj_get(shp, "data")
+        assert gd_u64_or(gd_obj_get(gd_obj_get(shp_d, "titles"), "total"), 0u64) == 2u64
+        assert gd_u64_or(gd_obj_get(gd_obj_get(shp_d, "apps"), "total"), 0u64) == 5u64
+        assert gd_str_or(gd_obj_get(gd_obj_get(shp_d, "title"), "titleId"), "") == "0100000000010000"
+        assert gd_u64_or(gd_obj_get(gd_obj_get(shp_d, "files"), "total"), 99u64) == 0u64
+        assert gd_obj_get(shp_d, "libraries").len() == 0u64
+        assert gd_obj_get(shp_d, "workers").len() == 0u64
+        // App.files is null for non-admin
+        let shp_app0 = gd_list_items(gd_obj_get(gd_obj_get(shp_d, "apps"), "items"))[0]
+        assert gd_obj_get(shp_app0, "files").is_null()
+        let shp_st = gd_obj_get(shp_d, "stats")
+        assert gd_u64_or(gd_obj_get(shp_st, "totalTitles"), 0u64) == 4u64
+        assert gd_u64_or(gd_obj_get(shp_st, "totalFiles"), 99u64) == 0u64
+        assert gd_obj_get(shp_st, "appsByType").is_array()
+        assert gd_obj_get(shp_st, "filesByExtension").is_null()
+
+        // Unknown taskName: error for admin, empty list (no error) for shop-only
+        let bad_task = "{\"query\":\"{ tasks(taskName: \\\"not_registered\\\") { id } }\"}"
+        let bad_task_adm = gql_test_json(graphql_reply(cfg, games, records, act, gql_test_post(bad_task), true, false))
+        assert gd_obj_get(bad_task_adm, "errors").is_array()
+        let bad_task_shp = gql_test_json(graphql_reply(cfg, games, records, act, gql_test_post(bad_task), false, true))
+        assert !gd_obj_has(bad_task_shp, "errors")
+        assert gd_obj_get(gd_obj_get(bad_task_shp, "data"), "tasks").len() == 0u64
+    }
+}
+
+test "graphql ordering, filtering, grouping, pagination, and sqlite_integer" {
+    provide { std.sys.MemFs } {
+        assert gd_sqlite_integer("") == 0i64
+        assert gd_sqlite_integer("invalid") == 0i64
+        assert gd_sqlite_integer("9.5") == 9i64
+        assert gd_sqlite_integer("  +100bytes") == 100i64
+        assert gd_sqlite_integer("--9") == 0i64
+        assert gd_sqlite_integer("9223372036854775808") == 9223372036854775807i64
+
+        let cfg = gql_fixture_cfg()
+        let games = gql_fixture_games()
+        let records = gql_fixture_records()
+        let act = gql_fixture_activity()
+
+        // Numeric title size sort with nulls last in both ASC and DESC
+        let q_asc = r###"{"query":"{ titles(orderBy:{field:SIZE,direction:ASC},page:0,pageSize:900){total items{titleId size}} }"}"###
+        let r_asc = gql_test_json(graphql_reply(cfg, games, records, act, gql_test_post(q_asc), true, true))
+        assert !gd_obj_has(r_asc, "errors")
+        let asc_items = gd_list_items(gd_obj_get(gd_obj_get(gd_obj_get(r_asc, "data"), "titles"), "items"))
+        assert asc_items.len() == 4u64
+        // 9, 100, 4000, null
+        assert gd_str_or(gd_obj_get(asc_items[0], "titleId"), "") == "0100000000030000"
+        assert gd_str_or(gd_obj_get(asc_items[1], "titleId"), "") == "0100000000020000"
+        assert gd_str_or(gd_obj_get(asc_items[2], "titleId"), "") == "0100000000010000"
+        assert gd_str_or(gd_obj_get(asc_items[3], "titleId"), "") == "0100000000011001"
+
+        let q_desc = r###"{"query":"{ titles(orderBy:{field:SIZE,direction:DESC}){items{titleId size}} }"}"###
+        let r_desc = gql_test_json(graphql_reply(cfg, games, records, act, gql_test_post(q_desc), true, true))
+        let desc_items = gd_list_items(gd_obj_get(gd_obj_get(gd_obj_get(r_desc, "data"), "titles"), "items"))
+        // 4000, 100, 9, null (null STILL last!)
+        assert gd_str_or(gd_obj_get(desc_items[0], "titleId"), "") == "0100000000010000"
+        assert gd_str_or(gd_obj_get(desc_items[3], "titleId"), "") == "0100000000011001"
+
+        // StringListFilter (category: {has: "Action"}) + pagination
+        let q_cat = r###"{"query":"{ titles(filter:{category:{has:\"Action\"}},page:1,pageSize:1){total items{titleId}} }"}"###
+        let r_cat = gql_test_json(graphql_reply(cfg, games, records, act, gql_test_post(q_cat), true, true))
+        let cat_t = gd_obj_get(gd_obj_get(r_cat, "data"), "titles")
+        assert gd_u64_or(gd_obj_get(cat_t, "total"), 0u64) == 2u64
+        assert gd_obj_get(cat_t, "items").len() == 1u64
+
+        // Grouped apps owned:true vs ungrouped owned:false
+        let q_grp = r###"{"query":"{ grpOwned: apps(groupByAppId:true,owned:true,appType:[UPDATE]){total items{appId appVersion owned}} grpAll: apps(groupByAppId:true,appType:[UPDATE]){total items{appId appVersion owned}} conflict: apps(groupByAppId:true,owned:true,filter:{owned:false}){total items{id}} }"}"###
+        let r_grp = gql_test_json(graphql_reply(cfg, games, records, act, gql_test_post(q_grp), true, true))
+        assert !gd_obj_has(r_grp, "errors")
+        let d_grp = gd_obj_get(r_grp, "data")
+        // grpOwned picks owned v65536 (not unowned v131072)
+        assert gd_u64_or(gd_obj_get(gd_list_items(gd_obj_get(gd_obj_get(d_grp, "grpOwned"), "items"))[0], "appVersion"), 0u64) == 65536u64
+        // grpAll picks highest v131072 with group-level owned: true
+        let ga0 = gd_list_items(gd_obj_get(gd_obj_get(d_grp, "grpAll"), "items"))[0]
+        assert gd_u64_or(gd_obj_get(ga0, "appVersion"), 0u64) == 131072u64
+        assert gd_bool_or(gd_obj_get(ga0, "owned"), false)
+        // conflict owned:true + filter.owned:false -> 0
+        assert gd_u64_or(gd_obj_get(gd_obj_get(d_grp, "conflict"), "total"), 99u64) == 0u64
+    }
+}
+
+test "graphql fragments, directives, validation errors, depth limit, and mutations" {
+    provide { std.sys.MemFs } {
+        let cfg = gql_fixture_cfg()
+        let games = gql_fixture_games()
+        let records = gql_fixture_records()
+        let act = gql_fixture_activity()
+
+        // Named fragment + inline fragment + @include/@skip + operationName
+        let q_frag = r###"{"operationName":"GetTitle","query":"query Other { __typename } query GetTitle($inc: Boolean!, $skp: Boolean!) { title(titleId: \"0100000000010000\") { ...TFields ... on Title { publisher @include(if: $inc) intro @skip(if: $skp) } } } fragment TFields on Title { titleId name }","variables":{"inc":true,"skp":true}}"###
+        let r_frag = gql_test_json(graphql_reply(cfg, games, records, act, gql_test_post(q_frag), true, true))
+        assert !gd_obj_has(r_frag, "errors")
+        let t = gd_obj_get(gd_obj_get(r_frag, "data"), "title")
+        assert gd_str_or(gd_obj_get(t, "name"), "") == "Alpha Game"
+        assert gd_str_or(gd_obj_get(t, "publisher"), "") == "Nintendo"
+        assert !gd_obj_has(t, "intro")
+
+        // Unknown field returns explicit error
+        let r_unk = gql_test_json(graphql_reply(cfg, games, records, act, gql_test_post("{\"query\":\"{ stats { nonexistent } }\"}"), true, true))
+        assert gd_obj_get(r_unk, "errors").is_array()
+
+        // Missing required variable returns explicit error
+        let r_req = gql_test_json(graphql_reply(cfg, games, records, act, gql_test_post(r###"{"query":"query($id: ID!){ title(titleId: $id){ name } }"}"###), true, true))
+        assert gd_obj_get(r_req, "errors").is_array()
+
+        // Fragment cycle rejected
+        let r_cyc = gql_test_json(graphql_reply(cfg, games, records, act, gql_test_post("{\"query\":\"{ title(titleId:\\\"0100000000010000\\\"){ ...A } } fragment A on Title { ...B } fragment B on Title { ...A }\"}"), true, true))
+        assert gd_obj_get(r_cyc, "errors").is_array()
+
+        // Mutation as non-admin returns explicit admin-required error and Cache-Control: no-store
+        let mut_res = graphql_reply(cfg, games, records, act, gql_test_post("{\"query\":\"mutation { purgeFailedTasks }\"}"), false, true)
+        assert mut_res.status == 200u16
+        assert (mut_res.header("cache-control") ?? "") == "no-store"
+        assert mut_res.header("etag").is_none()
+        let mut_json = gql_test_json(mut_res)
+        assert gd_obj_get(mut_json, "errors").is_array()
+        let err0 = gd_list_items(gd_obj_get(mut_json, "errors"))[0]
+        assert gd_str_or(gd_obj_get(err0, "message"), "").contains("Admin access")
+
+        // Mutation as admin returns explicit Storage unavailable error (read-only contract)
+        let mut_adm = graphql_reply(cfg, games, records, act, gql_test_post("{\"query\":\"mutation { purgeFailedTasks }\"}"), true, true)
+        assert mut_adm.status == 200u16
+        assert (mut_adm.header("cache-control") ?? "") == "no-store"
+        let mut_adm_json = gql_test_json(mut_adm)
+        assert gd_obj_get(mut_adm_json, "errors").is_array()
+        let err_adm = gd_list_items(gd_obj_get(mut_adm_json, "errors"))[0]
+        assert gd_str_or(gd_obj_get(err_adm, "message"), "") == "Storage unavailable"
+    }
+}
+
+test "graphql media fit dimensions match upstream sphaira_250_parity" {
+    assert gd_media_fit(1920u64, 1080u64, "icon", "thumb") == (176u64, 99u64)
+    assert gd_media_fit(32u64, 16u64, "icon", "thumb") == (32u64, 16u64)
+    assert gd_media_fit(101u64, 997u64, "icon", "thumb") == (18u64, 176u64)
+    assert gd_media_fit(1920u64, 1080u64, "banner", "client") == (720u64, 405u64)
+    assert gd_media_fit(101u64, 997u64, "banner", "client") == (41u64, 405u64)
+    assert gd_media_fit(1920u64, 1080u64, "banner", "screen") == (1280u64, 720u64)
+    assert gd_media_fit(352u64, 5u64, "icon", "thumb") == (176u64, 2u64)
+}
+
+test "graphql depth limit, block strings, unicode search, filters, and fallback orders" {
+    provide { std.sys.MemFs } {
+        let cfg = Config {
+            roots: ["/parity/games"]
+            data_dir: "/tmp/ownfoil-gql-test-nonexistent"
+            local_media_enabled: false
+        }
+        let games = gql_fixture_games()
+        let records = gql_fixture_records()
+        records.insert("0100000000011001", r###"{"titleId":"0100000000011001","name":"Éclair Extra Levels","publisher":"Nintendo","parentId":"0100000000010000","bannerUrl":"https://cdn.example/dlc-banner.jpg"}"###)
+        let act = gql_fixture_activity()
+
+        // Local media disabled -> returns remote URL with local: false
+        let lm = gql_test_json(graphql_reply(cfg, games, records, act, gql_test_post(r###"{"query":"{ title(titleId:\"0100000000010000\"){ icon(size:THUMB){ url local } availableDlc{ appId titledb{ name apps{ id } } } } }"}"###), true, true))
+        assert !gd_obj_has(lm, "errors")
+        let lm_t = gd_obj_get(gd_obj_get(lm, "data"), "title")
+        assert gd_str_or(gd_obj_get(gd_obj_get(lm_t, "icon"), "url"), "") == "https://cdn.example/alpha-icon.jpg"
+        assert !gd_bool_or(gd_obj_get(gd_obj_get(lm_t, "icon"), "local"), true)
+        let dlcs = gd_list_items(gd_obj_get(lm_t, "availableDlc"))
+        assert dlcs.len() == 1u64
+        assert gd_str_or(gd_obj_get(gd_obj_get(dlcs[0], "titledb"), "name"), "") == "Éclair Extra Levels"
+        assert gd_obj_get(gd_obj_get(dlcs[0], "titledb"), "apps").is_null()
+
+        // Unicode case-insensitive search + comment + block string
+        let uni_q = r###"{"query":"# comment\nquery { apps(appType:[DLC], search: \"\"\"\n  éCLAIR\n\"\"\") { total items { appId versions { version owned } } } }"}"###
+        let uni_r = gql_test_json(graphql_reply(cfg, games, records, act, gql_test_post(uni_q), true, true))
+        assert !gd_obj_has(uni_r, "errors")
+        assert gd_u64_or(gd_obj_get(gd_obj_get(gd_obj_get(uni_r, "data"), "apps"), "total"), 0u64) == 1u64
+
+        // App.versions on BASE looks up 800 update versions; complete & upToDate filters
+        let ver_q = r###"{"query":"{ base: apps(appType:[BASE], complete:true, upToDate:false) { total items { appId versions { version owned releaseDate } } } files(filter:{compressed:true, verificationStatus:UNVERIFIED, size:{gte:4000}}, orderBy:{field:VERSION, direction:ASC}) { total items { id filename } } }"}"###
+        let ver_r = gql_test_json(graphql_reply(cfg, games, records, act, gql_test_post(ver_q), true, true))
+        assert !gd_obj_has(ver_r, "errors")
+        let vd = gd_obj_get(ver_r, "data")
+        // Alpha has unowned v131072 so upToDate:false; Beta is upToDate:true
+        assert gd_u64_or(gd_obj_get(gd_obj_get(vd, "base"), "total"), 0u64) == 1u64
+        let b0 = gd_list_items(gd_obj_get(gd_obj_get(vd, "base"), "items"))[0]
+        let bvs = gd_list_items(gd_obj_get(b0, "versions"))
+        assert bvs.len() == 2u64
+        assert gd_u64_or(gd_obj_get(bvs[0], "version"), 0u64) == 65536u64
+        assert gd_bool_or(gd_obj_get(bvs[0], "owned"), false)
+        assert gd_str_or(gd_obj_get(bvs[0], "releaseDate"), "") == "2021-06-01"
+        assert !gd_bool_or(gd_obj_get(bvs[1], "owned"), true)
+        // FileFilter compressed:true + size>=4000 -> only Beta.nsz (id "4")
+        let cf = gd_obj_get(vd, "files")
+        assert gd_u64_or(gd_obj_get(cf, "total"), 0u64) == 1u64
+        assert gd_str_or(gd_obj_get(gd_list_items(gd_obj_get(cf, "items"))[0], "filename"), "") == "Beta.nsz"
+
+        // Depth limit (>15) rejected explicitly
+        let deep = "{ titles { items { apps { files { apps { files { apps { files { apps { files { apps { files { apps { files { apps { files { id } } } } } } } } } } } } } } } } }"
+        let deep_r = gql_test_json(graphql_reply(cfg, games, records, act, gql_test_post("{\"query\":\"${deep}\"}"), true, true))
+        assert gd_obj_get(deep_r, "errors").is_array()
+
+        // Multiple operations without operationName rejected; subscription rejected; PUT -> 405
+        let multi = gql_test_json(graphql_reply(cfg, games, records, act, gql_test_post("{\"query\":\"query A { __typename } query B { __typename }\"}"), true, true))
+        assert gd_obj_get(multi, "errors").is_array()
+
+        let sub = gql_test_json(graphql_reply(cfg, games, records, act, gql_test_post("{\"query\":\"subscription { __typename }\"}"), true, true))
+        assert gd_obj_get(sub, "errors").is_array()
+
+        let put_req = gql_test_req("PUT /api/graphql HTTP/1.1\r\nHost: 127.0.0.1:8465\r\nContent-Length: 0\r\n\r\n")
+        let put_res = graphql_reply(cfg, games, records, act, put_req, true, true)
+        assert put_res.status == 405u16
+
+        // Content-Type: application/graphql POST supported
+        let raw_gql = "{ __typename }"
+        let raw_req = gql_test_req("POST /api/graphql HTTP/1.1\r\nHost: 127.0.0.1:8465\r\nContent-Type: application/graphql\r\nContent-Length: ${raw_gql.len()}\r\n\r\n${raw_gql}")
+        let raw_res = graphql_reply(cfg, games, records, act, raw_req, true, true)
+        assert raw_res.status == 200u16
+        assert gd_str_or(gd_obj_get(gd_obj_get(gql_test_json(raw_res), "data"), "__typename"), "") == "Query"
+    }
+}

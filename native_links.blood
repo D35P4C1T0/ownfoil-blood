@@ -1,0 +1,62 @@
+namespace ownfoil
+
+// Load native IDs from the Rust snapshot once. Tokens only resolve through a
+// matching live inventory entry. A token never supplies a filesystem path.
+priv struct NativeToken {
+    priv root: str
+    priv path: str
+    priv size: u64
+    priv token: str
+}
+
+priv struct NativeLinks {
+    priv tokens: Map<u64, NativeToken> = Map.new()
+    priv by_token: Map<str, u64> = Map.new()
+    priv apps: Map<str, str> = Map.new()
+}
+
+priv fn read_native_links(path: str) -> NativeLinks needs { std.sys.Fs } fails { bsqlite.Error } {
+    let links = NativeLinks {}
+    let db = bsqlite.Database.open(path)?
+    defer db.close()
+    let tables = db.query("SELECT name FROM sqlite_master WHERE type='table' AND name='apps'")?
+    if !tables.is_empty() {
+        let apps = db.query("SELECT id,app_id,app_version FROM apps")?
+        for i in 0..apps.len() {
+            let id = (apps.cell(i, 0) ?? continue).as_i64() ?? continue
+            if id <= 0 { continue }
+            let key = "${legacy_text(apps, i, 1)}:${legacy_text(apps, i, 2)}"
+            links.apps.insert(move key, "$id")
+        }
+    }
+    let columns = db.query("PRAGMA table_info(files)")?
+    let available = for i in 0..columns.len() {
+        if legacy_text(columns, i, 1) == "download_token" { break true }
+    } else { false }
+    if !available { return move links }
+    let files = db.query("SELECT f.id,l.path,f.path,f.size,f.download_token FROM files f JOIN libraries l ON f.library_id=l.id")?
+    for i in 0..files.len() {
+        let id = (files.cell(i, 0) ?? continue).as_i64() ?? continue
+        let size = (files.cell(i, 3) ?? continue).as_i64() ?? continue
+        let token = legacy_text(files, i, 4)
+        if id <= 0 || size < 0 || token.len() != 32 { continue }
+        let valid = for j in 0..token.len() {
+            if !catalog_is_ascii_hex(token.byte(j)) { break false }
+        } else { true }
+        if !valid { continue }
+        links.by_token.insert(token.clone(), id.to_u64())
+        links.tokens.insert(id.to_u64(), NativeToken {
+            root: legacy_text(files, i, 1)
+            path: legacy_text(files, i, 2)
+            size: size.to_u64()
+            token: move token
+        })
+    }
+    move links
+}
+
+priv fn native_token(links: NativeLinks, game: Game) -> Option<str> {
+    let .Some(entry) = links.tokens.get_view(game.id) else { return .None }
+    if entry.root != game.root || entry.path != game.relative_path || entry.size != game.size { return .None }
+    .Some(entry.token.clone())
+}

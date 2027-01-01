@@ -1,0 +1,637 @@
+namespace ownfoil
+
+priv fn media_test_cfg(data_dir: str, local_enabled: bool = true) -> Config {
+    Config {
+        data_dir: data_dir.clone()
+        local_media_enabled: local_enabled
+    }
+}
+
+priv fn media_test_rgb_image(w: u32, h: u32, r: u8, g: u8, b: u8) -> image.Image {
+    let count = w.to_u64() * h.to_u64()
+    let pixels: Vec<u8> = Vec.with_capacity_u8(count * 4u64)
+    for _i in 0u64..count {
+        pixels.push(r)
+        pixels.push(g)
+        pixels.push(b)
+        pixels.push(255u8)
+    }
+    image.Image { w, h, pixels: move pixels }
+}
+
+priv fn media_test_jpeg_bytes(w: u32, h: u32, r: u8, g: u8, b: u8) -> Vec<u8> fails { image.Error } {
+    let img = media_test_rgb_image(w, h, r, g, b)
+    image.jpeg.encode(img, 90u32)?
+}
+
+priv fn media_test_png_bytes(w: u32, h: u32) -> Vec<u8> fails { image.Error } {
+    let img = media_test_rgb_image(w, h, 40u8, 120u8, 220u8)
+    image.png_encode(img)?
+}
+
+priv fn media_test_header(headers: Vec<(str, str)>, name: str) -> Option<str> {
+    let lower = std.text.ascii_lower_str(name)
+    for pair in headers {
+        if std.text.ascii_lower_str(pair.0) == lower {
+            return .Some(pair.1.clone())
+        }
+    }
+    .None
+}
+
+priv layer MediaTestExchange(cfg: Config, records: Map<str, str>): http.Exchange needs { std.sys.Fs } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/api/media/*rest", 1u32)?
+        b.add(.Post, "/api/media/*rest", 2u32)?
+        b.add(.Get, "/api/shop/icon/{title}", 3u32)?
+        b.add(.Get, "/api/shop/banner/{title}", 4u32)?
+        b.add(.Get, "/api/settings/local_media/usage", 5u32)?
+    }
+
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if http.unmatched_response(req) is .Some(ans) {
+            return .Reply(move ans)
+        }
+        .Reply(media_reply(cfg, records, req))
+    }
+}
+
+test "media: fit geometry matches media.rs and sphaira_250_parity fixtures" {
+    // Direct media.rs tests
+    assert media_fit(1920u32, 1080u32, "banner", "client") == (720u32, 405u32)
+    assert media_fit(512u32, 512u32, "icon", "thumb") == (176u32, 176u32)
+    assert media_fit(100u32, 50u32, "banner", "screen") == (100u32, 50u32)
+    assert media_fit(1u32, 8192u32, "banner", "thumb") == (1u32, 180u32)
+    // Round-ties-to-even (2.5 -> 2, not 3)
+    assert media_fit(352u32, 5u32, "icon", "thumb") == (176u32, 2u32)
+
+    // sphaira_250_parity.json fit_examples
+    assert media_fit(1920u32, 1080u32, "icon", "thumb") == (176u32, 99u32)
+    assert media_fit(32u32, 16u32, "icon", "thumb") == (32u32, 16u32)
+    assert media_fit(101u32, 997u32, "icon", "thumb") == (18u32, 176u32)
+    assert media_fit(1920u32, 1080u32, "icon", "client") == (256u32, 144u32)
+    assert media_fit(32u32, 16u32, "icon", "client") == (32u32, 16u32)
+    assert media_fit(101u32, 997u32, "icon", "client") == (26u32, 256u32)
+    assert media_fit(1920u32, 1080u32, "icon", "screen") == (720u32, 405u32)
+    assert media_fit(32u32, 16u32, "icon", "screen") == (32u32, 16u32)
+    assert media_fit(101u32, 997u32, "icon", "screen") == (73u32, 720u32)
+    assert media_fit(1920u32, 1080u32, "banner", "thumb") == (320u32, 180u32)
+    assert media_fit(32u32, 16u32, "banner", "thumb") == (32u32, 16u32)
+    assert media_fit(101u32, 997u32, "banner", "thumb") == (18u32, 180u32)
+    assert media_fit(101u32, 997u32, "banner", "client") == (41u32, 405u32)
+    assert media_fit(1920u32, 1080u32, "banner", "screen") == (1280u32, 720u32)
+    assert media_fit(101u32, 997u32, "banner", "screen") == (73u32, 720u32)
+    assert media_fit(1920u32, 1080u32, "screenshot", "thumb") == (320u32, 180u32)
+
+    // Original size and zero-dimension guards
+    assert media_fit(1920u32, 1080u32, "banner", "original") == (1920u32, 1080u32)
+    assert media_fit(0u32, 100u32, "icon", "thumb") == (0u32, 100u32)
+}
+
+test "media: JPEG renditions preserve 4:4:4 full chroma sampling" {
+    let img = media_test_rgb_image(512u32, 512u32, 180u8, 60u8, 90u8)
+    let (_resized, bytes) = media_render_step(img, "icon", "client")?
+    let marker: Option<u64> = .None
+    let n = bytes.len()
+    for i in 0u64..n - 1u64 {
+        if bytes[i] == 0xFFu8 && bytes[i + 1u64] == 0xC0u8 {
+            marker = .Some(i)
+            break
+        }
+    }
+    let .Some(at) = marker else { assert false; return }
+    assert at + 19u64 <= n
+    // Component sampling factors (Y, Cb, Cr) must all be 0x11 (4:4:4), matching media.rs test.
+    assert bytes[at + 11u64] == 0x11u8
+    assert bytes[at + 14u64] == 0x11u8
+    assert bytes[at + 17u64] == 0x11u8
+}
+
+test "media: decode limits reject oversized, non-JPEG, corrupt, and >8192 or >64MiB headers" {
+    // Empty input
+    assert (try media_decode_jpeg(b"")).is_err()
+
+    // > 16 MiB input
+    let over: Vec<u8> = Vec.filled<u8>(MEDIA_MAX_BYTES + 1u64, 0u8)
+    assert (try media_decode_jpeg(over.view_of())).is_err()
+
+    // PNG bytes rejected (JPEG only)
+    let png = media_test_png_bytes(32u32, 32u32)?
+    assert (try media_decode_jpeg(png.view_of())).is_err()
+
+    // Corrupt JPEG magic
+    assert (try media_decode_jpeg(b"\xff\xd8\xff\xe0\x00\x02bad")).is_err()
+
+    // Crafted SOF0 claiming 8193x16 (exceeds 8192 max dimension)
+    let wide_sof0: [u8; 21] = [
+        0xFFu8, 0xD8u8,
+        0xFFu8, 0xC0u8, 0x00u8, 0x11u8, 0x08u8,
+        0x00u8, 0x10u8, // height = 16
+        0x20u8, 0x01u8, // width = 8193
+        0x03u8,
+        0x01u8, 0x11u8, 0x00u8,
+        0x02u8, 0x11u8, 0x01u8,
+        0x03u8, 0x11u8, 0x01u8,
+    ]
+    assert (try media_decode_jpeg(wide_sof0[0..21])).is_err()
+
+    // Crafted SOF0 claiming 5000x5000 (25M pixels > 16,777,216 pixel / 64 MiB RGBA cap)
+    let bomb_sof0: [u8; 21] = [
+        0xFFu8, 0xD8u8,
+        0xFFu8, 0xC0u8, 0x00u8, 0x11u8, 0x08u8,
+        0x13u8, 0x88u8, // height = 5000
+        0x13u8, 0x88u8, // width = 5000
+        0x03u8,
+        0x01u8, 0x11u8, 0x00u8,
+        0x02u8, 0x11u8, 0x01u8,
+        0x03u8, 0x11u8, 0x01u8,
+    ]
+    assert (try media_decode_jpeg(bomb_sof0[0..21])).is_err()
+}
+
+test "media: remote_only, redirect URL, and SSRF outbound URL validators" {
+    assert media_remote_only("https://cdn.example/icon.png?version=1")
+    assert media_remote_only("https://cdn.example/banner.WEBP#hash")
+    assert !media_remote_only("https://cdn.example/icon.jpg")
+    assert !media_remote_only("https://cdn.example/icon.JPEG?q=1")
+    assert !media_remote_only("https://cdn.example/artwork")
+
+    // Safe redirect URLs allow http(s) and reject local paths, file:, javascript:, CRLF
+    assert media_is_safe_redirect_url("https://cdn.example/icon.png")
+    assert media_is_safe_redirect_url("http://127.0.0.1:8080/artwork")
+    assert !media_is_safe_redirect_url("/etc/passwd")
+    assert !media_is_safe_redirect_url("file:///etc/passwd")
+    assert !media_is_safe_redirect_url("../secret.jpg")
+    assert !media_is_safe_redirect_url("//evil.example/a.jpg")
+    assert !media_is_safe_redirect_url("javascript:alert(1)")
+    assert !media_is_safe_redirect_url("https://cdn.example/a.jpg\r\nX-Injected: 1")
+    assert !media_is_safe_redirect_url("https://cdn.example/a b.jpg")
+
+    // Outbound SSRF validator
+    assert media_validate_outbound_url("https://assets.nintendo.com/image.jpg", false)
+    assert !media_validate_outbound_url("http://localhost/image.jpg", false)
+    assert !media_validate_outbound_url("http://foo.localhost/image.jpg", false)
+    assert !media_validate_outbound_url("http://box.local/image.jpg", false)
+    assert !media_validate_outbound_url("http://meta.internal/image.jpg", false)
+    assert !media_validate_outbound_url("http://127.0.0.1:8080/image.jpg", false)
+    assert media_validate_outbound_url("http://127.0.0.1:8080/image.jpg", true)
+    assert !media_validate_outbound_url("http://10.0.0.1/image.jpg", false)
+    assert !media_validate_outbound_url("http://169.254.169.254/latest", false)
+    assert !media_validate_outbound_url("http://172.16.0.5/image.jpg", false)
+    assert !media_validate_outbound_url("http://192.168.1.1/image.jpg", false)
+    assert !media_validate_outbound_url("http://[::1]/image.jpg", false)
+    assert media_validate_outbound_url("http://[::1]/image.jpg", true)
+    assert !media_validate_outbound_url("http://[::ffff:127.0.0.1]/image.jpg", false)
+    assert !media_validate_outbound_url("http://[fe80::1]/image.jpg", false)
+    assert !media_validate_outbound_url("http://[fc00::1]/image.jpg", false)
+    assert !media_validate_outbound_url("https://user:pass@assets.nintendo.com/a.jpg", false)
+}
+
+test "media: media_ingest creates exact resized renditions and media_usage_json accounts them" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("ownfoil-media-ingest-")?
+        defer { let _ = try dir.close() }
+        let cfg = media_test_cfg(dir.path(), true)
+
+        // Empty cache returns zeroed schema matching media.rs::usage.
+        let empty = std.json.decode<MediaUsage>(media_usage_json(cfg))?
+        assert empty == MediaUsage {}
+
+        let url = "https://example.test/banner.jpg"
+        let fname = media_filename(url)
+        let orig = media_test_jpeg_bytes(800u32, 450u32, 20u8, 140u8, 210u8)?
+        media_ingest(cfg, url, orig.view_of())?
+
+        // Verify banner renditions: screen preserves original bytes (800x450 <= 1280x720).
+        let b_screen = std.sys.Fs.read(media_file_path(cfg, "banner", "screen", fname))?
+        assert b_screen == orig
+        let b_client = std.sys.Fs.read(media_file_path(cfg, "banner", "client", fname))?
+        let bc_hdr = image.inspect(b_client.view_of(), media_decode_caps())?
+        assert (bc_hdr.w, bc_hdr.h) == (720u32, 405u32)
+        let b_thumb = std.sys.Fs.read(media_file_path(cfg, "banner", "thumb", fname))?
+        let bt_hdr = image.inspect(b_thumb.view_of(), media_decode_caps())?
+        assert (bt_hdr.w, bt_hdr.h) == (320u32, 180u32)
+
+        // Verify icon renditions use icon bounds (720x720, 256x256, 176x176).
+        let i_screen = std.sys.Fs.read(media_file_path(cfg, "icon", "screen", fname))?
+        let is_hdr = image.inspect(i_screen.view_of(), media_decode_caps())?
+        assert (is_hdr.w, is_hdr.h) == (720u32, 405u32)
+        let i_client = std.sys.Fs.read(media_file_path(cfg, "icon", "client", fname))?
+        let ic_hdr = image.inspect(i_client.view_of(), media_decode_caps())?
+        assert (ic_hdr.w, ic_hdr.h) == (256u32, 144u32)
+        let i_thumb = std.sys.Fs.read(media_file_path(cfg, "icon", "thumb", fname))?
+        let it_hdr = image.inspect(i_thumb.view_of(), media_decode_caps())?
+        assert (it_hdr.w, it_hdr.h) == (176u32, 99u32)
+
+        // Usage JSON reflects exact file counts and bytes with zero temp leftovers.
+        let usage = std.json.decode<MediaUsage>(media_usage_json(cfg))?
+        assert usage.banner.original == MediaBucketUsage { files: 1u64, bytes: orig.len() }
+        assert usage.banner.screen == MediaBucketUsage { files: 1u64, bytes: orig.len() }
+        assert usage.banner.client == MediaBucketUsage { files: 1u64, bytes: b_client.len() }
+        assert usage.banner.thumb == MediaBucketUsage { files: 1u64, bytes: b_thumb.len() }
+        assert usage.icon.thumb == MediaBucketUsage { files: 1u64, bytes: i_thumb.len() }
+        assert usage.screenshot.thumb == MediaBucketUsage { files: 1u64, bytes: b_thumb.len() }
+
+        // Rejecting a PNG leaves existing cache untouched.
+        let png = media_test_png_bytes(64u32, 64u32)?
+        assert (try media_ingest(cfg, "https://example.test/bad.png", png.view_of())).is_err()
+        let usage_after = std.json.decode<MediaUsage>(media_usage_json(cfg))?
+        assert usage_after == usage
+    }
+}
+
+test "media: bounded cache eviction removes oldest assets and preserves pinned newest" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("ownfoil-media-evict-")?
+        defer { let _ = try dir.close() }
+        let cfg = media_test_cfg(dir.path(), true)
+
+        let jpg_a = media_test_jpeg_bytes(64u32, 64u32, 10u8, 20u8, 30u8)?
+        let jpg_b = media_test_jpeg_bytes(64u32, 64u32, 40u8, 50u8, 60u8)?
+        let jpg_c = media_test_jpeg_bytes(64u32, 64u32, 70u8, 80u8, 90u8)?
+        let url_a = "https://example.test/a.jpg"
+        let url_b = "https://example.test/b.jpg"
+        let url_c = "https://example.test/c.jpg"
+        let fn_a = media_filename(url_a)
+        let fn_b = media_filename(url_b)
+        let fn_c = media_filename(url_c)
+
+        let _ = media_ingest_kind(cfg, "icon", url_a, jpg_a.view_of())?
+        let _ = media_ingest_kind(cfg, "icon", url_b, jpg_b.view_of())?
+        let _ = media_ingest_kind(cfg, "icon", url_c, jpg_c.view_of())?
+        let before = std.json.decode<MediaUsage>(media_usage_json(cfg))?
+        assert before.icon.original.files == 3u64
+        assert before.icon.thumb.files == 3u64
+
+        // Evict down to max_files = 4 (1 asset group of 4 renditions), pinning fn_c.
+        let removed = media_evict_to_budget(cfg, MEDIA_DEFAULT_MAX_CACHE_BYTES, 4u64, .Some(fn_c.clone()))?
+        assert removed == 8u64
+        let after = std.json.decode<MediaUsage>(media_usage_json(cfg))?
+        assert after.icon.original.files == 1u64
+        assert after.icon.thumb.files == 1u64
+        assert std.sys.Fs.exists(media_file_path(cfg, "icon", "thumb", fn_c))?
+        assert !std.sys.Fs.exists(media_file_path(cfg, "icon", "thumb", fn_a))?
+        assert !std.sys.Fs.exists(media_file_path(cfg, "icon", "thumb", fn_b))?
+    }
+}
+
+test "media: orphan collection respects 3600s grace period and referenced records" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("ownfoil-media-collect-")?
+        defer { let _ = try dir.close() }
+        let cfg = media_test_cfg(dir.path(), true)
+
+        let jpg = media_test_jpeg_bytes(64u32, 64u32, 90u8, 120u8, 150u8)?
+        let kept_icon = "https://example.test/kept-icon.jpg"
+        let kept_shot = "https://example.test/kept-shot.jpg"
+        let orphan_banner = "https://example.test/orphan-banner.jpg"
+        let _ = media_ingest_kind(cfg, "icon", kept_icon, jpg.view_of())?
+        let _ = media_ingest_kind(cfg, "screenshot", kept_shot, jpg.view_of())?
+        let _ = media_ingest_kind(cfg, "banner", orphan_banner, jpg.view_of())?
+
+        let records: Map<str, str> = Map.new<str, str>()
+        records.insert(
+            "0100000000010000",
+            "{\"iconUrl\":\"${kept_icon}\",\"screenshots\":\"[\\\"${kept_shot}\\\"]\"}",
+        )
+
+        let st = std.sys.Fs.stat(media_file_path(cfg, "banner", "original", media_filename(orphan_banner)))?
+        let within_grace_now = st.modified.ns + 1_000_000_000i64 * 100i64
+        let rep_grace = std.json.decode<MediaCollectReport>(
+            media_collect_json(cfg, records, within_grace_now, MEDIA_GRACE_SECONDS)?,
+        )?
+        assert rep_grace.removed == 0u64
+        assert rep_grace.usage.banner.original.files == 1u64
+
+        let past_grace_now = st.modified.ns + 1_000_000_000i64 * 4000i64
+        let rep_old = std.json.decode<MediaCollectReport>(
+            media_collect_json(cfg, records, past_grace_now, MEDIA_GRACE_SECONDS)?,
+        )?
+        assert rep_old.removed == 4u64
+        assert rep_old.usage.banner.original.files == 0u64
+        assert rep_old.usage.icon.original.files == 1u64
+        assert rep_old.usage.screenshot.original.files == 1u64
+    }
+}
+
+test "media: native descriptor projection matches http/native.rs rules" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("ownfoil-media-desc-")?
+        defer { let _ = try dir.close() }
+        let cfg_on = media_test_cfg(dir.path(), true)
+        let cfg_off = media_test_cfg(dir.path(), false)
+
+        let url = "https://example.test/banner.jpg"
+        let jpg = media_test_jpeg_bytes(800u32, 450u32, 10u8, 20u8, 30u8)?
+        let _ = media_ingest_kind(cfg_on, "banner", url, jpg.view_of())?
+
+        let rec = "{\"bannerUrl\":\"${url}\",\"iconUrl\":\"https://example.test/icon.png?v=1\"}"
+        // Cached banner projects fitted dimensions and local URL.
+        let .Some(desc) = media_image_descriptor(cfg_on, "0100000000010000", rec, "banner", 0u64, "CLIENT") else {
+            assert false; return
+        }
+        assert desc.local
+        assert desc.size == "CLIENT"
+        assert desc.url == "/api/media/0100000000010000/banner/0/client/${media_filename(url)}"
+        assert desc.width == .Some(720u32)
+        assert desc.height == .Some(405u32)
+
+        // Non-JPEG remote_only keeps remote source.
+        let .Some(png_desc) = media_image_descriptor(cfg_on, "0100000000010000", rec, "icon", 0u64, "THUMB") else {
+            assert false; return
+        }
+        assert !png_desc.local
+        assert png_desc.url == "https://example.test/icon.png?v=1"
+        assert png_desc.width == .None
+
+        // Disabled cfg.local_media_enabled returns remote source.
+        let .Some(off_desc) = media_image_descriptor(cfg_off, "0100000000010000", rec, "banner", 0u64, "THUMB") else {
+            assert false; return
+        }
+        assert !off_desc.local
+        assert off_desc.url == url
+        assert off_desc.width == .None
+    }
+}
+
+test "media: HTTP routes serve cached artwork, 304 ETag, HEAD, lazy legacy render, redirects, and block attacks" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("ownfoil-media-http-")?
+        defer { let _ = try dir.close() }
+        let cfg = media_test_cfg(dir.path(), true)
+
+        let tid = "0100000000010000"
+        let banner_url = "https://example.test/banner.jpg"
+        let png_url = "https://example.test/icon.png?v=2"
+        let legacy_jpg_url = "https://example.test/legacy-jpg"
+        let legacy_png_url = "https://example.test/legacy-png"
+        let missing_url = "https://example.test/uncached.jpg"
+
+        let banner_jpg = media_test_jpeg_bytes(800u32, 450u32, 50u8, 100u8, 150u8)?
+        let legacy_jpg = media_test_jpeg_bytes(512u32, 512u32, 200u8, 50u8, 50u8)?
+        let legacy_png = media_test_png_bytes(64u32, 64u32)?
+
+        // Ingest banner_url ahead of time.
+        let _ = media_ingest_kind(cfg, "banner", banner_url, banner_jpg.view_of())?
+
+        // Plant legacy JPEG and legacy PNG in data/media/source/ (matching native_tests.rs).
+        let source_dir = std.path.join(std.path.join(dir.path(), "media"), "source")
+        std.sys.Fs.make_dir_all(source_dir)?
+        std.sys.Fs.write_atomic(std.path.join(source_dir, media_filename(legacy_jpg_url)), legacy_jpg.view_of())?
+        std.sys.Fs.write_atomic(std.path.join(source_dir, media_filename(legacy_png_url)), legacy_png.view_of())?
+
+        // Plant a symlink inside cache pointing to an outside secret file.
+        let secret_path = std.path.join(dir.path(), "secret.txt")
+        std.sys.Fs.write_atomic(secret_path, b"TOP_SECRET_DO_NOT_LEAK")?
+        let sym_hash = media_filename("https://example.test/symlink-target.jpg")
+        std.sys.Fs.symlink(secret_path, media_file_path(cfg, "banner", "thumb", sym_hash))?
+
+        let records: Map<str, str> = Map.new<str, str>()
+        records.insert(
+            tid.clone(),
+            "{\"iconUrl\":\"${png_url}\",\"bannerUrl\":\"${banner_url}\",\"screenshots\":[\"${legacy_jpg_url}\",\"${legacy_png_url}\",\"${missing_url}\"]}",
+        )
+        records.insert(
+            "0100000000020000",
+            "{\"iconUrl\":\"file:///etc/passwd\",\"bannerUrl\":\"/etc/shadow\"}",
+        )
+
+        provide { MediaTestExchange(cfg, records) } {
+            let srv = http.TestServer.new(http.Config {})?
+
+            // 1. Cached banner thumb returns 200, resized 320x180 JPEG, ETag, Cache-Control, Vary.
+            let b_fn = media_filename(banner_url)
+            let b_path = "/api/media/${tid}/banner/0/thumb/${b_fn}"
+            let r_ok = srv.call(http.TestReq.get(b_path))
+            assert r_ok.status == 200u16
+            assert media_test_header(r_ok.headers, "content-type") == .Some("image/jpeg")
+            assert media_test_header(r_ok.headers, "etag") == .Some("\"${b_fn}\"")
+            assert media_test_header(r_ok.headers, "cache-control") == .Some(MEDIA_CACHE_CONTROL)
+            assert media_test_header(r_ok.headers, "vary") == .Some(MEDIA_VARY)
+            let decoded_thumb = image.inspect(r_ok.body.view_of(), media_decode_caps())?
+            assert (decoded_thumb.w, decoded_thumb.h) == (320u32, 180u32)
+
+            // 2. If-None-Match returns 304 Not Modified with empty body.
+            let r_304 = srv.call(http.TestReq.get(b_path).header("If-None-Match", "\"${b_fn}\""))
+            assert r_304.status == 304u16
+            assert r_304.body.is_empty()
+            assert media_test_header(r_304.headers, "etag") == .Some("\"${b_fn}\"")
+            assert media_test_header(r_304.headers, "vary") == .Some(MEDIA_VARY)
+
+            // Weak ETag match also returns 304.
+            let r_304w = srv.call(http.TestReq.get(b_path).header("If-None-Match", "W/\"${b_fn}\""))
+            assert r_304w.status == 304u16
+
+            // 3. HEAD returns 200 with Content-Length and empty body.
+            let r_head = srv.call(http.TestReq.head(b_path))
+            assert r_head.status == 200u16
+            assert r_head.body.is_empty()
+            assert media_test_header(r_head.headers, "content-length") == .Some("${r_ok.body.len()}")
+
+            // 4. Non-JPEG remote_only URL redirects 307 to source.
+            let png_fn = media_filename(png_url)
+            let r_png = srv.call(http.TestReq.get("/api/media/${tid}/icon/0/thumb/${png_fn}"))
+            assert r_png.status == 307u16
+            assert media_test_header(r_png.headers, "location") == .Some(png_url.clone())
+
+            // 5. Legacy cached JPEG in media/source/ materializes renditions offline and serves 200.
+            let ljpg_fn = media_filename(legacy_jpg_url)
+            let r_ljpg = srv.call(http.TestReq.get("/api/media/${tid}/screenshot/0/thumb/${ljpg_fn}"))
+            assert r_ljpg.status == 200u16
+            let ljpg_hdr = image.inspect(r_ljpg.body.view_of(), media_decode_caps())?
+            assert (ljpg_hdr.w, ljpg_hdr.h) == (180u32, 180u32)
+
+            // 6. Legacy cached PNG in media/source/ redirects 307 cleanly without failing 404.
+            let lpng_fn = media_filename(legacy_png_url)
+            let r_lpng = srv.call(http.TestReq.get("/api/media/${tid}/screenshot/1/thumb/${lpng_fn}"))
+            assert r_lpng.status == 307u16
+            assert media_test_header(r_lpng.headers, "location") == .Some(legacy_png_url)
+
+            // 7. Uncached remote JPEG returns 404 offline (no external fetch!).
+            let miss_fn = media_filename(missing_url)
+            let r_miss = srv.call(http.TestReq.get("/api/media/${tid}/screenshot/2/thumb/${miss_fn}"))
+            assert r_miss.status == 404u16
+
+            // 8. Symlink planted in cache directory is rejected with 404 and never leaks target.
+            let r_sym = srv.call(http.TestReq.get("/api/media/${tid}/banner/0/thumb/${sym_hash}"))
+            assert r_sym.status == 404u16
+
+            // 9. Traversal, invalid kind/size/pos/hash, hash mismatch, arbitrary local paths -> 404 (or 400 from router).
+            assert media_parse_api_media_path("/api/media/${tid}/banner/0/thumb/../../../../etc/passwd").is_none()
+            assert media_parse_api_media_path("/api/media/${tid}/banner/0/thumb/%2e%2e%2fsecret.txt").is_none()
+            for tp in [
+                "/api/media/${tid}/banner/0/thumb/../../../../etc/passwd",
+                "/api/media/${tid}/banner/0/thumb/%2e%2e%2fsecret.txt",
+            ] {
+                let r_trav = srv.call(http.TestReq.get(tp))
+                assert r_trav.status == 400u16 || r_trav.status == 404u16
+            }
+            let bad_paths: Vec<str> = [
+                "/api/media/${tid}/evil/0/thumb/${b_fn}",
+                "/api/media/${tid}/banner/0/huge/${b_fn}",
+                "/api/media/${tid}/banner/abc/thumb/${b_fn}",
+                "/api/media/${tid}/banner/0/thumb/notahash.jpg",
+                "/api/media/0100000000020000/icon/0/thumb/${media_filename("file:///etc/passwd")}",
+                "/api/media/0100000000020000/banner/0/thumb/${media_filename("/etc/shadow")}",
+            ]
+            for bp in bad_paths {
+                let r_bad = srv.call(http.TestReq.get(bp))
+                assert r_bad.status == 404u16
+            }
+
+            // 10. Non-GET/HEAD method returns 405 with Allow: GET, HEAD.
+            let r_post = srv.call(http.TestReq.post(b_path))
+            assert r_post.status == 405u16
+            assert media_test_header(r_post.headers, "allow") == .Some("GET, HEAD")
+
+            // 11. /api/shop/icon/{title} and /api/shop/banner/{title} (with .png & lowercase ID).
+            let r_icon = srv.call(http.TestReq.get("/api/shop/icon/0100000000010000.png"))
+            assert r_icon.status == 307u16
+            assert media_test_header(r_icon.headers, "location") == .Some(png_url)
+
+            let r_banner = srv.call(http.TestReq.get("/api/shop/banner/0100000000010000"))
+            assert r_banner.status == 307u16
+            assert media_test_header(r_banner.headers, "location") == .Some(banner_url)
+
+            // Unsafe local paths in record fall back to placeholder SVG (never redirect or read file!).
+            let r_unsafe_icon = srv.call(http.TestReq.get("/api/shop/icon/0100000000020000.png"))
+            assert r_unsafe_icon.status == 200u16
+            assert media_test_header(r_unsafe_icon.headers, "content-type") == .Some("image/svg+xml")
+            assert media_test_header(r_unsafe_icon.headers, "cache-control") == .Some(MEDIA_PLACEHOLDER_CACHE_CONTROL)
+
+            let r_unknown = srv.call(http.TestReq.get("/api/shop/banner/0100FFFFFFFFFFFF.png"))
+            assert r_unknown.status == 200u16
+            assert media_test_header(r_unknown.headers, "content-type") == .Some("image/svg+xml")
+
+            // 12. /api/settings/local_media/usage returns valid JSON and excludes symlinks.
+            let r_usage = srv.call(http.TestReq.get("/api/settings/local_media/usage"))
+            assert r_usage.status == 200u16
+            assert media_test_header(r_usage.headers, "content-type") == .Some("application/json")
+            assert media_test_header(r_usage.headers, "cache-control") == .Some("private, no-store")
+            let usage_str = std.text.from_utf8_slice(r_usage.body.view_of())?
+            let usage = std.json.decode<MediaUsage>(usage_str)?
+            // Symlink in banner/thumb must NOT be counted (only the 1 real banner thumb).
+            assert usage.banner.thumb.files == 1u64
+            assert usage.screenshot.thumb.files == 1u64
+        }
+
+        // 13. Refuses ingest when a symlink is planted at target file or media directory.
+        let sym_url = "https://example.test/symlink-target.jpg"
+        assert (try media_ingest_kind(cfg, "banner", sym_url, banner_jpg.view_of())).is_err()
+        assert std.sys.Fs.read_text(secret_path)? == "TOP_SECRET_DO_NOT_LEAK"
+
+        // 14. Disabled local_media_enabled redirects uncached HTTP(S) JPEG (307) and never writes new files.
+        let cfg_off = media_test_cfg(dir.path(), false)
+        provide { MediaTestExchange(cfg_off, records) } {
+            let srv_off = http.TestServer.new(http.Config {})?
+            let miss_fn = media_filename(missing_url)
+            let r_off = srv_off.call(http.TestReq.get("/api/media/${tid}/screenshot/2/thumb/${miss_fn}"))
+            assert r_off.status == 307u16
+            assert media_test_header(r_off.headers, "location") == .Some(missing_url.clone())
+            // Arbitrary local path still returns 404 even when local_media_enabled is false.
+            let r_off_local = srv_off.call(
+                http.TestReq.get("/api/media/0100000000020000/icon/0/thumb/${media_filename("file:///etc/passwd")}"),
+            )
+            assert r_off_local.status == 404u16
+        }
+    }
+}
+
+test "media: byte-budget eviction via media_ingest_with_budget caps total disk bytes" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("ownfoil-media-bytecap-")?
+        defer { let _ = try dir.close() }
+        let cfg = media_test_cfg(dir.path(), true)
+
+        let jpg_one = media_test_jpeg_bytes(256u32, 256u32, 25u8, 85u8, 145u8)?
+        let jpg_two = media_test_jpeg_bytes(256u32, 256u32, 200u8, 100u8, 50u8)?
+        let u1 = "https://example.test/one.jpg"
+        let u2 = "https://example.test/two.jpg"
+        media_ingest(cfg, u1, jpg_one.view_of())?
+        let u1_usage = std.json.decode<MediaUsage>(media_usage_json(cfg))?
+        let one_total = u1_usage.icon.original.bytes + u1_usage.icon.thumb.bytes + u1_usage.icon.client.bytes + u1_usage.icon.screen.bytes
+            + u1_usage.banner.original.bytes + u1_usage.banner.thumb.bytes + u1_usage.banner.client.bytes + u1_usage.banner.screen.bytes
+            + u1_usage.screenshot.original.bytes + u1_usage.screenshot.thumb.bytes + u1_usage.screenshot.client.bytes + u1_usage.screenshot.screen.bytes
+        assert one_total > 0u64
+
+        // Set budget just above one asset's total so ingesting u2 evicts u1 cleanly.
+        media_ingest_with_budget(cfg, u2, jpg_two.view_of(), one_total + 512u64, MEDIA_DEFAULT_MAX_CACHE_FILES)?
+        assert std.sys.Fs.exists(media_file_path(cfg, "banner", "thumb", media_filename(u2)))?
+        assert !std.sys.Fs.exists(media_file_path(cfg, "banner", "thumb", media_filename(u1)))?
+    }
+}
+
+test "media: symlinked media root directory is rejected on both ingest and read" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("ownfoil-media-symdir-")?
+        defer { let _ = try dir.close() }
+        let outside = std.path.join(dir.path(), "outside")
+        std.sys.Fs.make_dir_all(outside)?
+        let data_dir = std.path.join(dir.path(), "data")
+        std.sys.Fs.make_dir_all(data_dir)?
+        std.sys.Fs.symlink(outside, std.path.join(data_dir, "media"))?
+
+        let cfg = media_test_cfg(data_dir, true)
+        let jpg = media_test_jpeg_bytes(32u32, 32u32, 10u8, 20u8, 30u8)?
+        assert (try media_ingest(cfg, "https://example.test/x.jpg", jpg.view_of())).is_err()
+        assert std.json.decode<MediaUsage>(media_usage_json(cfg))? == MediaUsage {}
+    }
+}
+
+priv layer MediaMissExchange(cfg: Config, records: Map<str, str>, seen: std.sync.Mutex<Option<MediaMissTarget>>): http.Exchange needs { std.sys.Fs } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/api/media/*rest", 1u32)?
+    }
+
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        let miss = media_miss_target(cfg, records, req)
+        seen.with { mut slot => slot = move miss }
+        .Reply(media_reply(cfg, records, req))
+    }
+}
+
+priv fn media_run_miss_suite(cfg: Config, records: Map<str, str>, seen: std.sync.Mutex<Option<MediaMissTarget>>, tid: str, url: str, png: str) needs { std.sys.Fs } fails { std.sys.IoError, http.RouteConflict, image.Error } {
+    let fn_jpg = media_filename(url)
+    let fn_png = media_filename(png)
+    provide { MediaMissExchange(cfg, records, seen) } {
+        let srv = http.TestServer.new(http.Config {})?
+        // Uncached remote JPEG yields a miss target.
+        let r1 = srv.call(http.TestReq.get("/api/media/${tid}/banner/0/thumb/${fn_jpg}"))
+        assert r1.status == 404u16
+        let m1 = seen.with { s => s.clone() }
+        assert m1 == .Some(MediaMissTarget {
+            title_id: tid.clone()
+            kind: "banner"
+            position: 0u64
+            size: "thumb"
+            filename: fn_jpg.clone()
+            source_url: url.clone()
+        })
+        // Remote-only PNG yields no miss target and redirects 307.
+        let r2 = srv.call(http.TestReq.get("/api/media/${tid}/icon/0/thumb/${fn_png}"))
+        assert r2.status == 307u16
+        assert seen.with { s => s.is_none() }
+        // After ingesting the JPEG, no miss target is returned and route serves 200.
+        let jpg = media_test_jpeg_bytes(64u32, 64u32, 12u8, 34u8, 56u8)?
+        media_ingest(cfg, url, jpg.view_of())?
+        let r3 = srv.call(http.TestReq.get("/api/media/${tid}/banner/0/thumb/${fn_jpg}"))
+        assert r3.status == 200u16
+        assert seen.with { s => s.is_none() }
+    }
+}
+
+test "media: media_miss_target identifies only uncached remote JPEGs when local_media_enabled is true" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("ownfoil-media-miss-")?
+        defer { let _ = try dir.close() }
+        let cfg = media_test_cfg(dir.path(), true)
+        let tid = "0100000000010000"
+        let url = "https://example.test/remote.jpg"
+        let png = "https://example.test/remote.png"
+        let records: Map<str, str> = Map.new<str, str>()
+        records.insert(tid.clone(), "{\"bannerUrl\":\"${url}\",\"iconUrl\":\"${png}\"}")
+        let seen = std.sync.Mutex.new(Option<MediaMissTarget>.None)
+        defer { let _ = seen.into_inner() }
+        media_run_miss_suite(cfg, records, seen, tid, url, png)?
+    }
+}

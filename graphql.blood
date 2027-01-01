@@ -1,0 +1,1333 @@
+namespace ownfoil
+
+// GraphQL GET/POST HTTP handler, validator, variable coercer, and execution engine.
+// Mirrors upstream ownfoil-rs `src/http/graphql.rs`.
+
+priv const GQL_MAX_DEPTH: u64 = 15u64
+priv const GQL_MAX_COMPLEXITY: u64 = 50_000u64
+
+priv const GRAPHIQL_HTML: str = r###"<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>GraphiQL</title>
+  <link rel="stylesheet" href="https://unpkg.com/graphiql/graphiql.min.css" />
+</head>
+<body style="margin:0;height:100vh">
+  <div id="graphiql" style="height:100vh"></div>
+  <script crossorigin src="https://unpkg.com/react/umd/react.production.min.js"></script>
+  <script crossorigin src="https://unpkg.com/react-dom/umd/react-dom.production.min.js"></script>
+  <script crossorigin src="https://unpkg.com/graphiql/graphiql.min.js"></script>
+  <script>
+    const fetcher = GraphiQL.createFetcher({ url: '/api/graphql' });
+    ReactDOM.createRoot(document.getElementById('graphiql')).render(
+      React.createElement(GraphiQL, { fetcher })
+    );
+  </script>
+</body>
+</html>"###
+
+// --- Input coercion & default values ---
+
+priv fn gql_default_value_json(type_str: str, default_str: str) -> std.json.Value {
+    let named = gql_type_named(type_str)
+    match named {
+        "Boolean" => gd_bool(default_str == "true")
+        "Int" | "BigInt" => {
+            let p: Option<i64> = try std.num.parse_i64(default_str)
+            if p is .Some(n) {
+                gd_i64(n)
+            } else {
+                .Null
+            }
+        }
+        "Float" => {
+            let p: Option<f64> = try std.num.parse_f64(default_str)
+            if p is .Some(f) {
+                gd_f64(f)
+            } else {
+                .Null
+            }
+        }
+        "String" | "ID" => {
+            if default_str.starts_with("\"") && default_str.ends_with("\"") && default_str.len() >= 2 {
+                if (try std.json.Value.parse(default_str)) is .Ok(v) {
+                    return v
+                }
+            }
+            gd_str(default_str.clone())
+        }
+        _ => gd_str(default_str.clone())
+    }
+}
+
+priv fn gql_coerce_json_value(
+    schema: GqlSchema,
+    val: std.json.Value,
+    type_str: str,
+    loc: GqlLoc,
+) -> std.json.Value fails { GqlError } {
+    if gql_type_is_non_null(type_str) {
+        if val.is_null() {
+            fail gql_err("Expected non-null value for type '${type_str}'.", .Some(loc))
+        }
+        return gql_coerce_json_value(schema, val, gql_type_strip_non_null(type_str), loc)?
+    }
+    if val.is_null() {
+        return .Null
+    }
+    if gql_type_is_list(type_str) {
+        let inner = gql_type_list_inner(type_str)
+        if val.is_array() {
+            let items = gd_list_items(val)
+            let out: Vec<std.json.Value> = Vec.with_capacity(items.len())
+            for item in items {
+                out.push(gql_coerce_json_value(schema, item, inner, loc)?)
+            }
+            return gd_list_from_vec(move out)
+        }
+        let single = gql_coerce_json_value(schema, val, inner, loc)?
+        return gd_list_from_vec([move single])
+    }
+    let named = gql_type_named(type_str)
+    let .Some(td) = gql_schema_get_type(schema, named) else {
+        fail gql_err("Unknown input type '${named}'.", .Some(loc))
+    }
+    match td.kind {
+        .Scalar => match named {
+            "String" => {
+                if val.is_str() { val.clone() } else { fail gql_err("Expected String value.", .Some(loc)) }
+            }
+            "ID" => {
+                if val.is_str() {
+                    val.clone()
+                } else if val.as_i64() is .Some(n) {
+                    gd_str("${n}")
+                } else if val.as_u64() is .Some(n) {
+                    gd_str("${n}")
+                } else {
+                    fail gql_err("Expected ID value.", .Some(loc))
+                }
+            }
+            "Boolean" => {
+                if val.is_bool() { val.clone() } else { fail gql_err("Expected Boolean value.", .Some(loc)) }
+            }
+            "Int" => {
+                if val.as_i64() is .Some(n) {
+                    gd_i64(n)
+                } else if val.as_u64() is .Some(n) {
+                    gd_u64(n)
+                } else {
+                    fail gql_err("Expected Int value.", .Some(loc))
+                }
+            }
+            "BigInt" => {
+                if val.as_i64() is .Some(n) {
+                    gd_i64(n)
+                } else if val.as_u64() is .Some(n) {
+                    gd_u64(n)
+                } else {
+                    fail gql_err("Expected BigInt value.", .Some(loc))
+                }
+            }
+            "Float" => {
+                if val.is_number() { val.clone() } else { fail gql_err("Expected Float value.", .Some(loc)) }
+            }
+            _ => val.clone()
+        }
+        .Enum => {
+            let .Some(s) = val.as_str() else {
+                fail gql_err("Expected enum value for '${named}'.", .Some(loc))
+            }
+            if !td.enum_values.contains(s) {
+                fail gql_err("Invalid value '${s}' for enum '${named}'.", .Some(loc))
+            }
+            gd_str(move s)
+        }
+        .InputObject => {
+            if !val.is_object() {
+                fail gql_err("Expected input object for '${named}'.", .Some(loc))
+            }
+            // Reject unknown input fields.
+            for pair in gd_obj_entries(val) {
+                let known = for inf in td.input_fields {
+                    if inf.name == pair.0 { break true }
+                } else { false }
+                if !known {
+                    fail gql_err("Unknown input field '${pair.0}' on type '${named}'.", .Some(loc))
+                }
+            }
+            let out_pairs: Vec<(str, std.json.Value)> = []
+            for inf in td.input_fields {
+                if gd_obj_has(val, inf.name) {
+                    let coerced = gql_coerce_json_value(schema, gd_obj_get(val, inf.name), inf.type_str, loc)?
+                    out_pairs.push((inf.name.clone(), move coerced))
+                } else if inf.default_value is .Some(def_s) {
+                    out_pairs.push((inf.name.clone(), gql_default_value_json(inf.type_str, def_s)))
+                } else if gql_type_is_non_null(inf.type_str) {
+                    fail gql_err("Missing required field '${inf.name}' on input type '${named}'.", .Some(loc))
+                }
+            }
+            gd_obj_from_pairs(move out_pairs)
+        }
+        .Object => fail gql_err("Type '${named}' cannot be used as an input type.", .Some(loc))
+    }
+}
+
+priv fn gql_ast_loc(v: GqlAstValue) -> GqlLoc {
+    match v {
+        .Null { loc } => loc
+        .Bool { loc, .. } => loc
+        .Int { loc, .. } => loc
+        .Float { loc, .. } => loc
+        .Str { loc, .. } => loc
+        .Enum { loc, .. } => loc
+        .Var { loc, .. } => loc
+        .List { loc, .. } => loc
+        .Obj { loc, .. } => loc
+    }
+}
+
+priv fn gql_coerce_ast_value(
+    schema: GqlSchema,
+    val: GqlAstValue,
+    type_str: str,
+    vars: Map<str, std.json.Value>,
+    declared_vars: Set<str>,
+) -> std.json.Value fails { GqlError } {
+    let loc = gql_ast_loc(val)
+    if val is .Var { name, loc: vloc } {
+        if !declared_vars.contains(name) {
+            fail gql_err("Variable '$${name}' is not defined.", .Some(vloc))
+        }
+        if vars.get_view(name) is .Some(vv) {
+            return gql_coerce_json_value(schema, vv.to_owned(), type_str, vloc)?
+        }
+        if gql_type_is_non_null(type_str) {
+            fail gql_err("Variable '$${name}' of required type '${type_str}' was not provided.", .Some(vloc))
+        }
+        return .Null
+    }
+    if gql_type_is_non_null(type_str) {
+        if val is .Null { .. } {
+            fail gql_err("Expected non-null value for type '${type_str}'.", .Some(loc))
+        }
+        return gql_coerce_ast_value(schema, val, gql_type_strip_non_null(type_str), vars, declared_vars)?
+    }
+    if val is .Null { .. } {
+        return .Null
+    }
+    if gql_type_is_list(type_str) {
+        let inner = gql_type_list_inner(type_str)
+        if val is .List { items, .. } {
+            let out: Vec<std.json.Value> = Vec.with_capacity(items.len())
+            for item in items {
+                out.push(gql_coerce_ast_value(schema, item, inner, vars, declared_vars)?)
+            }
+            return gd_list_from_vec(move out)
+        }
+        let single = gql_coerce_ast_value(schema, val, inner, vars, declared_vars)?
+        return gd_list_from_vec([move single])
+    }
+    let named = gql_type_named(type_str)
+    let .Some(td) = gql_schema_get_type(schema, named) else {
+        fail gql_err("Unknown input type '${named}'.", .Some(loc))
+    }
+    match td.kind {
+        .Scalar => match named {
+            "String" => {
+                if val is .Str { value, .. } { gd_str(value.clone()) } else { fail gql_err("Expected String value.", .Some(loc)) }
+            }
+            "ID" => match val {
+                .Str { value, .. } => gd_str(value.clone())
+                .Int { text, .. } => gd_str(text.clone())
+                _ => fail gql_err("Expected ID value.", .Some(loc))
+            }
+            "Boolean" => {
+                if val is .Bool { value, .. } { gd_bool(value) } else { fail gql_err("Expected Boolean value.", .Some(loc)) }
+            }
+            "Int" => {
+                if val is .Int { text, .. } {
+                    let pi: Option<i64> = try std.num.parse_i64(text)
+                    if pi is .Some(n) {
+                        gd_i64(n)
+                    } else {
+                        let pu: Option<u64> = try std.num.parse_u64(text)
+                        if pu is .Some(n) {
+                            gd_u64(n)
+                        } else {
+                            fail gql_err("Invalid Int literal '${text}'.", .Some(loc))
+                        }
+                    }
+                } else {
+                    fail gql_err("Expected Int value.", .Some(loc))
+                }
+            }
+            "BigInt" => {
+                if val is .Int { text, .. } {
+                    let pi: Option<i64> = try std.num.parse_i64(text)
+                    if pi is .Some(n) {
+                        gd_i64(n)
+                    } else {
+                        let pu: Option<u64> = try std.num.parse_u64(text)
+                        if pu is .Some(n) {
+                            gd_u64(n)
+                        } else {
+                            fail gql_err("Invalid BigInt literal '${text}'.", .Some(loc))
+                        }
+                    }
+                } else {
+                    fail gql_err("Expected BigInt value.", .Some(loc))
+                }
+            }
+            "Float" => match val {
+                .Float { text, .. } => {
+                    if (try std.num.parse_f64(text)) is .Ok(f) { gd_f64(f) } else { fail gql_err("Invalid Float literal.", .Some(loc)) }
+                }
+                .Int { text, .. } => {
+                    if (try std.num.parse_f64(text)) is .Ok(f) { gd_f64(f) } else { fail gql_err("Invalid Float literal.", .Some(loc)) }
+                }
+                _ => fail gql_err("Expected Float value.", .Some(loc))
+            }
+            _ => fail gql_err("Unsupported scalar '${named}'.", .Some(loc))
+        }
+        .Enum => {
+            if val is .Enum { name, .. } {
+                if !td.enum_values.contains(name) {
+                    fail gql_err("Invalid value '${name}' for enum '${named}'.", .Some(loc))
+                }
+                gd_str(name.clone())
+            } else {
+                fail gql_err("Expected enum value for '${named}'.", .Some(loc))
+            }
+        }
+        .InputObject => {
+            let .Obj { fields, .. } = val else {
+                fail gql_err("Expected input object for '${named}'.", .Some(loc))
+            }
+            let seen: Set<str> = Set.new()
+            let provided: Map<str, GqlAstValue> = Map.new()
+            for pair in fields {
+                if seen.contains(pair.0) {
+                    fail gql_err("Duplicate input field '${pair.0}' on '${named}'.", .Some(gql_ast_loc(pair.1)))
+                }
+                let _ = seen.insert(pair.0.clone())
+                let known = for inf in td.input_fields {
+                    if inf.name == pair.0 { break true }
+                } else { false }
+                if !known {
+                    fail gql_err("Unknown input field '${pair.0}' on type '${named}'.", .Some(gql_ast_loc(pair.1)))
+                }
+                provided.insert(pair.0.clone(), pair.1.clone())
+            }
+            let out_pairs: Vec<(str, std.json.Value)> = []
+            for inf in td.input_fields {
+                if provided.get_view(inf.name) is .Some(pv) {
+                    let av = pv.to_owned()
+                    // Per GraphQL spec, an omitted optional variable inside an input object leaves the field omitted/defaulted.
+                    let var_omitted = if av is .Var { name: vn, .. } {
+                        declared_vars.contains(vn) && !vars.contains(vn)
+                    } else {
+                        false
+                    }
+                    if var_omitted {
+                        if inf.default_value is .Some(def_s) {
+                            out_pairs.push((inf.name.clone(), gql_default_value_json(inf.type_str, def_s)))
+                        } else if gql_type_is_non_null(inf.type_str) {
+                            fail gql_err("Missing required field '${inf.name}' on input type '${named}'.", .Some(loc))
+                        }
+                    } else {
+                        let coerced = gql_coerce_ast_value(schema, av, inf.type_str, vars, declared_vars)?
+                        out_pairs.push((inf.name.clone(), move coerced))
+                    }
+                } else if inf.default_value is .Some(def_s) {
+                    out_pairs.push((inf.name.clone(), gql_default_value_json(inf.type_str, def_s)))
+                } else if gql_type_is_non_null(inf.type_str) {
+                    fail gql_err("Missing required field '${inf.name}' on input type '${named}'.", .Some(loc))
+                }
+            }
+            gd_obj_from_pairs(move out_pairs)
+        }
+        .Object => fail gql_err("Type '${named}' cannot be used as an input type.", .Some(loc))
+    }
+}
+
+priv fn gql_coerce_field_args(
+    schema: GqlSchema,
+    field_def: GqlFieldDef,
+    ast_args: Vec<GqlAstArg>,
+    vars: Map<str, std.json.Value>,
+    declared_vars: Set<str>,
+    field_loc: GqlLoc,
+) -> std.json.Value fails { GqlError } {
+    let seen: Set<str> = Set.new()
+    let provided: Map<str, GqlAstArg> = Map.new()
+    for a in ast_args {
+        if seen.contains(a.name) {
+            fail gql_err("Duplicate argument '${a.name}' on field '${field_def.name}'.", .Some(a.loc))
+        }
+        let _ = seen.insert(a.name.clone())
+        let known = for ad in field_def.args {
+            if ad.name == a.name { break true }
+        } else { false }
+        if !known {
+            fail gql_err("Unknown argument '${a.name}' on field '${field_def.name}'.", .Some(a.loc))
+        }
+        provided.insert(a.name.clone(), a.clone())
+    }
+    let out_pairs: Vec<(str, std.json.Value)> = []
+    for ad in field_def.args {
+        if provided.get_view(ad.name) is .Some(av_view) {
+            let av = av_view.to_owned()
+            let var_omitted = if av.value is .Var { name: vn, .. } {
+                declared_vars.contains(vn) && !vars.contains(vn)
+            } else {
+                false
+            }
+            if var_omitted {
+                if ad.default_value is .Some(def_s) {
+                    out_pairs.push((ad.name.clone(), gql_default_value_json(ad.type_str, def_s)))
+                } else if gql_type_is_non_null(ad.type_str) {
+                    fail gql_err("Missing required argument '${ad.name}' on field '${field_def.name}'.", .Some(av.loc))
+                }
+            } else {
+                let coerced = gql_coerce_ast_value(schema, av.value, ad.type_str, vars, declared_vars)?
+                out_pairs.push((ad.name.clone(), move coerced))
+            }
+        } else if ad.default_value is .Some(def_s) {
+            out_pairs.push((ad.name.clone(), gql_default_value_json(ad.type_str, def_s)))
+        } else if gql_type_is_non_null(ad.type_str) {
+            fail gql_err("Missing required argument '${ad.name}' on field '${field_def.name}'.", .Some(field_loc))
+        }
+    }
+    gd_obj_from_pairs(move out_pairs)
+}
+
+priv fn gql_validate_directives(
+    schema: GqlSchema,
+    dirs: Vec<GqlAstDirective>,
+    vars: Map<str, std.json.Value>,
+    declared_vars: Set<str>,
+) fails { GqlError } {
+    for d in dirs {
+        if d.name != "include" && d.name != "skip" {
+            fail gql_err("Unknown directive '@${d.name}'.", .Some(d.loc))
+        }
+        let dummy_field = gql_field("@${d.name}", "Boolean", [gql_arg("if", "Boolean!")])
+        let _ = gql_coerce_field_args(schema, dummy_field, d.args, vars, declared_vars, d.loc)?
+    }
+}
+
+priv fn gql_should_include(
+    schema: GqlSchema,
+    dirs: Vec<GqlAstDirective>,
+    vars: Map<str, std.json.Value>,
+    declared_vars: Set<str>,
+) -> bool {
+    for d in dirs {
+        if d.name == "include" || d.name == "skip" {
+            let dummy = gql_field("@${d.name}", "Boolean", [gql_arg("if", "Boolean!")])
+            if (try gql_coerce_field_args(schema, dummy, d.args, vars, declared_vars, d.loc)) is .Ok(coerced) {
+                let flag = gd_bool_or(gd_obj_get(coerced, "if"), false)
+                if d.name == "skip" && flag { return false }
+                if d.name == "include" && !flag { return false }
+            }
+        }
+    }
+    true
+}
+
+// --- Operation selection, variable resolution, and validation ---
+
+priv fn gql_select_operation(doc: GqlDocument, op_name: Option<str>) -> GqlAstOperation fails { GqlError } {
+    if doc.operations.is_empty() {
+        fail gql_err("Document does not contain any operations.")
+    }
+    if op_name is .Some(wanted) && !wanted.is_empty() {
+        for op in doc.operations {
+            if op.name is .Some(n) && n == wanted {
+                return op.clone()
+            }
+        }
+        fail gql_err("Unknown operation named '${wanted}'.")
+    }
+    if doc.operations.len() == 1 {
+        return doc.operations[0].clone()
+    }
+    fail gql_err("Must provide operation name if query contains multiple operations.")
+}
+
+priv fn gql_resolve_variables(
+    schema: GqlSchema,
+    op: GqlAstOperation,
+    raw_vars: std.json.Value,
+) -> (Map<str, std.json.Value>, Set<str>) fails { GqlError } {
+    let vars: Map<str, std.json.Value> = Map.new()
+    let declared: Set<str> = Set.new()
+    let empty_vars: Map<str, std.json.Value> = Map.new()
+    let empty_decl: Set<str> = Set.new()
+
+    for vd in op.var_defs {
+        if declared.contains(vd.name) {
+            fail gql_err("Duplicate variable definition '$${vd.name}'.", .Some(vd.loc))
+        }
+        if !gql_schema_is_input_type(schema, vd.type_str) {
+            fail gql_err("Variable '$${vd.name}' cannot be non-input type '${vd.type_str}'.", .Some(vd.loc))
+        }
+        let _ = declared.insert(vd.name.clone())
+        if raw_vars.is_object() && gd_obj_has(raw_vars, vd.name) {
+            let rv = gd_obj_get(raw_vars, vd.name)
+            if rv.is_null() && vd.default_value is .Some(dv) && gql_type_is_non_null(vd.type_str) {
+                let coerced = gql_coerce_ast_value(schema, dv, vd.type_str, empty_vars, empty_decl)?
+                vars.insert(vd.name.clone(), move coerced)
+            } else {
+                let coerced = gql_coerce_json_value(schema, rv, vd.type_str, vd.loc)?
+                vars.insert(vd.name.clone(), move coerced)
+            }
+        } else if vd.default_value is .Some(dv) {
+            let coerced = gql_coerce_ast_value(schema, dv, vd.type_str, empty_vars, empty_decl)?
+            vars.insert(vd.name.clone(), move coerced)
+        } else if gql_type_is_non_null(vd.type_str) {
+            fail gql_err("Variable '$${vd.name}' of required type '${vd.type_str}' was not provided.", .Some(vd.loc))
+        }
+    }
+    (vars, declared)
+}
+
+priv fn gql_validate_selection_set(
+    schema: GqlSchema,
+    doc: GqlDocument,
+    parent_type: str,
+    selections: Vec<GqlAstSelection>,
+    vars: Map<str, std.json.Value>,
+    declared_vars: Set<str>,
+    depth: u64,
+    mut complexity: u64,
+    active_frags: Set<str>,
+) fails { GqlError } {
+    if depth > GQL_MAX_DEPTH {
+        fail gql_err("Query is nested too deep.")
+    }
+    for sel in selections {
+        match sel {
+            .Field { field } => {
+                complexity += 1
+                if complexity > GQL_MAX_COMPLEXITY {
+                    fail gql_err("Query is too complex.")
+                }
+                gql_validate_directives(schema, field.directives, vars, declared_vars)?
+                let .Some(fdef) = gql_schema_get_field(schema, parent_type, field.name) else {
+                    fail gql_err("Unknown field '${field.name}' on type '${parent_type}'.", .Some(field.loc))
+                }
+                let _ = gql_coerce_field_args(schema, fdef, field.args, vars, declared_vars, field.loc)?
+                let is_composite = gql_schema_is_composite_type(schema, fdef.type_str)
+                if is_composite {
+                    if field.selections.is_empty() {
+                        fail gql_err("Field '${field.name}' of type '${fdef.type_str}' must have a selection of subfields.", .Some(field.loc))
+                    }
+                    let child_type = gql_type_named(fdef.type_str)
+                    gql_validate_selection_set(
+                        schema, doc, child_type, field.selections,
+                        vars, declared_vars, depth + 1, mut complexity, active_frags,
+                    )?
+                } else if !field.selections.is_empty() {
+                    fail gql_err("Field '${field.name}' must not have a selection since type '${fdef.type_str}' has no subfields.", .Some(field.loc))
+                }
+            }
+            .FragmentSpread { name, directives, loc } => {
+                gql_validate_directives(schema, directives, vars, declared_vars)?
+                if active_frags.contains(name) {
+                    fail gql_err("Cannot spread fragment '${name}' within itself.", .Some(loc))
+                }
+                let .Some(frag_view) = doc.fragments.get_view(name) else {
+                    fail gql_err("Unknown fragment '${name}'.", .Some(loc))
+                }
+                let frag = frag_view.to_owned()
+                if gql_schema_get_type(schema, frag.type_condition).is_none() {
+                    fail gql_err("Unknown type '${frag.type_condition}' on fragment '${name}'.", .Some(frag.loc))
+                }
+                let next_frags = active_frags.clone()
+                let _ = next_frags.insert(name.clone())
+                gql_validate_selection_set(
+                    schema, doc, frag.type_condition, frag.selections,
+                    vars, declared_vars, depth, mut complexity, next_frags,
+                )?
+            }
+            .InlineFragment { type_condition, directives, selections: sub, loc } => {
+                gql_validate_directives(schema, directives, vars, declared_vars)?
+                if type_condition is .Some(tc) {
+                    if gql_schema_get_type(schema, tc).is_none() {
+                        fail gql_err("Unknown type '${tc}' in inline fragment.", .Some(loc))
+                    }
+                    gql_validate_selection_set(
+                        schema, doc, tc, sub,
+                        vars, declared_vars, depth, mut complexity, active_frags,
+                    )?
+                } else {
+                    gql_validate_selection_set(
+                        schema, doc, parent_type, sub,
+                        vars, declared_vars, depth, mut complexity, active_frags,
+                    )?
+                }
+            }
+        }
+    }
+}
+
+// --- Execution engine ---
+
+priv struct GqlExecCtx {
+    priv schema: GqlSchema
+    priv data: GraphData
+    priv cfg: Config
+    priv doc: GqlDocument
+    priv vars: Map<str, std.json.Value>
+    priv declared_vars: Set<str>
+    priv errors: Vec<GqlError>
+}
+
+priv struct GqlCollectedField {
+    priv response_key: str
+    priv field: GqlAstField
+    priv merged_selections: Vec<GqlAstSelection>
+}
+
+priv fn gql_collect_fields_rec(
+    ctx: GqlExecCtx,
+    parent_type: str,
+    selections: Vec<GqlAstSelection>,
+    mut visited_frags: Set<str>,
+    mut out: Vec<GqlCollectedField>,
+    mut key_index: Map<str, u64>,
+) {
+    for sel in selections {
+        match sel {
+            .Field { field } => {
+                if !gql_should_include(ctx.schema, field.directives, ctx.vars, ctx.declared_vars) {
+                    continue
+                }
+                let rkey = if field.alias is .Some(a) { a.clone() } else { field.name.clone() }
+                if key_index.get_view(rkey) is .Some(idx) {
+                    for sub in field.selections {
+                        out[idx].merged_selections.push(sub.clone())
+                    }
+                } else {
+                    let idx = out.len()
+                    let sels = field.selections.clone()
+                    out.push(GqlCollectedField {
+                        response_key: rkey.clone()
+                        field: field.clone()
+                        merged_selections: move sels
+                    })
+                    key_index.insert(move rkey, idx)
+                }
+            }
+            .FragmentSpread { name, directives, .. } => {
+                if !gql_should_include(ctx.schema, directives, ctx.vars, ctx.declared_vars) {
+                    continue
+                }
+                if visited_frags.contains(name) { continue }
+                let _ = visited_frags.insert(name.clone())
+                if ctx.doc.fragments.get_view(name) is .Some(fv) {
+                    let frag = fv.to_owned()
+                    if frag.type_condition == parent_type {
+                        gql_collect_fields_rec(ctx, parent_type, frag.selections, mut visited_frags, mut out, mut key_index)
+                    }
+                }
+            }
+            .InlineFragment { type_condition, directives, selections: sub, .. } => {
+                if !gql_should_include(ctx.schema, directives, ctx.vars, ctx.declared_vars) {
+                    continue
+                }
+                let applies = match type_condition {
+                    .None => true
+                    .Some(tc) => tc == parent_type
+                }
+                if applies {
+                    gql_collect_fields_rec(ctx, parent_type, sub, mut visited_frags, mut out, mut key_index)
+                }
+            }
+        }
+    }
+}
+
+priv fn gql_collect_fields(ctx: GqlExecCtx, parent_type: str, selections: Vec<GqlAstSelection>) -> Vec<GqlCollectedField> {
+    let visited: Set<str> = Set.new()
+    let out: Vec<GqlCollectedField> = []
+    let key_index: Map<str, u64> = Map.new()
+    gql_collect_fields_rec(ctx, parent_type, selections, mut visited, mut out, mut key_index)
+    out
+}
+
+priv fn gql_find_by_id(rows: Vec<std.json.Value>, want_id: str) -> std.json.Value {
+    for r in rows {
+        if gd_str_or(gd_obj_get(r, "id"), "") == want_id {
+            return r.clone()
+        }
+    }
+    .Null
+}
+
+priv fn gql_resolve_mutation(ctx: GqlExecCtx, field: str, args: std.json.Value, loc: GqlLoc) -> std.json.Value fails { GqlError } {
+    if !ctx.data.can_admin {
+        fail gql_err("Admin access is required for this operation.", .Some(loc))
+    }
+    // Validate mutation-specific arguments before reporting storage unavailability.
+    match field {
+        "enqueueTask" => {
+            let name = gd_str_or(gd_obj_get(args, "name"), "")
+            if !graph_registered_task_name(name) {
+                fail gql_err("Unknown task: ${name}", .Some(loc))
+            }
+            let input_raw = gd_str_or(gd_obj_get(args, "input"), "{}")
+            match (try std.json.Value.parse(input_raw)) {
+                .Ok(v) => if !v.is_object() { fail gql_err("input must be a JSON object", .Some(loc)) }
+                .Err(_) => fail gql_err("Invalid JSON in input argument.", .Some(loc))
+            }
+        }
+        "cancelTask" | "dismissTask" => {
+            let id_s = gd_str_or(gd_obj_get(args, "id"), "")
+            let parsed_id: Option<i64> = try std.num.parse_i64(id_s)
+            if parsed_id.is_none() {
+                fail gql_err("Invalid task id '${id_s}'.", .Some(loc))
+            }
+        }
+        "scanLibrary" => {
+            if gd_obj_get(args, "path").as_str() is .Some(p) {
+                if !ctx.cfg.roots.contains(p) {
+                    fail gql_err("Unknown library path", .Some(loc))
+                }
+            }
+        }
+        "compressFile" | "decompressFile" | "verifyFile" => {
+            let fid_s = gd_str_or(gd_obj_get(args, "fileId"), "")
+            let parsed_fid: Option<i64> = try std.num.parse_i64(fid_s)
+            if parsed_fid.is_none() {
+                fail gql_err("Invalid fileId '${fid_s}'.", .Some(loc))
+            }
+            let file = gql_find_by_id(ctx.data.files, fid_s)
+            if file.is_null() {
+                fail gql_err("File not found", .Some(loc))
+            }
+            if field == "compressFile" {
+                if gd_bool_or(gd_obj_get(file, "compressed"), false) {
+                    fail gql_err("File is already compressed", .Some(loc))
+                }
+                let ext = std.text.ascii_lower_str(gd_str_or(gd_obj_get(file, "extension"), ""))
+                if ext != "nsp" && ext != "xci" {
+                    fail gql_err("File type cannot be compressed", .Some(loc))
+                }
+            } else if field == "decompressFile" {
+                if !gd_bool_or(gd_obj_get(file, "compressed"), false) {
+                    fail gql_err("File is not compressed", .Some(loc))
+                }
+            }
+        }
+        "setTitleOverride" | "deleteTitleOverride" => {
+            let tid = std.text.ascii_upper_str(gd_str_or(gd_obj_get(args, "titleId"), ""))
+            if !gd_is_hex_16(tid) {
+                fail gql_err("Invalid title id", .Some(loc))
+            }
+            if field == "setTitleOverride" {
+                let raw_rec = gd_str_or(gd_obj_get(args, "record"), "")
+                match (try std.json.Value.parse(raw_rec)) {
+                    .Ok(v) => if !v.is_object() { fail gql_err("record must be a JSON object", .Some(loc)) }
+                    .Err(_) => fail gql_err("Invalid JSON in record argument.", .Some(loc))
+                }
+            }
+        }
+        "purgeFailedTasks" => ()
+        _ => fail gql_err("Unknown mutation", .Some(loc))
+    }
+    fail gql_err("Storage unavailable", .Some(loc))
+}
+
+priv fn gql_resolve_field(
+    ctx: GqlExecCtx,
+    owner: str,
+    field: str,
+    parent: std.json.Value,
+    args: std.json.Value,
+    loc: GqlLoc,
+) -> std.json.Value fails { GqlError } {
+    if field == "__typename" {
+        return gd_str(owner.clone())
+    }
+    if owner == "Mutation" {
+        return gql_resolve_mutation(ctx, field, args, loc)?
+    }
+    if owner == "Query" {
+        if field == "__schema" {
+            return gql_introspect_schema(ctx.schema)
+        }
+        if field == "__type" {
+            let name = gd_str_or(gd_obj_get(args, "name"), "")
+            return gql_introspect_type_by_name(ctx.schema, name)
+        }
+        if !ctx.data.can_shop {
+            match field {
+                "titles" | "apps" => {
+                    return gd_obj_from_pairs([
+                        ("total", gd_u64(0u64))
+                        ("items", gd_list_empty())
+                    ])
+                }
+                "title" | "app" => return .Null
+                "stats" => return graph_stats(ctx.data)
+                _ => ()
+            }
+        }
+        return match field {
+            "titles" => graph_select(ctx.data.titles, args, "Title", ctx.data, true)
+            "apps" => graph_select(ctx.data.apps, args, "App", ctx.data, true)
+            "files" => graph_select(
+                if ctx.data.can_admin { ctx.data.files } else { [] },
+                args,
+                "File",
+                ctx.data,
+                true,
+            )
+            "title" => graph_title_lookup(ctx.data, gd_str_or(gd_obj_get(args, "titleId"), ""))
+            "app" => gql_find_by_id(ctx.data.apps, gd_str_or(gd_obj_get(args, "id"), ""))
+            "file" => if ctx.data.can_admin {
+                gql_find_by_id(ctx.data.files, gd_str_or(gd_obj_get(args, "id"), ""))
+            } else {
+                .Null
+            }
+            "libraries" => if ctx.data.can_admin { gd_list_from_vec(ctx.data.libraries.clone()) } else { gd_list_empty() }
+            "workers" => if ctx.data.can_admin { gd_list_from_vec(ctx.data.workers.clone()) } else { gd_list_empty() }
+            "tasks" => {
+                if !ctx.data.can_admin {
+                    return gd_list_empty()
+                }
+                let task_name_opt = gd_obj_get(args, "taskName").as_str()
+                if task_name_opt is .Some(tname) {
+                    if !graph_registered_task_name(tname) {
+                        fail gql_err("Unknown task: ${tname}", .Some(loc))
+                    }
+                }
+                let status_opt = gd_obj_get(args, "status").as_str()
+                let include_children = gd_bool_or(gd_obj_get(args, "includeChildren"), false)
+                let limit_i64 = std.num.clamp(gd_i64_or(gd_obj_get(args, "limit"), 50i64), 1i64, 500i64)
+                let limit = limit_i64.to_u64()
+                let out: Vec<std.json.Value> = []
+                for i in 0..ctx.data.tasks.len() {
+                    let t = ctx.data.tasks[ctx.data.tasks.len() - 1 - i]
+                    if out.len() >= limit { break }
+                    if status_opt is .Some(st) && gd_str_or(gd_obj_get(t, "status"), "") != st {
+                        continue
+                    }
+                    if task_name_opt is .Some(tn) && gd_str_or(gd_obj_get(t, "taskName"), "") != tn {
+                        continue
+                    }
+                    if !include_children && !gd_obj_get(t, "parentId").is_null() {
+                        continue
+                    }
+                    out.push(t.clone())
+                }
+                gd_list_from_vec(move out)
+            }
+            "task" => if ctx.data.can_admin {
+                gql_find_by_id(ctx.data.tasks, gd_str_or(gd_obj_get(args, "id"), ""))
+            } else {
+                .Null
+            }
+            "stats" => graph_stats(ctx.data)
+            _ => .Null
+        }
+    }
+
+    // Introspection lazy expansion on __Type references.
+    if owner == "__Type" && gd_obj_has(parent, "_namedType") {
+        let named = gd_str_or(gd_obj_get(parent, "_namedType"), "")
+        if field == "fields" || field == "interfaces" || field == "possibleTypes" || field == "enumValues" || field == "inputFields" {
+            let full = gql_introspect_type_by_name(ctx.schema, named)
+            return gd_obj_get(full, field)
+        }
+    }
+
+    // Cycle and availability guards matching upstream `graphql.rs`.
+    let shallow = gd_bool_or(gd_obj_get(parent, "_shallow"), false)
+    if shallow {
+        if (owner == "Title" && (field == "apps" || field == "availableVersions" || field == "availableDlc"))
+            || (owner == "App" && (field == "files" || field == "title" || field == "titledb" || field == "versions"))
+            || (owner == "Task" && field == "children") {
+            return .Null
+        }
+    }
+    if gd_bool_or(gd_obj_get(parent, "_filesUnavailable"), false) && owner == "App" && field == "files" {
+        return .Null
+    }
+    if gd_bool_or(gd_obj_get(parent, "_parentUnavailable"), false) && owner == "App" && field == "title" {
+        return .Null
+    }
+    if gd_bool_or(gd_obj_get(parent, "_backlink"), false) && owner == "File" && field == "library" {
+        return .Null
+    }
+
+    if owner == "Title" && (field == "icon" || field == "banner" || field == "screenshots") {
+        let sz = gd_str_or(gd_obj_get(args, "size"), "CLIENT")
+        return graph_images(ctx.data, parent, field, sz)
+    }
+
+    if owner == "Title" && field == "apps" {
+        let parent_tid = gd_str_or(gd_obj_get(parent, "titleId"), "")
+        let matched: Vec<std.json.Value> = []
+        for a in ctx.data.apps {
+            if gd_str_or(gd_obj_get(a, "titleId"), "") == parent_tid {
+                matched.push(a.clone())
+            }
+        }
+        let selected = graph_select(matched, args, "App", ctx.data, false)
+        let rows = gd_list_items(selected)
+        rows.sort_by { (a: std.json.Value, b: std.json.Value) -> Ordering =>
+            let c1 = std.Ord.cmp(gd_str_or(gd_obj_get(a, "appId"), ""), gd_str_or(gd_obj_get(b, "appId"), ""))
+            if !(c1 is .Equal) { return c1 }
+            std.Ord.cmp(gd_u64_or(gd_obj_get(a, "appVersion"), 0u64), gd_u64_or(gd_obj_get(b, "appVersion"), 0u64))
+        }
+        let out: Vec<std.json.Value> = Vec.with_capacity(rows.len())
+        for r in move rows {
+            out.push(gd_mark(r, "_parentUnavailable"))
+        }
+        return gd_list_from_vec(move out)
+    }
+    if owner == "Title" && field == "availableVersions" {
+        return graph_available_versions(ctx.data, gd_str_or(gd_obj_get(parent, "titleId"), ""))
+    }
+    if owner == "Title" && field == "availableDlc" {
+        return graph_available_dlc(ctx.data, gd_str_or(gd_obj_get(parent, "titleId"), ""))
+    }
+    if owner == "Title" && field == "ncaKey" {
+        let k = gd_obj_get(parent, "key")
+        if !k.is_null() { return k }
+        return gd_obj_get(parent, "ncaKey")
+    }
+    if (owner == "TitledbDlc" || owner == "App") && field == "titledb" {
+        let t = graph_title_lookup(ctx.data, gd_str_or(gd_obj_get(parent, "appId"), ""))
+        return gd_mark(t, "_shallow")
+    }
+    if owner == "App" && field == "title" {
+        let t = graph_title_lookup(ctx.data, gd_str_or(gd_obj_get(parent, "titleId"), ""))
+        return gd_mark(t, "_shallow")
+    }
+    if owner == "App" && field == "versions" {
+        let target_id = if gd_str_or(gd_obj_get(parent, "appType"), "") == "BASE" {
+            let tid = gd_str_or(gd_obj_get(parent, "titleId"), "")
+            if tid.len() >= 13 {
+                let prefix: view str = tid[0..13]
+                "${prefix}800"
+            } else {
+                "800"
+            }
+        } else {
+            gd_str_or(gd_obj_get(parent, "appId"), "")
+        }
+        let rows: Vec<std.json.Value> = []
+        for a in ctx.data.apps {
+            if gd_str_or(gd_obj_get(a, "appId"), "") == target_id {
+                rows.push(gd_obj_from_pairs([
+                    ("version", gd_obj_get(a, "appVersion"))
+                    ("owned", gd_obj_get(a, "owned"))
+                    ("releaseDate", gd_obj_get(a, "releaseDate"))
+                    ("displayVersion", gd_obj_get(a, "displayVersion"))
+                ]))
+            }
+        }
+        rows.sort_by { (a: std.json.Value, b: std.json.Value) -> Ordering =>
+            std.Ord.cmp(gd_u64_or(gd_obj_get(a, "version"), 0u64), gd_u64_or(gd_obj_get(b, "version"), 0u64))
+        }
+        return gd_list_from_vec(move rows)
+    }
+    if owner == "App" && field == "files" {
+        if !ctx.data.can_admin {
+            return .Null
+        }
+        let fids = gd_list_items(gd_obj_get(parent, "_fileIds"))
+        let matched: Vec<std.json.Value> = []
+        for f in ctx.data.files {
+            if gd_list_contains(fids, gd_obj_get(f, "id")) {
+                matched.push(gd_mark(f, "_backlink"))
+            }
+        }
+        return graph_select(matched, args, "File", ctx.data, false)
+    }
+    if owner == "File" && field == "apps" {
+        let fid = gd_obj_get(parent, "id")
+        let is_backlink = gd_bool_or(gd_obj_get(parent, "_backlink"), false)
+        let matched: Vec<std.json.Value> = []
+        for a in ctx.data.apps {
+            let afids = gd_list_items(gd_obj_get(a, "_fileIds"))
+            if gd_list_contains(afids, fid) {
+                let row = gd_mark(a, "_filesUnavailable")
+                if is_backlink {
+                    row = gd_mark(row, "_shallow")
+                }
+                matched.push(move row)
+            }
+        }
+        return graph_select(matched, args, "App", ctx.data, false)
+    }
+    if owner == "File" && field == "library" {
+        let lib_id = gd_i64_or(gd_obj_get(parent, "libraryId"), -1i64)
+        for l in ctx.data.libraries {
+            if gd_i64_or(gd_obj_get(l, "id"), -2i64) == lib_id {
+                return l.clone()
+            }
+        }
+        return .Null
+    }
+    if owner == "Task" && field == "children" {
+        let pid = gd_str_or(gd_obj_get(parent, "id"), "")
+        let out: Vec<std.json.Value> = []
+        for t in ctx.data.tasks {
+            if gd_str_or(gd_obj_get(t, "parentId"), "") == pid {
+                out.push(gd_mark(t, "_shallow"))
+            }
+        }
+        return gd_list_from_vec(move out)
+    }
+
+    gd_obj_get(parent, field)
+}
+
+priv fn gql_complete_value(
+    mut ctx: GqlExecCtx,
+    type_str: str,
+    val: std.json.Value,
+    selections: Vec<GqlAstSelection>,
+    path: Vec<std.json.Value>,
+    loc: GqlLoc,
+) -> Option<std.json.Value> {
+    if gql_type_is_non_null(type_str) {
+        let inner = gql_type_strip_non_null(type_str)
+        let completed = gql_complete_value(mut ctx, inner, val, selections, path, loc)
+        match move completed {
+            .None => return .None
+            .Some(v) => {
+                if v.is_null() {
+                    ctx.errors.push(gql_err_with_path("Cannot return null for non-nullable field.", .Some(loc), path.clone()))
+                    return .None
+                }
+                return .Some(move v)
+            }
+        }
+    }
+    if val.is_null() {
+        return .Some(.Null)
+    }
+    if gql_type_is_list(type_str) {
+        let inner = gql_type_list_inner(type_str)
+        let items = gd_list_items(val)
+        let out: Vec<std.json.Value> = Vec.with_capacity(items.len())
+        for i in 0..items.len() {
+            let item_path = path.clone()
+            item_path.push(gd_u64(i))
+            let completed = gql_complete_value(mut ctx, inner, items[i].clone(), selections, item_path, loc)
+            match move completed {
+                .None => return .None
+                .Some(cv) => out.push(move cv)
+            }
+        }
+        return .Some(gd_list_from_vec(move out))
+    }
+    let named = gql_type_named(type_str)
+    let .Some(td) = gql_schema_get_type(ctx.schema, named) else {
+        return .Some(val.clone())
+    }
+    match td.kind {
+        .Scalar => match named {
+            "ID" => match val {
+                .Str { .. } => .Some(val.clone())
+                _ => .Some(gd_str(val.encode()))
+            }
+            "String" => match val {
+                .Str { .. } => .Some(val.clone())
+                _ => .Some(gd_str(val.encode()))
+            }
+            "Boolean" => .Some(gd_bool(gd_bool_or(val, false)))
+            "Int" | "BigInt" => {
+                if val.is_number() {
+                    .Some(val.clone())
+                } else {
+                    .Some(gd_i64(gd_i64_or(val, 0i64)))
+                }
+            }
+            "Float" => {
+                if val.is_number() {
+                    .Some(val.clone())
+                } else if gd_num_f64(val) is .Some(f) {
+                    .Some(gd_f64(f))
+                } else {
+                    .Some(.Null)
+                }
+            }
+            _ => .Some(val.clone())
+        }
+        .Enum => {
+            if val.as_str() is .Some(s) {
+                .Some(gd_str(move s))
+            } else {
+                .Some(.Null)
+            }
+        }
+        .Object => gql_execute_selection_set(mut ctx, named, val, selections, path)
+        .InputObject => .Some(.Null)
+    }
+}
+
+priv fn gql_execute_selection_set(
+    mut ctx: GqlExecCtx,
+    parent_type: str,
+    parent_val: std.json.Value,
+    selections: Vec<GqlAstSelection>,
+    path: Vec<std.json.Value>,
+) -> Option<std.json.Value> {
+    let collected = gql_collect_fields(ctx, parent_type, selections)
+    let out_pairs: Vec<(str, std.json.Value)> = Vec.with_capacity(collected.len())
+    for cf in collected {
+        let field_path = path.clone()
+        field_path.push(gd_str(cf.response_key.clone()))
+        let .Some(fdef) = gql_schema_get_field(ctx.schema, parent_type, cf.field.name) else {
+            out_pairs.push((cf.response_key.clone(), .Null))
+            continue
+        }
+        let args = match (try gql_coerce_field_args(ctx.schema, fdef, cf.field.args, ctx.vars, ctx.declared_vars, cf.field.loc)) {
+            .Ok(a) => a
+            .Err(e) => {
+                ctx.errors.push(gql_err_with_path(e.message, .Some(cf.field.loc), field_path.clone()))
+                if gql_type_is_non_null(fdef.type_str) { return .None }
+                out_pairs.push((cf.response_key.clone(), .Null))
+                continue
+            }
+        }
+        let resolved = match (try gql_resolve_field(ctx, parent_type, cf.field.name, parent_val, args, cf.field.loc)) {
+            .Ok(v) => v
+            .Err(e) => {
+                ctx.errors.push(gql_err_with_path(e.message, .Some(cf.field.loc), field_path.clone()))
+                if gql_type_is_non_null(fdef.type_str) { return .None }
+                out_pairs.push((cf.response_key.clone(), .Null))
+                continue
+            }
+        }
+        let completed = gql_complete_value(mut ctx, fdef.type_str, resolved, cf.merged_selections, field_path, cf.field.loc)
+        match completed {
+            .None => return .None
+            .Some(v) => out_pairs.push((cf.response_key.clone(), move v))
+        }
+    }
+    .Some(gd_obj_from_pairs(move out_pairs))
+}
+
+priv fn gql_encode_result(move data_val: std.json.Value, errors: Vec<GqlError>) -> str {
+    if errors.is_empty() {
+        gd_obj_from_pairs([("data", move data_val)]).encode()
+    } else {
+        let err_items: Vec<std.json.Value> = Vec.with_capacity(errors.len())
+        for e in errors {
+            err_items.push(gql_error_to_json(e))
+        }
+        gd_obj_from_pairs([
+            ("data", move data_val)
+            ("errors", gd_list_from_vec(move err_items))
+        ]).encode()
+    }
+}
+
+priv fn gql_error_response(status: u16, message: str) -> http.Response {
+    let body = gql_encode_result(.Null, [gql_err(message)])
+    http.Response.text(status, move body)
+        .with_content_type("application/json")
+        .with_header("Cache-Control", "no-store")
+        .with_header("Vary", "Authorization, Cookie")
+}
+
+priv fn gql_etag_matches(req: http.Request, etag: str) -> bool {
+    let .Some(inm) = req.header("if-none-match") else {
+        return false
+    }
+    for part in inm.split(",") {
+        let trimmed = part.trim()
+        if trimmed == etag || trimmed == "*" {
+            return true
+        }
+    }
+    false
+}
+
+/// Core GraphQL execution helper returning `(is_mutation, json_body)`.
+priv fn graphql_execute(
+    cfg: Config,
+    games: Vec<Game>,
+    records: Map<str, str>,
+    activity_json: str,
+    query: str,
+    operation_name: Option<str>,
+    variables: std.json.Value,
+    can_admin: bool,
+    can_shop: bool,
+    native: NativeLinks = NativeLinks {},
+) -> (bool, str) needs { std.sys.Fs } {
+    let doc = match (try gql_parse_document(query)) {
+        .Ok(d) => d
+        .Err(e) => return (false, gql_encode_result(.Null, [move e]))
+    }
+    let op = match (try gql_select_operation(doc, operation_name)) {
+        .Ok(o) => o
+        .Err(e) => return (false, gql_encode_result(.Null, [move e]))
+    }
+    let is_mutation = op.kind == .Mutation
+    if op.kind == .Subscription {
+        return (false, gql_encode_result(.Null, [gql_err("Schema is not configured for subscriptions.", .Some(op.loc))]))
+    }
+    let schema = gql_build_schema()
+    let (vars, declared_vars) = match (try gql_resolve_variables(schema, op, variables)) {
+        .Ok(pair) => pair
+        .Err(e) => return (is_mutation, gql_encode_result(.Null, [move e]))
+    }
+    let root_type = if is_mutation { "Mutation" } else { "Query" }
+    let complexity: u64 = 0u64
+    let active_frags: Set<str> = Set.new()
+    if (try gql_validate_selection_set(schema, doc, root_type, op.selections, vars, declared_vars, 0u64, mut complexity, active_frags)) is .Err(e) {
+        return (is_mutation, gql_encode_result(.Null, [move e]))
+    }
+
+    let data = graph_data_build(cfg, games, records, activity_json, can_admin, can_shop, native)
+    let ctx = GqlExecCtx {
+        schema: move schema
+        data: move data
+        cfg: cfg.clone()
+        doc: move doc
+        vars: move vars
+        declared_vars: move declared_vars
+        errors: []
+    }
+    let root_result = gql_execute_selection_set(mut ctx, root_type, gd_obj_empty(), op.selections, [])
+    let data_json: std.json.Value = match root_result {
+        .Some(v) => move v
+        .None => .Null
+    }
+    (is_mutation, gql_encode_result(move data_json, ctx.errors))
+}
+
+/// Public GraphQL HTTP handler contract called by the lead's router for GET/POST `/api/graphql`.
+/// Lead handles authentication, route wiring, `same_origin` checks, and UI integration.
+priv fn graphql_reply(
+    cfg: Config,
+    games: Vec<Game>,
+    records: Map<str, str>,
+    activity_json: str,
+    req: http.Request,
+    can_admin: bool,
+    can_shop: bool,
+    native: NativeLinks = NativeLinks {},
+) -> http.Response needs { std.sys.Fs } {
+    let method = req.method()
+    let is_get = method == .Get
+    let is_post = method == .Post
+    if !is_get && !is_post {
+        return http.Response.text(405u16, "Method Not Allowed")
+            .with_header("Allow", "GET, POST")
+            .with_header("Cache-Control", "no-store")
+            .with_header("Vary", "Authorization, Cookie")
+    }
+
+    let query: str = ""
+    let op_name: Option<str> = .None
+    let variables: std.json.Value = gd_obj_empty()
+
+    if is_get {
+        let raw_q = std.text.from_utf8_slice(req.query()) ?? ""
+        let .Some(q) = parse_query_param(raw_q, "query") else {
+            return http.Response.ok(GRAPHIQL_HTML.clone())
+                .with_content_type("text/html; charset=utf-8")
+                .with_header("Cache-Control", "private, no-store")
+                .with_header("Vary", "Authorization, Cookie")
+        }
+        query = move q
+        op_name = parse_query_param(raw_q, "operationName")
+        if parse_query_param(raw_q, "variables") is .Some(raw_vars) {
+            let trimmed = raw_vars.trim()
+            if !trimmed.is_empty() {
+                let parsed = match (try std.json.Value.parse(trimmed)) {
+                    .Ok(v) => v
+                    .Err(_) => return gql_error_response(400u16, "Invalid JSON in variables query parameter.")
+                }
+                if !parsed.is_object() && !parsed.is_null() {
+                    return gql_error_response(400u16, "GraphQL variables must be a JSON object.")
+                }
+                variables = move parsed
+            }
+        }
+        // Reject mutations over HTTP GET with 405 Method Not Allowed.
+        if (try gql_parse_document(query)) is .Ok(doc) {
+            if (try gql_select_operation(doc, op_name)) is .Ok(op) {
+                if op.kind == .Mutation {
+                    return http.Response.text(405u16, "Mutations must be sent by POST")
+                        .with_header("Allow", "POST")
+                        .with_header("Cache-Control", "no-store")
+                        .with_header("Vary", "Authorization, Cookie")
+                }
+            }
+        }
+    } else {
+        let body = match (try std.text.from_utf8_slice(req.body_bytes())) {
+            .Ok(s) => s
+            .Err(_) => return gql_error_response(400u16, "Request body must be valid UTF-8.")
+        }
+        let ct = std.text.ascii_lower_str((req.header("content-type") ?? "").trim())
+        if ct.starts_with("application/graphql") {
+            query = move body
+        } else {
+            let parsed = match (try std.json.Value.parse(body)) {
+                .Ok(v) => v
+                .Err(_) => return gql_error_response(400u16, "Request body must be valid JSON.")
+            }
+            if !parsed.is_object() {
+                return gql_error_response(400u16, "GraphQL request body must be a JSON object.")
+            }
+            let .Some(q) = gd_obj_get(parsed, "query").as_str() else {
+                return gql_error_response(400u16, "Missing or non-string 'query' field in GraphQL request.")
+            }
+            query = move q
+            let op_val = gd_obj_get(parsed, "operationName")
+            if op_val.as_str() is .Some(n) {
+                op_name = .Some(move n)
+            } else if !op_val.is_null() {
+                return gql_error_response(400u16, "'operationName' must be a string or null.")
+            }
+            let var_val = gd_obj_get(parsed, "variables")
+            if var_val.is_object() || var_val.is_null() {
+                variables = move var_val
+            } else {
+                return gql_error_response(400u16, "'variables' must be a JSON object or null.")
+            }
+        }
+    }
+
+    let (is_mutation, encoded) = graphql_execute(
+        cfg, games, records, activity_json, query, op_name, variables, can_admin, can_shop, native,
+    )
+
+    if is_mutation {
+        return http.Response.ok(move encoded)
+            .with_content_type("application/json")
+            .with_header("Cache-Control", "no-store")
+            .with_header("Vary", "Authorization, Cookie")
+    }
+
+    let digest = std.crypto.sha256(std.bytes.of_str(encoded).view_of())
+    let etag = "\"${std.enc.hex_32(digest)}\""
+    if gql_etag_matches(req, etag) {
+        return http.Response.empty(304u16)
+            .with_header("Cache-Control", "private, must-revalidate")
+            .with_header("Vary", "Authorization, Cookie")
+            .with_header("ETag", etag)
+    }
+
+    http.Response.ok(move encoded)
+        .with_content_type("application/json")
+        .with_header("Cache-Control", "private, must-revalidate")
+        .with_header("Vary", "Authorization, Cookie")
+        .with_header("ETag", etag)
+}

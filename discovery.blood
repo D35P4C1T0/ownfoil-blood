@@ -150,6 +150,10 @@ priv layer Discover(addr: u32, sockets: std.sync.Mutex<Vec<std.os.Fd>>, admin: s
             }
         }
         for conn in expired { http.SseHub.unsubscribe_all(conn) }
+        let lines = admin.with { mut runtime =>
+            std.mem.take(mut runtime.progress)
+        }
+        for line in lines { let _ = titledb_progress_publish(line) }
         let update: Option<str> = admin.with { mut runtime =>
             if !runtime.tasks_changed { return .None }
             runtime.tasks_changed = false

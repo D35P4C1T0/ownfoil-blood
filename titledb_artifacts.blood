@@ -1,0 +1,1664 @@
+namespace ownfoil
+
+// Optional TitleDB artifact parsing (versions, CNMTs, languages, regions),
+// read-only legacy Rust SQLite TitleDB & override import, and title completeness calculation.
+
+/// Known update versions and optional release dates for a title ID.
+@derive(Eq, Show, std.Json)
+priv struct TitleVersionInfo {
+    priv title_id: str
+    priv latest_version: Option<u64> = .None
+    priv versions: Vec<u64> = []
+    priv release_dates: Map<str, str>
+}
+
+/// Known CNMT entry for an app/update/DLC ID.
+@derive(Eq, Show, std.Json)
+priv struct TitleCnmtInfo {
+    priv title_id: str
+    priv title_type: Option<str> = .None
+    priv base_title_id: Option<str> = .None
+    priv version: Option<u64> = .None
+    priv required_system_version: Option<u64> = .None
+}
+
+/// Parsed optional TitleDB artifact bundle.
+priv struct TitleDbArtifacts {
+    priv versions: Map<str, TitleVersionInfo>
+    priv cnmts: Map<str, Vec<TitleCnmtInfo>>
+    priv languages: Map<str, Vec<str>>
+    priv regions: Map<str, Vec<str>>
+}
+
+/// Per-title completeness status matching upstream `titles.(have_base, up_to_date, complete)`.
+@derive(Eq, Show, std.Json)
+priv struct TitleCompleteness {
+    priv title_id: str
+    @std.Json(rename: "haveBase")
+    priv have_base: bool
+    @std.Json(rename: "upToDate")
+    priv up_to_date: bool
+    priv complete: bool
+    @std.Json(rename: "ownedUpdateVersion")
+    priv owned_update_version: Option<u64> = .None
+    @std.Json(rename: "latestUpdateVersion")
+    priv latest_update_version: Option<u64> = .None
+    @std.Json(rename: "ownedDlcs")
+    priv owned_dlcs: u64 = 0
+    @std.Json(rename: "totalDlcs")
+    priv total_dlcs: u64 = 0
+    @std.Json(rename: "missingDlcs")
+    priv missing_dlcs: Vec<str> = []
+}
+
+/// Aggregate library completeness statistics matching upstream `GraphData::title_stats`.
+@derive(Copy, Eq, Show, std.Json)
+priv struct TitleCompletenessSummary {
+    priv total: u64
+    priv owned: u64
+    priv complete: u64
+    @std.Json(rename: "upToDate")
+    priv up_to_date: u64
+}
+
+priv fn titledb_parse_u64_value(raw: str) -> Option<u64> {
+    let s = raw.trim()
+    if s.is_empty() {
+        return .None
+    }
+    if s.starts_with("0x") || s.starts_with("0X") {
+        let hex: view str = s[2..s.len()]
+        if hex.is_empty() {
+            return .None
+        }
+        return try {
+            Option.Some(std.num.parse_u64_radix(hex, 16)?)
+        } catch {
+            std.Malformed { .. } | std.Overflow { .. } => .None
+        }
+    }
+    try {
+        Option.Some(std.num.parse_u64(s)?)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None
+    }
+}
+
+priv fn titledb_value_u64(val: std.json.Value) -> Option<u64> {
+    if val.as_u64() is .Some(n) {
+        return Option.Some(n)
+    }
+    if val.as_str() is .Some(s) {
+        return titledb_parse_u64_value(s)
+    }
+    .None
+}
+
+priv fn titledb_value_id(val: std.json.Value) -> Option<str> {
+    if !val.is_object() {
+        return .None
+    }
+    for key in ["id", "titleId", "title_id", "appId", "app_id"] {
+        if val.get_view(key) is .Some(v) {
+            if v.as_str() is .Some(s) {
+                if titledb_normalize_id(s) is .Some(norm) {
+                    return Option.Some(norm)
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn titledb_string_field(val: std.json.Value, keys: [str]) -> Option<str> {
+    for key in keys {
+        if val.get_view(key) is .Some(v) {
+            if v.as_str() is .Some(s) {
+                return Option.Some(s)
+            }
+        }
+    }
+    .None
+}
+
+priv fn titledb_u64_field(val: std.json.Value, keys: [str]) -> Option<u64> {
+    for key in keys {
+        if val.get_view(key) is .Some(v) {
+            if titledb_value_u64(v.to_owned()) is .Some(n) {
+                return Option.Some(n)
+            }
+        }
+    }
+    .None
+}
+
+priv fn titledb_sort_dedup_u64(mut xs: Vec<u64>) -> Vec<u64> {
+    xs.sort_by { a, b => std.Ord.cmp(a, b) }
+    let out: Vec<u64> = Vec.with_capacity(xs.len())
+    let has_last = false
+    let last: u64 = 0
+    for x in xs {
+        if !has_last || x != last {
+            out.push(x)
+            last = x
+            has_last = true
+        }
+    }
+    move out
+}
+
+priv fn titledb_sort_dedup_str(mut xs: Vec<str>) -> Vec<str> {
+    xs.sort_by { a, b => std.Ord.cmp(a, b) }
+    let out: Vec<str> = Vec.with_capacity(xs.len())
+    let has_last = false
+    let last = ""
+    for x in xs {
+        if !has_last || x != last {
+            out.push(x.clone())
+            last = x.clone()
+            has_last = true
+        }
+    }
+    move out
+}
+
+priv fn titledb_version_info_from(title_id: str, move raw_versions: Vec<u64>, move release_dates: Map<str, str>) -> TitleVersionInfo {
+    let versions = titledb_sort_dedup_u64(mut raw_versions)
+    let latest_version: Option<u64> = if versions.is_empty() {
+        .None
+    } else {
+        Option.Some(versions[versions.len() - 1])
+    }
+    TitleVersionInfo {
+        title_id: title_id.clone()
+        latest_version
+        versions
+        release_dates
+    }
+}
+
+priv fn titledb_merge_version_info(mut existing: TitleVersionInfo, other: TitleVersionInfo) {
+    for k in other.release_dates.keys() {
+        if other.release_dates.get_cloned_str(k) is .Some(v) {
+            existing.release_dates.insert(k.clone(), move v)
+        }
+    }
+    let combined = existing.versions.clone()
+    for v in other.versions {
+        combined.push(v)
+    }
+    existing.versions = titledb_sort_dedup_u64(mut combined)
+    let latest = existing.latest_version
+    if other.latest_version is .Some(v) {
+        latest = match latest {
+            .Some(cur) => Option.Some(std.num.max(cur, v))
+            .None => Option.Some(v)
+        }
+    }
+    if !existing.versions.is_empty() {
+        let max_v = existing.versions[existing.versions.len() - 1]
+        latest = match latest {
+            .Some(cur) => Option.Some(std.num.max(cur, max_v))
+            .None => Option.Some(max_v)
+        }
+    }
+    existing.latest_version = latest
+}
+
+priv fn titledb_parse_version_value(title_id: str, val: std.json.Value) -> TitleVersionInfo {
+    let versions: Vec<u64> = []
+    let release_dates: Map<str, str> = Map.new()
+
+    match val {
+        .Number { .. } | .Str { .. } => {
+            if titledb_value_u64(val) is .Some(n) {
+                versions.push(n)
+            }
+        }
+        .List { items } => {
+            for i in 0..items.len() {
+                if titledb_value_u64(items[i]) is .Some(n) {
+                    versions.push(n)
+                }
+            }
+        }
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let k = keys[i]
+                let v = values[i]
+                if titledb_parse_u64_value(k) is .Some(ver_num) {
+                    versions.push(ver_num)
+                    let date_opt: Option<str> = if v.as_str() is .Some(s) {
+                        Option.Some(s)
+                    } else if v.get_view("releaseDate") is .Some(rd) {
+                        rd.as_str()
+                    } else {
+                        .None
+                    }
+                    if date_opt is .Some(date_str) {
+                        release_dates.insert("${ver_num}", move date_str)
+                    }
+                }
+            }
+            for key in ["version", "latest", "latest_version", "latestVersion"] {
+                if val.get_view(key) is .Some(v) {
+                    if titledb_value_u64(v.to_owned()) is .Some(n) {
+                        versions.push(n)
+                    }
+                }
+            }
+            for key in ["versions", "versionList"] {
+                if val.get_view(key) is .Some(v) {
+                    match v.to_owned() {
+                        .List { items } => {
+                            for j in 0..items.len() {
+                                if titledb_value_u64(items[j]) is .Some(n) {
+                                    versions.push(n)
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+
+    titledb_version_info_from(title_id, move versions, move release_dates)
+}
+
+/// Bounded parser for upstream `versions.json`.
+priv fn titledb_parse_versions_json(raw: str) -> Map<str, TitleVersionInfo> fails { std.sys.IoError } {
+    if raw.len() > TITLEDB_MAX_ARTIFACT_BYTES {
+        fail std.sys.io(.Invalid, "versions.json")
+    }
+    let bytes = std.bytes.of_str(raw)
+    let cursor = std.json.Cursor.new(bytes.view_of())
+    let kind = try {
+        cursor.kind()?
+    } catch {
+        std.json.Bad { .. } => fail std.sys.io(.Invalid, "versions.json")
+    }
+    let out: Map<str, TitleVersionInfo> = Map.new()
+    let count: u64 = 0
+
+    match kind {
+        .Object => {
+            loop {
+                let next = try {
+                    cursor.next_field()?
+                } catch {
+                    std.json.Bad { .. } => fail std.sys.io(.Invalid, "versions.json")
+                }
+                let .Some(field) = next else { break }
+                count += 1
+                if count > TITLEDB_MAX_ENTRIES {
+                    fail std.sys.io(.Invalid, "versions.json")
+                }
+                let key = try {
+                    field.key_str()?
+                } catch {
+                    std.json.Bad { .. } => fail std.sys.io(.Invalid, "versions.json")
+                }
+                let entry_raw = try {
+                    field.value.raw()?
+                } catch {
+                    std.json.Bad { .. } => fail std.sys.io(.Invalid, "versions.json")
+                }
+                if entry_raw.len() > TITLEDB_MAX_RECORD_BYTES {
+                    fail std.sys.io(.Invalid, "versions.json")
+                }
+                let val = try {
+                    std.json.Value.parse_bytes(entry_raw)?
+                } catch {
+                    std.json.Bad { .. } => fail std.sys.io(.Invalid, "versions.json")
+                }
+                let id_opt = match titledb_normalize_id(key) {
+                    .Some(norm) => Option.Some(norm)
+                    .None => titledb_value_id(val)
+                }
+                let .Some(id) = id_opt else { continue }
+                let info = titledb_parse_version_value(id, val)
+                out.insert(move id, move info)
+            }
+            titledb_cursor_check_eof(cursor, "versions.json")?
+        }
+        .Array => {
+            loop {
+                let next = try {
+                    cursor.next_elem()?
+                } catch {
+                    std.json.Bad { .. } => fail std.sys.io(.Invalid, "versions.json")
+                }
+                let .Some(elem) = next else { break }
+                count += 1
+                if count > TITLEDB_MAX_ENTRIES {
+                    fail std.sys.io(.Invalid, "versions.json")
+                }
+                let entry_raw = try {
+                    elem.raw()?
+                } catch {
+                    std.json.Bad { .. } => fail std.sys.io(.Invalid, "versions.json")
+                }
+                if entry_raw.len() > TITLEDB_MAX_RECORD_BYTES {
+                    fail std.sys.io(.Invalid, "versions.json")
+                }
+                let val = try {
+                    std.json.Value.parse_bytes(entry_raw)?
+                } catch {
+                    std.json.Bad { .. } => fail std.sys.io(.Invalid, "versions.json")
+                }
+                let .Some(id) = titledb_value_id(val) else { continue }
+                let info = titledb_parse_version_value(id, val)
+                out.insert(move id, move info)
+            }
+            titledb_cursor_check_eof(cursor, "versions.json")?
+        }
+        _ => fail std.sys.io(.Invalid, "versions.json")
+    }
+    move out
+}
+
+priv fn titledb_is_version_txt_sep(b: u8) -> bool {
+    b == 32 || b == 9 || b == 10 || b == 13 || b == 44 || b == 58 || b == 61 || b == 124
+}
+
+priv fn titledb_split_version_txt_fields(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = line.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && titledb_is_version_txt_sep(line.byte(i)) {
+            i += 1
+        }
+        let start = i
+        while i < n && !titledb_is_version_txt_sep(line.byte(i)) {
+            i += 1
+        }
+        if i > start {
+            let token: view str = line[start..i]
+            out.push(token.to_owned())
+        }
+    }
+    move out
+}
+
+/// Bounded parser for upstream `versions.txt` (lines with title ID and version tokens).
+priv fn titledb_parse_versions_txt(raw: str) -> Map<str, TitleVersionInfo> {
+    let out: Map<str, TitleVersionInfo> = Map.new()
+    if raw.len() > TITLEDB_MAX_ARTIFACT_BYTES {
+        return move out
+    }
+    let lines = raw.lines()
+    for raw_line in lines {
+        let line = raw_line.trim()
+        if line.is_empty() || line.starts_with("#") {
+            continue
+        }
+        let fields = titledb_split_version_txt_fields(line)
+        let id_opt: Option<str> = .None
+        for f in fields {
+            if titledb_normalize_id(f) is .Some(norm) {
+                id_opt = Option.Some(norm)
+                break
+            }
+        }
+        let .Some(id) = id_opt else { continue }
+        let vers: Vec<u64> = []
+        for f in fields {
+            if titledb_normalize_id(f).is_some() {
+                continue
+            }
+            if titledb_parse_u64_value(f) is .Some(v) {
+                vers.push(v)
+            }
+        }
+        if vers.is_empty() {
+            continue
+        }
+        let info = titledb_version_info_from(id, move vers, Map.new())
+        if out.get_cloned_str(id) is .Some(existing) {
+            titledb_merge_version_info(mut existing, info)
+            out.insert(move id, move existing)
+        } else {
+            out.insert(move id, move info)
+        }
+    }
+    move out
+}
+
+priv fn titledb_cnmt_info_from_obj(title_id: str, version_from_key: Option<u64>, obj: std.json.Value) -> TitleCnmtInfo {
+    let title_type: Option<str> = match obj.get_view("titleType") {
+        .Some(v) => {
+            if titledb_value_u64(v.to_owned()) is .Some(kind) {
+                let mapped = match kind {
+                    128 => "BASE"
+                    129 => "UPDATE"
+                    130 => "DLC"
+                    _ => "${kind}"
+                }
+                Option.Some(mapped)
+            } else {
+                titledb_string_field(obj, ["type", "titleType", "title_type", "contentType"])
+            }
+        }
+        .None => titledb_string_field(obj, ["type", "titleType", "title_type", "contentType"])
+    }
+
+    let base_raw = titledb_string_field(
+        obj,
+        ["otherApplicationId", "baseId", "base_id", "baseTitleId", "base_title_id", "applicationId", "application_id"],
+    )
+    let base_title_id: Option<str> = match base_raw {
+        .Some(raw) => titledb_normalize_id(raw)
+        .None => .None
+    }
+
+    let version: Option<u64> = match version_from_key {
+        .Some(v) => Option.Some(v)
+        .None => titledb_u64_field(obj, ["version", "titleVersion", "title_version"])
+    }
+
+    let required_system_version = titledb_u64_field(
+        obj,
+        ["requiredSystemVersion", "required_system_version", "requiredDownloadSystemVersion"],
+    )
+
+    TitleCnmtInfo {
+        title_id: title_id.clone()
+        title_type
+        base_title_id
+        version
+        required_system_version
+    }
+}
+
+priv fn titledb_cnmt_is_direct(obj: std.json.Value) -> bool {
+    match obj {
+        .Object { keys, .. } => {
+            for i in 0..keys.len() {
+                match keys[i] {
+                    "type" | "titleType" | "title_type" | "contentType" => return true
+                    _ => {}
+                }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+priv fn titledb_parse_cnmt_entry(title_id: str, obj: std.json.Value) -> Vec<TitleCnmtInfo> {
+    let entries: Vec<TitleCnmtInfo> = []
+    if !obj.is_object() {
+        return move entries
+    }
+    if titledb_cnmt_is_direct(obj) {
+        entries.push(titledb_cnmt_info_from_obj(title_id, .None, obj))
+    } else {
+        match obj {
+            .Object { keys, values } => {
+                for i in 0..keys.len() {
+                    if values[i].is_object() {
+                        entries.push(titledb_cnmt_info_from_obj(
+                            title_id,
+                            titledb_parse_u64_value(keys[i]),
+                            values[i],
+                        ))
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    entries.sort_by { a, b => std.Ord.cmp(a.version ?? 0u64, b.version ?? 0u64) }
+    move entries
+}
+
+/// Bounded parser for upstream `cnmts.json` (both direct and nested version-keyed layouts).
+priv fn titledb_parse_cnmts_json(raw: str) -> Map<str, Vec<TitleCnmtInfo>> fails { std.sys.IoError } {
+    if raw.len() > TITLEDB_MAX_ARTIFACT_BYTES {
+        fail std.sys.io(.Invalid, "cnmts.json")
+    }
+    let bytes = std.bytes.of_str(raw)
+    let cursor = std.json.Cursor.new(bytes.view_of())
+    let kind = try {
+        cursor.kind()?
+    } catch {
+        std.json.Bad { .. } => fail std.sys.io(.Invalid, "cnmts.json")
+    }
+    let out: Map<str, Vec<TitleCnmtInfo>> = Map.new()
+    let count: u64 = 0
+
+    match kind {
+        .Object => {
+            loop {
+                let next = try {
+                    cursor.next_field()?
+                } catch {
+                    std.json.Bad { .. } => fail std.sys.io(.Invalid, "cnmts.json")
+                }
+                let .Some(field) = next else { break }
+                count += 1
+                if count > TITLEDB_MAX_ENTRIES {
+                    fail std.sys.io(.Invalid, "cnmts.json")
+                }
+                let key = try {
+                    field.key_str()?
+                } catch {
+                    std.json.Bad { .. } => fail std.sys.io(.Invalid, "cnmts.json")
+                }
+                let entry_raw = try {
+                    field.value.raw()?
+                } catch {
+                    std.json.Bad { .. } => fail std.sys.io(.Invalid, "cnmts.json")
+                }
+                if entry_raw.len() > TITLEDB_MAX_RECORD_BYTES {
+                    fail std.sys.io(.Invalid, "cnmts.json")
+                }
+                let val = try {
+                    std.json.Value.parse_bytes(entry_raw)?
+                } catch {
+                    std.json.Bad { .. } => fail std.sys.io(.Invalid, "cnmts.json")
+                }
+                let id_opt = match titledb_normalize_id(key) {
+                    .Some(norm) => Option.Some(norm)
+                    .None => titledb_value_id(val)
+                }
+                let .Some(id) = id_opt else { continue }
+                let entries = titledb_parse_cnmt_entry(id, val)
+                if !entries.is_empty() {
+                    out.insert(move id, move entries)
+                }
+            }
+            titledb_cursor_check_eof(cursor, "cnmts.json")?
+        }
+        .Array => {
+            loop {
+                let next = try {
+                    cursor.next_elem()?
+                } catch {
+                    std.json.Bad { .. } => fail std.sys.io(.Invalid, "cnmts.json")
+                }
+                let .Some(elem) = next else { break }
+                count += 1
+                if count > TITLEDB_MAX_ENTRIES {
+                    fail std.sys.io(.Invalid, "cnmts.json")
+                }
+                let entry_raw = try {
+                    elem.raw()?
+                } catch {
+                    std.json.Bad { .. } => fail std.sys.io(.Invalid, "cnmts.json")
+                }
+                if entry_raw.len() > TITLEDB_MAX_RECORD_BYTES {
+                    fail std.sys.io(.Invalid, "cnmts.json")
+                }
+                let val = try {
+                    std.json.Value.parse_bytes(entry_raw)?
+                } catch {
+                    std.json.Bad { .. } => fail std.sys.io(.Invalid, "cnmts.json")
+                }
+                let .Some(id) = titledb_value_id(val) else { continue }
+                let entries = titledb_parse_cnmt_entry(id, val)
+                if !entries.is_empty() {
+                    out.insert(move id, move entries)
+                }
+            }
+            titledb_cursor_check_eof(cursor, "cnmts.json")?
+        }
+        _ => fail std.sys.io(.Invalid, "cnmts.json")
+    }
+    move out
+}
+
+priv fn titledb_extract_language_values(val: std.json.Value) -> Vec<str> {
+    let raw: Vec<str> = []
+    match val {
+        .List { items } => {
+            for i in 0..items.len() {
+                if items[i].as_str() is .Some(s) {
+                    raw.push(move s)
+                }
+            }
+        }
+        .Str { value } => {
+            raw.push(value.clone())
+        }
+        .Object { .. } => {
+            for k in ["languages", "language", "langs"] {
+                if val.get_view(k) is .Some(nested) {
+                    return titledb_extract_language_values(nested.to_owned())
+                }
+            }
+        }
+        _ => {}
+    }
+    titledb_sort_dedup_str(mut raw)
+}
+
+/// Bounded parser for upstream `languages.json` (title ID -> languages).
+priv fn titledb_parse_languages_json(raw: str) -> Map<str, Vec<str>> fails { std.sys.IoError } {
+    if raw.len() > TITLEDB_MAX_ARTIFACT_BYTES {
+        fail std.sys.io(.Invalid, "languages.json")
+    }
+    let bytes = std.bytes.of_str(raw)
+    let cursor = std.json.Cursor.new(bytes.view_of())
+    let kind = try {
+        cursor.kind()?
+    } catch {
+        std.json.Bad { .. } => fail std.sys.io(.Invalid, "languages.json")
+    }
+    let out: Map<str, Vec<str>> = Map.new()
+    let count: u64 = 0
+
+    match kind {
+        .Object => {
+            loop {
+                let next = try {
+                    cursor.next_field()?
+                } catch {
+                    std.json.Bad { .. } => fail std.sys.io(.Invalid, "languages.json")
+                }
+                let .Some(field) = next else { break }
+                count += 1
+                if count > TITLEDB_MAX_ENTRIES {
+                    fail std.sys.io(.Invalid, "languages.json")
+                }
+                let key = try {
+                    field.key_str()?
+                } catch {
+                    std.json.Bad { .. } => fail std.sys.io(.Invalid, "languages.json")
+                }
+                let entry_raw = try {
+                    field.value.raw()?
+                } catch {
+                    std.json.Bad { .. } => fail std.sys.io(.Invalid, "languages.json")
+                }
+                if entry_raw.len() > TITLEDB_MAX_RECORD_BYTES {
+                    fail std.sys.io(.Invalid, "languages.json")
+                }
+                let val = try {
+                    std.json.Value.parse_bytes(entry_raw)?
+                } catch {
+                    std.json.Bad { .. } => fail std.sys.io(.Invalid, "languages.json")
+                }
+                let id_opt = match titledb_normalize_id(key) {
+                    .Some(norm) => Option.Some(norm)
+                    .None => titledb_value_id(val)
+                }
+                let .Some(id) = id_opt else { continue }
+                let langs = titledb_extract_language_values(val)
+                if !langs.is_empty() {
+                    out.insert(move id, move langs)
+                }
+            }
+            titledb_cursor_check_eof(cursor, "languages.json")?
+        }
+        .Array => {
+            loop {
+                let next = try {
+                    cursor.next_elem()?
+                } catch {
+                    std.json.Bad { .. } => fail std.sys.io(.Invalid, "languages.json")
+                }
+                let .Some(elem) = next else { break }
+                count += 1
+                if count > TITLEDB_MAX_ENTRIES {
+                    fail std.sys.io(.Invalid, "languages.json")
+                }
+                let entry_raw = try {
+                    elem.raw()?
+                } catch {
+                    std.json.Bad { .. } => fail std.sys.io(.Invalid, "languages.json")
+                }
+                if entry_raw.len() > TITLEDB_MAX_RECORD_BYTES {
+                    fail std.sys.io(.Invalid, "languages.json")
+                }
+                let val = try {
+                    std.json.Value.parse_bytes(entry_raw)?
+                } catch {
+                    std.json.Bad { .. } => fail std.sys.io(.Invalid, "languages.json")
+                }
+                let .Some(id) = titledb_value_id(val) else { continue }
+                let langs = titledb_extract_language_values(val)
+                if !langs.is_empty() {
+                    out.insert(move id, move langs)
+                }
+            }
+            titledb_cursor_check_eof(cursor, "languages.json")?
+        }
+        _ => fail std.sys.io(.Invalid, "languages.json")
+    }
+    move out
+}
+
+/// Bounded parser for region -> languages mappings inside `languages.json`.
+priv fn titledb_parse_regions_json(raw: str) -> Map<str, Vec<str>> fails { std.sys.IoError } {
+    if raw.len() > TITLEDB_MAX_ARTIFACT_BYTES {
+        fail std.sys.io(.Invalid, "languages.json")
+    }
+    let bytes = std.bytes.of_str(raw)
+    let cursor = std.json.Cursor.new(bytes.view_of())
+    let kind = try {
+        cursor.kind()?
+    } catch {
+        std.json.Bad { .. } => fail std.sys.io(.Invalid, "languages.json")
+    }
+    let out: Map<str, Vec<str>> = Map.new()
+    if !(kind is .Object) {
+        return move out
+    }
+    let count: u64 = 0
+    loop {
+        let next = try {
+            cursor.next_field()?
+        } catch {
+            std.json.Bad { .. } => fail std.sys.io(.Invalid, "languages.json")
+        }
+        let .Some(field) = next else { break }
+        count += 1
+        if count > TITLEDB_MAX_ENTRIES {
+            fail std.sys.io(.Invalid, "languages.json")
+        }
+        let key = try {
+            field.key_str()?
+        } catch {
+            std.json.Bad { .. } => fail std.sys.io(.Invalid, "languages.json")
+        }
+        if key.is_empty() || key.len() > 4 {
+            continue
+        }
+        let entry_raw = try {
+            field.value.raw()?
+        } catch {
+            std.json.Bad { .. } => fail std.sys.io(.Invalid, "languages.json")
+        }
+        let val = try {
+            std.json.Value.parse_bytes(entry_raw)?
+        } catch {
+            std.json.Bad { .. } => fail std.sys.io(.Invalid, "languages.json")
+        }
+        let langs = titledb_extract_language_values(val)
+        if !langs.is_empty() {
+            out.insert(std.text.ascii_upper_str(key), move langs)
+        }
+    }
+    titledb_cursor_check_eof(cursor, "languages.json")?
+    move out
+}
+
+/// Parse optional artifact buffers together (`versions.json`, `versions.txt`, `cnmts.json`, `languages.json`).
+priv fn titledb_parse_artifact_buffers(
+    versions_json: Option<str>,
+    versions_txt: Option<str>,
+    cnmts_json: Option<str>,
+    languages_json: Option<str>,
+) -> TitleDbArtifacts fails { std.sys.IoError } {
+    let versions: Map<str, TitleVersionInfo> = Map.new()
+    if versions_json is .Some(raw) {
+        versions = titledb_parse_versions_json(raw)?
+    }
+    if versions_txt is .Some(raw) {
+        let extra = titledb_parse_versions_txt(raw)
+        for id in extra.keys() {
+            if extra.get_cloned_str(id) is .Some(info) {
+                if versions.get_cloned_str(id) is .Some(existing) {
+                    titledb_merge_version_info(mut existing, info)
+                    versions.insert(id.clone(), move existing)
+                } else {
+                    versions.insert(id.clone(), move info)
+                }
+            }
+        }
+    }
+    let cnmts: Map<str, Vec<TitleCnmtInfo>> = match cnmts_json {
+        .Some(raw) => titledb_parse_cnmts_json(raw)?
+        .None => Map.new()
+    }
+    let languages: Map<str, Vec<str>> = match languages_json {
+        .Some(raw) => titledb_parse_languages_json(raw)?
+        .None => Map.new()
+    }
+    let regions: Map<str, Vec<str>> = match languages_json {
+        .Some(raw) => titledb_parse_regions_json(raw)?
+        .None => Map.new()
+    }
+    TitleDbArtifacts {
+        versions
+        cnmts
+        languages
+        regions
+    }
+}
+
+priv fn titledb_find_artifact_file(data_dir: str, name: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let in_subdir = std.path.join(std.path.join(data_dir, "titledb"), name)
+    if std.sys.Fs.exists(in_subdir)? {
+        return Option.Some(in_subdir)
+    }
+    let in_root = std.path.join(data_dir, name)
+    if std.sys.Fs.exists(in_root)? {
+        return Option.Some(in_root)
+    }
+    .None
+}
+
+/// Load optional artifact files (`versions.json`, `versions.txt`, `cnmts.json`, `languages.json`)
+/// from `<data_dir>/titledb/` or `<data_dir>/` if present.
+priv fn titledb_load_artifact_files(
+    data_dir: str,
+    mut versions: Map<str, TitleVersionInfo>,
+    mut cnmts: Map<str, Vec<TitleCnmtInfo>>,
+    mut languages: Map<str, Vec<str>>,
+    mut regions: Map<str, Vec<str>>,
+) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let v_json: Option<str> = match titledb_find_artifact_file(data_dir, "versions.json")? {
+        .Some(p) => Option.Some(titledb_read_bounded_text(p, TITLEDB_MAX_ARTIFACT_BYTES)?)
+        .None => .None
+    }
+    let v_txt: Option<str> = match titledb_find_artifact_file(data_dir, "versions.txt")? {
+        .Some(p) => Option.Some(titledb_read_bounded_text(p, TITLEDB_MAX_ARTIFACT_BYTES)?)
+        .None => .None
+    }
+    let c_json: Option<str> = match titledb_find_artifact_file(data_dir, "cnmts.json")? {
+        .Some(p) => Option.Some(titledb_read_bounded_text(p, TITLEDB_MAX_ARTIFACT_BYTES)?)
+        .None => .None
+    }
+    let l_json: Option<str> = match titledb_find_artifact_file(data_dir, "languages.json")? {
+        .Some(p) => Option.Some(titledb_read_bounded_text(p, TITLEDB_MAX_ARTIFACT_BYTES)?)
+        .None => .None
+    }
+    if v_json.is_none() && v_txt.is_none() && c_json.is_none() && l_json.is_none() {
+        return false
+    }
+    let parsed = titledb_parse_artifact_buffers(v_json, v_txt, c_json, l_json)?
+    let loaded = false
+    for id in parsed.versions.keys() {
+        if parsed.versions.get_cloned_str(id) is .Some(info) {
+            if versions.get_cloned_str(id) is .Some(existing) {
+                titledb_merge_version_info(mut existing, info)
+                versions.insert(id.clone(), move existing)
+            } else {
+                versions.insert(id.clone(), move info)
+            }
+            loaded = true
+        }
+    }
+    for id in parsed.cnmts.keys() {
+        if parsed.cnmts.get_cloned_str(id) is .Some(items) {
+            cnmts.insert(id.clone(), move items)
+            loaded = true
+        }
+    }
+    for id in parsed.languages.keys() {
+        if parsed.languages.get_cloned_str(id) is .Some(langs) {
+            languages.insert(id.clone(), move langs)
+            loaded = true
+        }
+    }
+    for reg in parsed.regions.keys() {
+        if parsed.regions.get_cloned_str(reg) is .Some(langs) {
+            regions.insert(reg.clone(), move langs)
+            loaded = true
+        }
+    }
+    loaded
+}
+
+// ============================================================================
+// Artifact Lookups
+// ============================================================================
+
+priv fn titledb_cnmt_has_type(info: TitleCnmtInfo, needle: str) -> bool {
+    let .Some(t) = info.title_type else {
+        return false
+    }
+    std.text.ascii_lower_str(t).contains(needle)
+}
+
+priv fn titledb_update_id_for_base(base_title_id: str) -> Option<str> {
+    let .Some(norm) = titledb_normalize_id(base_title_id) else {
+        return .None
+    }
+    let prefix: view str = norm[0..13]
+    let out = prefix.to_owned()
+    out.push("800")
+    Option.Some(out)
+}
+
+priv fn titledb_cnmt_is_update_for(info: TitleCnmtInfo, base_title_id: str) -> bool {
+    if info.base_title_id is .Some(b) {
+        if b == base_title_id && (titledb_cnmt_has_type(info, "update") || titledb_cnmt_has_type(info, "patch")) {
+            return true
+        }
+    }
+    if titledb_update_id_for_base(base_title_id) is .Some(upd_id) {
+        return info.title_id == upd_id
+    }
+    false
+}
+
+priv fn titledb_cnmt_is_dlc_for(info: TitleCnmtInfo, base_title_id: str) -> bool {
+    let .Some(b) = info.base_title_id else {
+        return false
+    }
+    b == base_title_id && (titledb_cnmt_has_type(info, "add") || titledb_cnmt_has_type(info, "dlc"))
+}
+
+/// Return known update versions for a title ID.
+priv fn titledb_versions(db: TitleDb, title_id: str) -> Option<TitleVersionInfo> {
+    let .Some(norm) = titledb_normalize_id(title_id) else {
+        return .None
+    }
+    db.versions.get_cloned_str(norm)
+}
+
+/// Return the latest known update version for a title ID.
+priv fn titledb_latest_version(db: TitleDb, title_id: str) -> Option<u64> {
+    let .Some(info) = titledb_versions(db, title_id) else {
+        return .None
+    }
+    info.latest_version
+}
+
+/// Return the highest-version CNMT entry for an app/title/update/DLC ID.
+priv fn titledb_cnmt(db: TitleDb, app_id: str) -> Option<TitleCnmtInfo> {
+    let .Some(norm) = titledb_normalize_id(app_id) else {
+        return .None
+    }
+    let .Some(items) = db.cnmts.get_cloned_str(norm) else {
+        return .None
+    }
+    if items.is_empty() {
+        return .None
+    }
+    let best = items[0].clone()
+    let best_ver = best.version ?? 0u64
+    for i in 1..items.len() {
+        let ver = items[i].version ?? 0u64
+        if ver >= best_ver {
+            best = items[i].clone()
+            best_ver = ver
+        }
+    }
+    Option.Some(best)
+}
+
+/// Return all known update CNMT entries for a base title ID, sorted by `(title_id, version)`.
+priv fn titledb_updates_for_title(db: TitleDb, base_title_id: str) -> Vec<TitleCnmtInfo> {
+    let .Some(norm) = titledb_normalize_id(base_title_id) else {
+        return []
+    }
+    let out: Vec<TitleCnmtInfo> = []
+    for app_id in db.cnmts.keys() {
+        if db.cnmts.get_cloned_str(app_id) is .Some(items) {
+            for item in items {
+                if titledb_cnmt_is_update_for(item, norm) {
+                    out.push(item.clone())
+                }
+            }
+        }
+    }
+    out.sort_by { a, b =>
+        let c = std.Ord.cmp(a.title_id, b.title_id)
+        if !(c is .Equal) { c } else { std.Ord.cmp(a.version ?? 0u64, b.version ?? 0u64) }
+    }
+    move out
+}
+
+/// Return all known DLC CNMT entries for a base title ID, sorted by `(title_id, version)`.
+priv fn titledb_dlc_for_title(db: TitleDb, base_title_id: str) -> Vec<TitleCnmtInfo> {
+    let .Some(norm) = titledb_normalize_id(base_title_id) else {
+        return []
+    }
+    let out: Vec<TitleCnmtInfo> = []
+    for app_id in db.cnmts.keys() {
+        if db.cnmts.get_cloned_str(app_id) is .Some(items) {
+            for item in items {
+                if titledb_cnmt_is_dlc_for(item, norm) {
+                    out.push(item.clone())
+                }
+            }
+        }
+    }
+    out.sort_by { a, b =>
+        let c = std.Ord.cmp(a.title_id, b.title_id)
+        if !(c is .Equal) { c } else { std.Ord.cmp(a.version ?? 0u64, b.version ?? 0u64) }
+    }
+    move out
+}
+
+/// Return language metadata for a title ID.
+priv fn titledb_languages(db: TitleDb, title_id: str) -> Option<Vec<str>> {
+    let .Some(norm) = titledb_normalize_id(title_id) else {
+        return .None
+    }
+    db.languages.get_cloned_str(norm)
+}
+
+/// Check if a `(region, language)` pair is known in region metadata.
+priv fn titledb_region_language_available(db: TitleDb, reg: str, language: str) -> Option<bool> {
+    let key = std.text.ascii_upper_str(reg)
+    let .Some(langs) = db.regions.get_cloned_str(key) else {
+        return .None
+    }
+    for l in langs {
+        if l == language {
+            return Option.Some(true)
+        }
+    }
+    Option.Some(false)
+}
+
+// ============================================================================
+// Read-Only Legacy Rust SQLite Import
+// ============================================================================
+
+priv fn titledb_sql_cell_opt_str(rows: bsqlite.RowSet, row: u64, col: u64) -> Option<str> {
+    let .Some(v) = rows.cell(row, col) else { return .None }
+    if v.is_null() {
+        return .None
+    }
+    v.as_str()
+}
+
+priv fn titledb_sql_cell_opt_u64(rows: bsqlite.RowSet, row: u64, col: u64) -> Option<u64> {
+    let .Some(v) = rows.cell(row, col) else { return .None }
+    if v.is_null() {
+        return .None
+    }
+    if v.as_i64() is .Some(n) {
+        if n >= 0 {
+            return Option.Some(n.to_u64())
+        }
+    }
+    if v.as_str() is .Some(s) {
+        return titledb_parse_u64_value(s)
+    }
+    .None
+}
+
+priv fn titledb_sql_tables(mut db: bsqlite.Database) -> Set<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let out: Set<str> = Set.new()
+    let rows = db.query("SELECT name FROM sqlite_master WHERE type='table'")?
+    for i in 0..rows.len() {
+        if titledb_sql_cell_opt_str(rows, i, 0) is .Some(name) {
+            let _ = out.insert(move name)
+        }
+    }
+    move out
+}
+
+priv fn titledb_sql_columns(mut db: bsqlite.Database, table: str) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let out: Vec<str> = []
+    let rows = db.query("PRAGMA table_info(${table})")?
+    for i in 0..rows.len() {
+        if titledb_sql_cell_opt_str(rows, i, 1) is .Some(col) {
+            out.push(move col)
+        }
+    }
+    move out
+}
+
+priv fn titledb_vec_contains_str(xs: Vec<str>, needle: str) -> bool {
+    for x in xs {
+        if x == needle {
+            return true
+        }
+    }
+    false
+}
+
+/// Import `custom_titles` and `extracted_titles` from legacy Rust `<data_dir>/titledb/metadata.sqlite`.
+/// Read-only; never modifies the SQLite file.
+priv fn titledb_import_legacy_sqlite_overrides(
+    path: str,
+    mut custom: Map<str, str>,
+    mut extracted: Map<str, str>,
+) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let db = bsqlite.Database.open(path) ?? fail std.sys.io(.Invalid, path)
+    defer db.close()
+    let tables = titledb_sql_tables(mut db) ?? fail std.sys.io(.Invalid, path)
+    let imported = false
+
+    if tables.contains("extracted_titles") {
+        let rows = db.query("SELECT id, record FROM extracted_titles") ?? fail std.sys.io(.Invalid, path)
+        for i in 0..rows.len() {
+            let .Some(raw_id) = titledb_sql_cell_opt_str(rows, i, 0) else { continue }
+            let .Some(norm_id) = titledb_normalize_id(raw_id) else { continue }
+            let .Some(raw_rec) = titledb_sql_cell_opt_str(rows, i, 1) else { continue }
+            if (try titledb_parse_json_object(raw_rec, path)) is .Ok(parsed) {
+                if (try titledb_normalize_record_json(norm_id, parsed, "extract", false)) is .Ok(norm_rec) {
+                    extracted.insert(move norm_id, move norm_rec)
+                    imported = true
+                }
+            }
+        }
+    }
+
+    if tables.contains("custom_titles") {
+        let rows = db.query("SELECT id, record FROM custom_titles") ?? fail std.sys.io(.Invalid, path)
+        for i in 0..rows.len() {
+            let .Some(raw_id) = titledb_sql_cell_opt_str(rows, i, 0) else { continue }
+            let .Some(norm_id) = titledb_normalize_id(raw_id) else { continue }
+            let .Some(raw_rec) = titledb_sql_cell_opt_str(rows, i, 1) else { continue }
+            if (try titledb_parse_json_object(raw_rec, path)) is .Ok(parsed) {
+                if (try titledb_normalize_record_json(norm_id, parsed, "custom", false)) is .Ok(norm_rec) {
+                    custom.insert(move norm_id, move norm_rec)
+                    imported = true
+                }
+            }
+        }
+    }
+
+    imported
+}
+
+/// Import `title_overrides` and `extracted_title_overrides` from legacy Rust/upstream `<db_path>` (`ownfoil.db`).
+/// Supports both modern `(title_id, record)` tables and legacy columnar `title_overrides` with `source`.
+/// Read-only; never modifies the SQLite file.
+priv fn titledb_import_legacy_main_overrides(
+    path: str,
+    mut custom: Map<str, str>,
+    mut extracted: Map<str, str>,
+) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let db = bsqlite.Database.open(path) ?? fail std.sys.io(.Invalid, path)
+    defer db.close()
+    let tables = titledb_sql_tables(mut db) ?? fail std.sys.io(.Invalid, path)
+    let imported = false
+
+    if tables.contains("extracted_title_overrides") {
+        let rows = db.query("SELECT title_id, record FROM extracted_title_overrides") ?? fail std.sys.io(.Invalid, path)
+        for i in 0..rows.len() {
+            let .Some(raw_id) = titledb_sql_cell_opt_str(rows, i, 0) else { continue }
+            let .Some(norm_id) = titledb_normalize_id(raw_id) else { continue }
+            let .Some(raw_rec) = titledb_sql_cell_opt_str(rows, i, 1) else { continue }
+            if (try titledb_parse_json_object(raw_rec, path)) is .Ok(parsed) {
+                if (try titledb_normalize_record_json(norm_id, parsed, "extract", false)) is .Ok(norm_rec) {
+                    extracted.insert(move norm_id, move norm_rec)
+                    imported = true
+                }
+            }
+        }
+    }
+
+    if tables.contains("title_overrides") {
+        let cols = titledb_sql_columns(mut db, "title_overrides") ?? fail std.sys.io(.Invalid, path)
+        if titledb_vec_contains_str(cols, "source") {
+            // Legacy upstream schema with per-field columns and `source` ('extract' vs 'custom').
+            let rows = db.query("SELECT * FROM title_overrides ORDER BY CASE source WHEN 'custom' THEN 1 ELSE 0 END") ?? fail std.sys.io(.Invalid, path)
+            for r in 0..rows.len() {
+                let id_opt: Option<str> = .None
+                let source = "custom"
+                let fields: Map<str, std.json.Value> = Map.new()
+                for c in 0..cols.len() {
+                    let col = cols[c]
+                    let .Some(cell) = rows.cell(r, c) else { continue }
+                    if cell.is_null() {
+                        continue
+                    }
+                    if col == "id" || col == "title_id" {
+                        if cell.as_str() is .Some(s) {
+                            id_opt = titledb_normalize_id(s)
+                        }
+                        continue
+                    }
+                    if col == "source" {
+                        if cell.as_str() is .Some(s) {
+                            source = move s
+                        }
+                        continue
+                    }
+                    let key = titledb_camel_key(col)
+                    let val_opt: Option<std.json.Value> = if cell.as_str() is .Some(text) {
+                        Option.Some(titledb_normalize_field_value(key, std.json.Value.Str { value: text }, false))
+                    } else if cell.as_i64() is .Some(n) {
+                        Option.Some(std.json.Value.from_i64(n))
+                    } else if cell.as_f64() is .Some(f) {
+                        Option.Some(std.json.Value.from_f64(f))
+                    } else {
+                        .None
+                    }
+                    if val_opt is .Some(v) {
+                        if !titledb_value_is_empty(v) {
+                            fields.insert(move key, move v)
+                        }
+                    }
+                }
+                let .Some(norm_id) = id_opt else { continue }
+                fields.insert("titleId", std.json.Value.Str { value: norm_id.clone() })
+                if source == "extract" {
+                    fields.insert("source", std.json.Value.Str { value: "extract" })
+                    extracted.insert(move norm_id, titledb_encode_fields(fields))
+                } else {
+                    fields.insert("source", std.json.Value.Str { value: "custom" })
+                    custom.insert(move norm_id, titledb_encode_fields(fields))
+                }
+                imported = true
+            }
+        } else if titledb_vec_contains_str(cols, "title_id") && titledb_vec_contains_str(cols, "record") {
+            let rows = db.query("SELECT title_id, record FROM title_overrides") ?? fail std.sys.io(.Invalid, path)
+            for i in 0..rows.len() {
+                let .Some(raw_id) = titledb_sql_cell_opt_str(rows, i, 0) else { continue }
+                let .Some(norm_id) = titledb_normalize_id(raw_id) else { continue }
+                let .Some(raw_rec) = titledb_sql_cell_opt_str(rows, i, 1) else { continue }
+                if (try titledb_parse_json_object(raw_rec, path)) is .Ok(parsed) {
+                    if (try titledb_normalize_record_json(norm_id, parsed, "custom", false)) is .Ok(norm_rec) {
+                        custom.insert(move norm_id, move norm_rec)
+                        imported = true
+                    }
+                }
+            }
+        }
+    }
+
+    imported
+}
+
+/// Import base titles and optional artifacts (versions, cnmts, languages, regions) from
+/// legacy Rust `<data_dir>/titledb/metadata.sqlite`.
+/// Respects region/language stored in the `metadata` table when present.
+/// Read-only; never modifies the SQLite file.
+priv fn titledb_import_legacy_sqlite_cache(
+    path: str,
+    want_region: str,
+    want_language: str,
+    mut base_records: Map<str, str>,
+    mut versions: Map<str, TitleVersionInfo>,
+    mut cnmts: Map<str, Vec<TitleCnmtInfo>>,
+    mut languages: Map<str, Vec<str>>,
+    mut regions: Map<str, Vec<str>>,
+) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let db = bsqlite.Database.open(path) ?? fail std.sys.io(.Invalid, path)
+    defer db.close()
+    let tables = titledb_sql_tables(mut db) ?? fail std.sys.io(.Invalid, path)
+
+    // Check region/language scoping from `metadata` table if present.
+    if tables.contains("metadata") {
+        let meta_rows = db.query("SELECT key, value FROM metadata") ?? fail std.sys.io(.Invalid, path)
+        let db_region: Option<str> = .None
+        let db_lang: Option<str> = .None
+        for i in 0..meta_rows.len() {
+            let .Some(k) = titledb_sql_cell_opt_str(meta_rows, i, 0) else { continue }
+            let .Some(v) = titledb_sql_cell_opt_str(meta_rows, i, 1) else { continue }
+            if k == "region" { db_region = Option.Some(v.clone()) }
+            if k == "language" { db_lang = Option.Some(v) }
+        }
+        if db_region is .Some(r) {
+            if r != want_region {
+                return false
+            }
+        }
+        if db_lang is .Some(l) {
+            if l != want_language {
+                return false
+            }
+        }
+    }
+
+    let imported = false
+
+    // 1. Titles table (supports both legacy schema without `record` and full schema with `record`).
+    if tables.contains("titles") {
+        let cols = titledb_sql_columns(mut db, "titles") ?? fail std.sys.io(.Invalid, path)
+        let has_record = titledb_vec_contains_str(cols, "record")
+        let sql = if has_record {
+            "SELECT id, icon_url, banner_url, name, record FROM titles"
+        } else {
+            "SELECT id, icon_url, banner_url, name FROM titles"
+        }
+        let rows = db.query(sql) ?? fail std.sys.io(.Invalid, path)
+        if rows.len() > TITLEDB_MAX_ENTRIES {
+            fail std.sys.io(.Invalid, path)
+        }
+        for i in 0..rows.len() {
+            let .Some(raw_id) = titledb_sql_cell_opt_str(rows, i, 0) else { continue }
+            let .Some(norm_id) = titledb_normalize_id(raw_id) else { continue }
+            let icon = titledb_sql_cell_opt_str(rows, i, 1)
+            let banner = titledb_sql_cell_opt_str(rows, i, 2)
+            let name = titledb_sql_cell_opt_str(rows, i, 3)
+
+            let fields: Map<str, std.json.Value> = Map.new()
+            if has_record {
+                if titledb_sql_cell_opt_str(rows, i, 4) is .Some(raw_rec) {
+                    if !raw_rec.is_empty() && raw_rec != "{}" {
+                        if (try titledb_parse_json_object(raw_rec, path)) is .Ok(parsed) {
+                            let _ = titledb_apply_object_fields(mut fields, parsed, true, false, false) ?? ()
+                        }
+                    }
+                }
+            }
+            if icon is .Some(v) {
+                if !v.is_empty() {
+                    fields.insert("iconUrl", std.json.Value.Str { value: v })
+                }
+            }
+            if banner is .Some(v) {
+                if !v.is_empty() {
+                    fields.insert("bannerUrl", std.json.Value.Str { value: v })
+                }
+            }
+            if name is .Some(v) {
+                if !v.is_empty() {
+                    fields.insert("name", std.json.Value.Str { value: v })
+                }
+            }
+            fields.insert("titleId", std.json.Value.Str { value: norm_id.clone() })
+            fields.insert("source", std.json.Value.Str { value: "titledb" })
+            base_records.insert(move norm_id, titledb_encode_fields(fields))
+            imported = true
+        }
+    }
+
+    // 2. Versions table.
+    if tables.contains("versions") {
+        let cols = titledb_sql_columns(mut db, "versions") ?? fail std.sys.io(.Invalid, path)
+        let has_dates = titledb_vec_contains_str(cols, "release_dates")
+        let sql = if has_dates {
+            "SELECT title_id, latest_version, versions, release_dates FROM versions"
+        } else {
+            "SELECT title_id, latest_version, versions FROM versions"
+        }
+        let rows = db.query(sql) ?? fail std.sys.io(.Invalid, path)
+        for i in 0..rows.len() {
+            let .Some(raw_id) = titledb_sql_cell_opt_str(rows, i, 0) else { continue }
+            let .Some(norm_id) = titledb_normalize_id(raw_id) else { continue }
+            let latest_opt = titledb_sql_cell_opt_u64(rows, i, 1)
+            let vers_list: Vec<u64> = []
+            if titledb_sql_cell_opt_str(rows, i, 2) is .Some(raw_vers) {
+                if (try std.json.decode<Vec<u64>>(raw_vers)) is .Ok(parsed_vers) {
+                    vers_list = move parsed_vers
+                }
+            }
+            let dates: Map<str, str> = Map.new()
+            if has_dates {
+                if titledb_sql_cell_opt_str(rows, i, 3) is .Some(raw_dates) {
+                    if (try std.json.decode<Map<str, str>>(raw_dates)) is .Ok(parsed_dates) {
+                        dates = move parsed_dates
+                    }
+                }
+            }
+            let info = titledb_version_info_from(norm_id.clone(), move vers_list, move dates)
+            if latest_opt is .Some(lv) {
+                info.latest_version = match info.latest_version {
+                    .Some(cur) => Option.Some(std.num.max(cur, lv))
+                    .None => Option.Some(lv)
+                }
+            }
+            versions.insert(move norm_id, move info)
+            imported = true
+        }
+    }
+
+    // 3. CNMTs table.
+    if tables.contains("cnmts") {
+        let rows = db.query(
+            "SELECT app_id, title_id, title_type, base_title_id, version, required_system_version FROM cnmts",
+        ) ?? fail std.sys.io(.Invalid, path)
+        for i in 0..rows.len() {
+            let .Some(raw_app) = titledb_sql_cell_opt_str(rows, i, 0) else { continue }
+            let .Some(app_id) = titledb_normalize_id(raw_app) else { continue }
+            let tid_raw = titledb_sql_cell_opt_str(rows, i, 1) ?? app_id.clone()
+            let title_id = titledb_normalize_id(tid_raw) ?? app_id.clone()
+            let title_type = titledb_sql_cell_opt_str(rows, i, 2)
+            let base_title_id: Option<str> = match titledb_sql_cell_opt_str(rows, i, 3) {
+                .Some(b) => titledb_normalize_id(b)
+                .None => .None
+            }
+            let version = titledb_sql_cell_opt_u64(rows, i, 4)
+            let req_sys = titledb_sql_cell_opt_u64(rows, i, 5)
+            let item = TitleCnmtInfo {
+                title_id
+                title_type
+                base_title_id
+                version
+                required_system_version: req_sys
+            }
+            cnmts.push_entry(move app_id, move item)
+            imported = true
+        }
+        // Sort each CNMT list deterministically by version.
+        for app_id in cnmts.keys() {
+            if cnmts.get_cloned_str(app_id) is .Some(list) {
+                list.sort_by { a, b => std.Ord.cmp(a.version ?? 0u64, b.version ?? 0u64) }
+                cnmts.insert(app_id.clone(), move list)
+            }
+        }
+    }
+
+    // 4. Languages table.
+    if tables.contains("languages") {
+        let rows = db.query("SELECT title_id, languages FROM languages") ?? fail std.sys.io(.Invalid, path)
+        for i in 0..rows.len() {
+            let .Some(raw_id) = titledb_sql_cell_opt_str(rows, i, 0) else { continue }
+            let .Some(norm_id) = titledb_normalize_id(raw_id) else { continue }
+            let .Some(raw_langs) = titledb_sql_cell_opt_str(rows, i, 1) else { continue }
+            if (try std.json.decode<Vec<str>>(raw_langs)) is .Ok(langs) {
+                let deduped = titledb_sort_dedup_str(mut langs)
+                if !deduped.is_empty() {
+                    languages.insert(move norm_id, move deduped)
+                    imported = true
+                }
+            }
+        }
+    }
+
+    // 5. Regions table.
+    if tables.contains("regions") {
+        let rows = db.query("SELECT region, languages FROM regions") ?? fail std.sys.io(.Invalid, path)
+        for i in 0..rows.len() {
+            let .Some(raw_region) = titledb_sql_cell_opt_str(rows, i, 0) else { continue }
+            let .Some(raw_langs) = titledb_sql_cell_opt_str(rows, i, 1) else { continue }
+            if (try std.json.decode<Vec<str>>(raw_langs)) is .Ok(langs) {
+                let deduped = titledb_sort_dedup_str(mut langs)
+                if !deduped.is_empty() {
+                    regions.insert(std.text.ascii_upper_str(raw_region), move deduped)
+                    imported = true
+                }
+            }
+        }
+    }
+
+    imported
+}
+
+// ============================================================================
+// Completeness & Metadata-Aware Organization Helpers
+// ============================================================================
+
+/// Compute completeness (`haveBase`, `upToDate`, `complete`) for one base title ID
+/// against scanned library files and TitleDB metadata (matching upstream `update_title_flags`).
+priv fn titledb_completeness(db: TitleDb, games: [Game], base_title_id: str) -> TitleCompleteness {
+    let norm_base = titledb_normalize_id(base_title_id) ?? std.text.ascii_upper_str(base_title_id)
+
+    let have_base = false
+    let owned_update_version: Option<u64> = .None
+    let owned_dlc_versions: Map<str, u64> = Map.new()
+
+    for game in games {
+        let .Some(g_base) = game.base_title_id() else { continue }
+        if g_base != norm_base {
+            continue
+        }
+        match game.content_kind() {
+            .Base => {
+                have_base = true
+            }
+            .Update => {
+                let v = game.version ?? 0u64
+                owned_update_version = match owned_update_version {
+                    .Some(cur) => Option.Some(std.num.max(cur, v))
+                    .None => Option.Some(v)
+                }
+            }
+            .Dlc => {
+                if game.title_id is .Some(raw_dlc) {
+                    if titledb_normalize_id(raw_dlc) is .Some(dlc_id) {
+                        let v = game.version ?? 0u64
+                        let best = match owned_dlc_versions.get_cloned_str(dlc_id) {
+                            .Some(cur) => std.num.max(cur, v)
+                            .None => v
+                        }
+                        owned_dlc_versions.insert(move dlc_id, best)
+                    }
+                }
+            }
+            .Unknown => {}
+        }
+    }
+
+    // Known latest update version across TitleDB versions, update CNMTs, and owned updates.
+    let latest_update_version: Option<u64> = owned_update_version
+    if titledb_latest_version(db, norm_base) is .Some(lv) {
+        latest_update_version = match latest_update_version {
+            .Some(cur) => Option.Some(std.num.max(cur, lv))
+            .None => Option.Some(lv)
+        }
+    }
+    let update_cnmts = titledb_updates_for_title(db, norm_base)
+    for item in update_cnmts {
+        let v = item.version ?? 0u64
+        latest_update_version = match latest_update_version {
+            .Some(cur) => Option.Some(std.num.max(cur, v))
+            .None => Option.Some(v)
+        }
+    }
+
+    let up_to_date = match latest_update_version {
+        .None => true
+        .Some(latest) => match owned_update_version {
+            .Some(owned) => owned >= latest
+            .None => false
+        }
+    }
+
+    // Known DLCs: for each distinct DLC app_id, require owning the latest known version
+    // (matches upstream SQL `NOT EXISTS(... newer.app_version > a.app_version)`).
+    let required_dlc_versions: Map<str, u64> = Map.new()
+    let known_dlcs = titledb_dlc_for_title(db, norm_base)
+    for dlc in known_dlcs {
+        let ver = dlc.version ?? 0u64
+        let best = match required_dlc_versions.get_cloned_str(dlc.title_id) {
+            .Some(cur) => std.num.max(cur, ver)
+            .None => ver
+        }
+        required_dlc_versions.insert(dlc.title_id.clone(), best)
+    }
+    // Also include any owned DLC app_ids so counts stay consistent.
+    for owned_id in owned_dlc_versions.keys() {
+        if !required_dlc_versions.contains_str(owned_id) {
+            if owned_dlc_versions.get_cloned_str(owned_id) is .Some(v) {
+                required_dlc_versions.insert(owned_id.clone(), v)
+            }
+        }
+    }
+
+    let dlc_ids = required_dlc_versions.keys()
+    dlc_ids.sort_by { a, b => std.Ord.cmp(a, b) }
+    let missing_dlcs: Vec<str> = []
+    let owned_dlcs: u64 = 0
+    let total_dlcs = dlc_ids.len()
+    for dlc_id in dlc_ids {
+        let req_ver = required_dlc_versions.get_cloned_str(dlc_id) ?? 0u64
+        let is_owned = match owned_dlc_versions.get_cloned_str(dlc_id) {
+            .Some(ov) => ov >= req_ver
+            .None => false
+        }
+        if is_owned {
+            owned_dlcs += 1
+        } else {
+            missing_dlcs.push(dlc_id.clone())
+        }
+    }
+    let complete = missing_dlcs.is_empty()
+
+    TitleCompleteness {
+        title_id: norm_base
+        have_base
+        up_to_date
+        complete
+        owned_update_version
+        latest_update_version
+        owned_dlcs
+        total_dlcs
+        missing_dlcs
+    }
+}
+
+/// Compute completeness for every base title ID present in `games`, sorted by `title_id`.
+priv fn titledb_completeness_all(db: TitleDb, games: [Game]) -> Vec<TitleCompleteness> {
+    let ids: Set<str> = Set.new()
+    for game in games {
+        if game.base_title_id() is .Some(base_id) {
+            let _ = ids.insert(move base_id)
+        }
+    }
+    let sorted: Vec<str> = []
+    for id in ids.items_view() {
+        sorted.push(id.clone())
+    }
+    sorted.sort_by { a, b => std.Ord.cmp(a, b) }
+    let out: Vec<TitleCompleteness> = Vec.with_capacity(sorted.len())
+    for id in sorted {
+        out.push(titledb_completeness(db, games, id))
+    }
+    move out
+}
+
+/// Compute aggregate completeness counts matching upstream `GraphData::title_stats`.
+priv fn titledb_completeness_summary(db: TitleDb, games: [Game]) -> TitleCompletenessSummary {
+    let all = titledb_completeness_all(db, games)
+    let owned: u64 = 0
+    let complete: u64 = 0
+    let up_to_date: u64 = 0
+    for item in all {
+        if item.have_base {
+            owned += 1
+            if item.complete {
+                complete += 1
+            }
+            if item.up_to_date {
+                up_to_date += 1
+            }
+        }
+    }
+    TitleCompletenessSummary {
+        total: db.records.len()
+        owned
+        complete
+        up_to_date
+    }
+}
+
+/// Build a `title_id -> resolved display name` lookup for metadata-aware library organization.
+priv fn titledb_enrich_title_names(db: TitleDb, games: [Game]) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    for game in games {
+        if game.title_id is .Some(raw_tid) {
+            if titledb_normalize_id(raw_tid) is .Some(tid) {
+                if !out.contains_str(tid) {
+                    if titledb_lookup(db, tid) is .Some(info) {
+                        if info.name is .Some(name) {
+                            if !name.trim().is_empty() {
+                                out.insert(tid.clone(), name)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if game.base_title_id() is .Some(base_id) {
+            if !out.contains_str(base_id) {
+                if titledb_lookup(db, base_id) is .Some(info) {
+                    if info.name is .Some(name) {
+                        if !name.trim().is_empty() {
+                            out.insert(base_id.clone(), name)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    move out
+}

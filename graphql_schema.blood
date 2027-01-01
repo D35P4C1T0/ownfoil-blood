@@ -1,0 +1,875 @@
+namespace ownfoil
+
+// GraphQL schema definition matching upstream `graphql_contract.json` plus full introspection
+// (`__schema`, `__type`, `__typename`, `__Type`, `__Field`, `__InputValue`, `__EnumValue`, `__Directive`).
+
+@derive(Copy, Eq, Show)
+priv enum GqlTypeKind {
+    Scalar
+    Object
+    Enum
+    InputObject
+}
+
+priv fn GqlTypeKind.as_str(k: GqlTypeKind) -> str {
+    match k {
+        .Scalar => "SCALAR"
+        .Object => "OBJECT"
+        .Enum => "ENUM"
+        .InputObject => "INPUT_OBJECT"
+    }
+}
+
+priv struct GqlArgDef {
+    priv name: str
+    priv type_str: str
+    priv default_value: Option<str>
+    priv description: Option<str>
+}
+
+priv struct GqlFieldDef {
+    priv name: str
+    priv type_str: str
+    priv args: Vec<GqlArgDef>
+    priv description: Option<str>
+}
+
+priv struct GqlTypeDef {
+    priv name: str
+    priv kind: GqlTypeKind
+    priv description: Option<str>
+    priv fields: Vec<GqlFieldDef>
+    priv enum_values: Vec<str>
+    priv input_fields: Vec<GqlArgDef>
+}
+
+priv struct GqlSchema {
+    priv types: Map<str, GqlTypeDef>
+    priv type_order: Vec<str>
+}
+
+priv fn gql_arg(name: str, type_str: str, default_value: Option<str> = .None) -> GqlArgDef {
+    GqlArgDef { name: name.clone(), type_str: type_str.clone(), default_value: default_value.clone(), description: .None }
+}
+
+priv fn gql_field(name: str, type_str: str, move args: Vec<GqlArgDef> = [], description: Option<str> = .None) -> GqlFieldDef {
+    GqlFieldDef { name: name.clone(), type_str: type_str.clone(), args: move args, description: description.clone() }
+}
+
+priv fn gql_register(mut schema: GqlSchema, move def: GqlTypeDef) {
+    let name = def.name.clone()
+    if !schema.types.contains(name) {
+        schema.type_order.push(name.clone())
+    }
+    schema.types.insert(move name, move def)
+}
+
+priv fn gql_register_scalar(mut schema: GqlSchema, name: str, description: Option<str> = .None) {
+    gql_register(mut schema, GqlTypeDef {
+        name: name.clone()
+        kind: .Scalar
+        description: description.clone()
+        fields: []
+        enum_values: []
+        input_fields: []
+    })
+}
+
+priv fn gql_register_enum(mut schema: GqlSchema, name: str, move values: Vec<str>, description: Option<str> = .None) {
+    gql_register(mut schema, GqlTypeDef {
+        name: name.clone()
+        kind: .Enum
+        description: description.clone()
+        fields: []
+        enum_values: move values
+        input_fields: []
+    })
+}
+
+priv fn gql_register_input(mut schema: GqlSchema, name: str, move fields: Vec<GqlArgDef>, description: Option<str> = .None) {
+    gql_register(mut schema, GqlTypeDef {
+        name: name.clone()
+        kind: .InputObject
+        description: description.clone()
+        fields: []
+        enum_values: []
+        input_fields: move fields
+    })
+}
+
+priv fn gql_register_object(mut schema: GqlSchema, name: str, move fields: Vec<GqlFieldDef>, description: Option<str> = .None) {
+    gql_register(mut schema, GqlTypeDef {
+        name: name.clone()
+        kind: .Object
+        description: description.clone()
+        fields: move fields
+        enum_values: []
+        input_fields: []
+    })
+}
+
+/// Builds the complete Ownfoil GraphQL schema matching upstream `graphql_contract.json`.
+priv fn gql_build_schema() -> GqlSchema {
+    let s = GqlSchema { types: Map.new(), type_order: [] }
+
+    // Scalars
+    gql_register_scalar(mut s, "String")
+    gql_register_scalar(mut s, "Int")
+    gql_register_scalar(mut s, "Float")
+    gql_register_scalar(mut s, "Boolean")
+    gql_register_scalar(mut s, "ID")
+    gql_register_scalar(mut s, "BigInt", .Some("64-bit integer scalar."))
+
+    // Enums
+    gql_register_enum(mut s, "AppType", ["BASE", "UPDATE", "DLC"],
+        .Some("What kind of content an app is."))
+    gql_register_enum(mut s, "VerificationStatus", [
+        "VALID", "REPACK", "MODIFIED", "CORRUPT", "SIGNATURE_OK", "SIGNATURE_FAILED", "UNVERIFIED"
+    ], .Some("One label for a file's verification verdicts."))
+    gql_register_enum(mut s, "OrderField", [
+        "ID", "NAME", "SIZE", "RELEASE_DATE", "DOWNLOAD_COUNT", "ADDED_AT", "VERSION"
+    ], .Some("What to sort by."))
+    gql_register_enum(mut s, "OrderDirection", ["ASC", "DESC"],
+        .Some("Which way to sort. Null-placement is not reversed by DESC."))
+    gql_register_enum(mut s, "TaskStatus", [
+        "PENDING", "RUNNING", "WAITING_FOR_CHILDREN", "COMPLETED", "FAILED"
+    ], .Some("Every state a task row can be in."))
+    gql_register_enum(mut s, "ImageSize", ["ORIGINAL", "THUMB", "CLIENT", "SCREEN"])
+
+    // Input objects
+    gql_register_input(mut s, "StringFilter", [
+        gql_arg("eq", "String")
+        gql_arg("contains", "String")
+        gql_arg("in", "[String!]")
+        gql_arg("notIn", "[String!]")
+    ], .Some("Text predicates. Populated operators AND together."))
+
+    gql_register_input(mut s, "StringListFilter", [
+        gql_arg("has", "String")
+        gql_arg("hasAny", "[String!]")
+        gql_arg("hasAll", "[String!]")
+    ], .Some("Membership in a JSON-encoded list column."))
+
+    gql_register_input(mut s, "IntFilter", [
+        gql_arg("eq", "Int")
+        gql_arg("gte", "Int")
+        gql_arg("lte", "Int")
+        gql_arg("in", "[Int!]")
+    ], .Some("Numeric predicates."))
+
+    gql_register_input(mut s, "BigIntFilter", [
+        gql_arg("eq", "BigInt")
+        gql_arg("gte", "BigInt")
+        gql_arg("lte", "BigInt")
+        gql_arg("in", "[BigInt!]")
+    ], .Some("64-bit-capable variant of IntFilter."))
+
+    gql_register_input(mut s, "TitleFilter", [
+        gql_arg("titleId", "StringFilter")
+        gql_arg("name", "StringFilter")
+        gql_arg("publisher", "StringFilter")
+        gql_arg("developer", "StringFilter")
+        gql_arg("category", "StringListFilter")
+        gql_arg("region", "StringFilter")
+        gql_arg("language", "StringFilter")
+        gql_arg("releaseDate", "StringFilter")
+        gql_arg("parentId", "StringFilter")
+        gql_arg("nsuId", "StringFilter")
+        gql_arg("source", "StringFilter")
+        gql_arg("haveBase", "Boolean")
+        gql_arg("upToDate", "Boolean")
+        gql_arg("complete", "Boolean")
+    ], .Some("Predicates on a title."))
+
+    gql_register_input(mut s, "AppFilter", [
+        gql_arg("titleId", "StringFilter")
+        gql_arg("appId", "StringFilter")
+        gql_arg("appVersion", "IntFilter")
+        gql_arg("appType", "AppType")
+        gql_arg("owned", "Boolean")
+    ], .Some("Predicates on an app."))
+
+    gql_register_input(mut s, "FileFilter", [
+        gql_arg("filepath", "StringFilter")
+        gql_arg("filename", "StringFilter")
+        gql_arg("folder", "StringFilter")
+        gql_arg("extension", "StringFilter")
+        gql_arg("identificationType", "StringFilter")
+        gql_arg("identified", "Boolean")
+        gql_arg("organized", "Boolean")
+        gql_arg("multicontent", "Boolean")
+        gql_arg("compressed", "Boolean")
+        gql_arg("signatureValid", "Boolean")
+        gql_arg("hashValid", "Boolean")
+        gql_arg("hashModified", "Boolean")
+        gql_arg("verificationStatus", "VerificationStatus")
+        gql_arg("libraryId", "IntFilter")
+        gql_arg("size", "BigIntFilter")
+        gql_arg("downloadCount", "IntFilter")
+        gql_arg("nbContent", "IntFilter")
+    ], .Some("Predicates on a file."))
+
+    gql_register_input(mut s, "OrderBy", [
+        gql_arg("field", "OrderField!", .Some("ID"))
+        gql_arg("direction", "OrderDirection!", .Some("ASC"))
+    ], .Some("How to sort a page."))
+
+    // Object types
+    gql_register_object(mut s, "Ownership", [
+        gql_field("haveBase", "Boolean!")
+        gql_field("upToDate", "Boolean!")
+        gql_field("complete", "Boolean!")
+    ], .Some("What the library holds for a title."))
+
+    gql_register_object(mut s, "Library", [
+        gql_field("id", "ID!")
+        gql_field("path", "String!")
+        gql_field("unavailableSince", "String")
+        gql_field("lastScan", "String")
+    ], .Some("A configured library root. Admin only."))
+
+    gql_register_object(mut s, "Task", [
+        gql_field("id", "ID!")
+        gql_field("taskName", "String!")
+        gql_field("displayName", "String!")
+        gql_field("status", "TaskStatus!")
+        gql_field("completionPct", "Int!")
+        gql_field("exitCode", "Int")
+        gql_field("errorMessage", "String")
+        gql_field("createdAt", "String")
+        gql_field("startedAt", "String")
+        gql_field("completedAt", "String")
+        gql_field("runAfter", "String")
+        gql_field("parentId", "ID")
+        gql_field("workerId", "Int")
+        gql_field("input", "String")
+        gql_field("output", "String")
+        gql_field("children", "[Task!]")
+    ], .Some("A queued, running or finished background job."))
+
+    gql_register_object(mut s, "Worker", [
+        gql_field("id", "Int!")
+        gql_field("pid", "Int")
+        gql_field("alive", "Boolean!")
+        gql_field("currentTask", "Task")
+    ], .Some("One task worker subprocess in the pool."))
+
+    gql_register_object(mut s, "AppTypeCount", [
+        gql_field("key", "String!")
+        gql_field("count", "Int!")
+        gql_field("owned", "Int!")
+    ])
+
+    gql_register_object(mut s, "SizedCountByKey", [
+        gql_field("key", "String!")
+        gql_field("count", "Int!")
+        gql_field("size", "BigInt!")
+    ])
+
+    gql_register_object(mut s, "VerificationStatusCount", [
+        gql_field("status", "VerificationStatus!")
+        gql_field("count", "Int!")
+        gql_field("size", "BigInt!")
+    ])
+
+    gql_register_object(mut s, "LibraryStats", [
+        gql_field("totalFiles", "Int!")
+        gql_field("totalSize", "BigInt!")
+        gql_field("identifiedFiles", "Int!")
+        gql_field("unidentifiedFiles", "Int!")
+        gql_field("totalTitles", "Int!")
+        gql_field("ownedTitles", "Int!")
+        gql_field("completeTitles", "Int!")
+        gql_field("upToDateTitles", "Int!")
+        gql_field("totalApps", "Int!")
+        gql_field("ownedApps", "Int!")
+        gql_field("filesByExtension", "[SizedCountByKey!]")
+        gql_field("appsByType", "[AppTypeCount!]")
+        gql_field("filesByLibrary", "[SizedCountByKey!]")
+        gql_field("filesByVerificationStatus", "[VerificationStatusCount!]")
+    ], .Some("Library-wide aggregates, for dashboards."))
+
+    gql_register_object(mut s, "File", [
+        gql_field("id", "ID!")
+        gql_field("libraryId", "Int!")
+        gql_field("filename", "String!")
+        gql_field("folder", "String")
+        gql_field("extension", "String")
+        gql_field("size", "BigInt")
+        gql_field("compressed", "Boolean!")
+        gql_field("multicontent", "Boolean!")
+        gql_field("nbContent", "Int!")
+        gql_field("downloadCount", "Int!")
+        gql_field("identified", "Boolean!")
+        gql_field("identificationType", "String")
+        gql_field("identificationError", "String")
+        gql_field("identificationAttempts", "Int!")
+        gql_field("organized", "Boolean!")
+        gql_field("signatureValid", "Boolean")
+        gql_field("hashValid", "Boolean")
+        gql_field("hashModified", "Boolean")
+        gql_field("verificationError", "String")
+        gql_field("verifiedAt", "String")
+        gql_field("mtime", "Float")
+        gql_field("addedAt", "String")
+        gql_field("filepath", "String")
+        gql_field("verificationStatus", "VerificationStatus!")
+        gql_field("library", "Library")
+        gql_field("apps", "[App!]", [
+            gql_arg("appType", "[AppType!]")
+            gql_arg("filter", "AppFilter")
+        ])
+    ], .Some("One file on disk that ownfoil tracks. Admin only."))
+
+    gql_register_object(mut s, "AppVersion", [
+        gql_field("version", "Int!")
+        gql_field("owned", "Boolean!")
+        gql_field("releaseDate", "String")
+        gql_field("displayVersion", "String")
+    ])
+
+    gql_register_object(mut s, "TitledbVersion", [
+        gql_field("version", "Int!")
+        gql_field("releaseDate", "String")
+    ])
+
+    gql_register_object(mut s, "TitledbDlc", [
+        gql_field("appId", "String!")
+        gql_field("version", "Int")
+        gql_field("titledb", "Title")
+    ])
+
+    gql_register_object(mut s, "Image", [
+        gql_field("url", "String!")
+        gql_field("size", "ImageSize!")
+        gql_field("local", "Boolean!")
+        gql_field("width", "Int")
+        gql_field("height", "Int")
+    ])
+
+    gql_register_object(mut s, "App", [
+        gql_field("id", "ID!")
+        gql_field("titleId", "String!")
+        gql_field("appId", "String!")
+        gql_field("appVersion", "Int!")
+        gql_field("appType", "AppType!")
+        gql_field("owned", "Boolean!")
+        gql_field("releaseDate", "String")
+        gql_field("title", "Title")
+        gql_field("versions", "[AppVersion!]")
+        gql_field("files", "[File!]", [
+            gql_arg("filter", "FileFilter")
+        ])
+        gql_field("titledb", "Title")
+        gql_field("displayVersion", "String")
+        gql_field("latestOwnedVersion", "AppVersion")
+        gql_field("downloadUrl", "String")
+        gql_field("downloadSize", "BigInt")
+        gql_field("downloadExtension", "String")
+        gql_field("addedAt", "String")
+    ], .Some("One piece of installable content: a base game, an update, or a DLC."))
+
+    gql_register_object(mut s, "Title", [
+        gql_field("titleId", "ID!")
+        gql_field("source", "String!")
+        gql_field("name", "String")
+        gql_field("bannerUrl", "String")
+        gql_field("iconUrl", "String")
+        gql_field("frontBoxArt", "String")
+        gql_field("description", "String")
+        gql_field("intro", "String")
+        gql_field("developer", "String")
+        gql_field("publisher", "String")
+        gql_field("releaseDate", "String")
+        gql_field("category", "[String!]")
+        gql_field("isDemo", "String")
+        gql_field("nsuId", "String")
+        gql_field("numberOfPlayers", "String")
+        gql_field("parentId", "String")
+        gql_field("rank", "String")
+        gql_field("rating", "String")
+        gql_field("ratingContent", "[String!]")
+        gql_field("region", "String")
+        gql_field("regions", "[String!]")
+        gql_field("languages", "[String!]")
+        gql_field("language", "String")
+        gql_field("rightsId", "String")
+        gql_field("screenshots", "[Image!]", [
+            gql_arg("size", "ImageSize!", .Some("CLIENT"))
+        ])
+        gql_field("size", "String")
+        gql_field("version", "String")
+        gql_field("ncaKey", "String")
+        gql_field("ids", "[String!]")
+        gql_field("ownership", "Ownership")
+        gql_field("availableVersions", "[TitledbVersion!]")
+        gql_field("availableDlc", "[TitledbDlc!]")
+        gql_field("apps", "[App!]", [
+            gql_arg("owned", "Boolean")
+            gql_arg("appType", "[AppType!]")
+            gql_arg("filter", "AppFilter")
+        ])
+        gql_field("icon", "Image", [
+            gql_arg("size", "ImageSize!", .Some("CLIENT"))
+        ])
+        gql_field("banner", "Image", [
+            gql_arg("size", "ImageSize!", .Some("CLIENT"))
+        ])
+    ], .Some("A game, as the titledb catalogue describes it."))
+
+    gql_register_object(mut s, "TitleConnection", [
+        gql_field("total", "Int!")
+        gql_field("items", "[Title!]!")
+    ], .Some("One page of titles."))
+
+    gql_register_object(mut s, "AppConnection", [
+        gql_field("total", "Int!")
+        gql_field("items", "[App!]!")
+    ], .Some("One page of apps."))
+
+    gql_register_object(mut s, "FileConnection", [
+        gql_field("total", "Int!")
+        gql_field("items", "[File!]!")
+    ], .Some("One page of files."))
+
+    gql_register_object(mut s, "Mutation", [
+        gql_field("enqueueTask", "Task", [
+            gql_arg("name", "String!")
+            gql_arg("input", "String")
+        ])
+        gql_field("cancelTask", "Boolean!", [
+            gql_arg("id", "ID!")
+        ])
+        gql_field("dismissTask", "Boolean!", [
+            gql_arg("id", "ID!")
+        ])
+        gql_field("purgeFailedTasks", "Int!")
+        gql_field("scanLibrary", "Task", [
+            gql_arg("path", "String")
+        ])
+        gql_field("compressFile", "Task", [
+            gql_arg("fileId", "ID!")
+        ])
+        gql_field("decompressFile", "Task", [
+            gql_arg("fileId", "ID!")
+        ])
+        gql_field("verifyFile", "Task", [
+            gql_arg("fileId", "ID!")
+        ])
+        gql_field("setTitleOverride", "Title", [
+            gql_arg("titleId", "ID!")
+            gql_arg("record", "String!")
+        ])
+        gql_field("deleteTitleOverride", "Boolean!", [
+            gql_arg("titleId", "ID!")
+        ])
+    ], .Some("Library-domain writes: enqueue work, cancel work, edit title metadata."))
+
+    gql_register_object(mut s, "Query", [
+        gql_field("title", "Title", [
+            gql_arg("titleId", "ID!")
+        ])
+        gql_field("titles", "TitleConnection!", [
+            gql_arg("owned", "Boolean")
+            gql_arg("filter", "TitleFilter")
+            gql_arg("search", "String")
+            gql_arg("orderBy", "OrderBy")
+            gql_arg("page", "Int!", .Some("1"))
+            gql_arg("pageSize", "Int!", .Some("50"))
+        ])
+        gql_field("apps", "AppConnection!", [
+            gql_arg("owned", "Boolean")
+            gql_arg("appType", "[AppType!]")
+            gql_arg("filter", "AppFilter")
+            gql_arg("upToDate", "Boolean")
+            gql_arg("complete", "Boolean")
+            gql_arg("search", "String")
+            gql_arg("orderBy", "OrderBy")
+            gql_arg("groupByAppId", "Boolean!", .Some("false"))
+            gql_arg("page", "Int!", .Some("1"))
+            gql_arg("pageSize", "Int!", .Some("100"))
+        ])
+        gql_field("files", "FileConnection!", [
+            gql_arg("filter", "FileFilter")
+            gql_arg("orderBy", "OrderBy")
+            gql_arg("page", "Int!", .Some("1"))
+            gql_arg("pageSize", "Int!", .Some("100"))
+        ])
+        gql_field("app", "App", [
+            gql_arg("id", "ID!")
+        ])
+        gql_field("file", "File", [
+            gql_arg("id", "ID!")
+        ])
+        gql_field("libraries", "[Library!]!")
+        gql_field("tasks", "[Task!]!", [
+            gql_arg("status", "TaskStatus")
+            gql_arg("taskName", "String")
+            gql_arg("includeChildren", "Boolean!", .Some("false"))
+            gql_arg("limit", "Int!", .Some("50"))
+        ])
+        gql_field("task", "Task", [
+            gql_arg("id", "ID!")
+        ])
+        gql_field("workers", "[Worker!]!")
+        gql_field("stats", "LibraryStats!")
+    ], .Some("Read access to the library and the titledb catalogue."))
+
+    // Introspection types
+    gql_register_enum(mut s, "__TypeKind", [
+        "SCALAR", "OBJECT", "INTERFACE", "UNION", "ENUM", "INPUT_OBJECT", "LIST", "NON_NULL"
+    ])
+    gql_register_enum(mut s, "__DirectiveLocation", [
+        "QUERY", "MUTATION", "SUBSCRIPTION", "FIELD", "FRAGMENT_DEFINITION",
+        "FRAGMENT_SPREAD", "INLINE_FRAGMENT", "VARIABLE_DEFINITION",
+        "SCHEMA", "SCALAR", "OBJECT", "FIELD_DEFINITION", "ARGUMENT_DEFINITION",
+        "INTERFACE", "UNION", "ENUM", "ENUM_VALUE", "INPUT_OBJECT", "INPUT_FIELD_DEFINITION"
+    ])
+    gql_register_object(mut s, "__Schema", [
+        gql_field("description", "String")
+        gql_field("types", "[__Type!]!")
+        gql_field("queryType", "__Type!")
+        gql_field("mutationType", "__Type")
+        gql_field("subscriptionType", "__Type")
+        gql_field("directives", "[__Directive!]!")
+    ])
+    gql_register_object(mut s, "__Type", [
+        gql_field("kind", "__TypeKind!")
+        gql_field("name", "String")
+        gql_field("description", "String")
+        gql_field("specifiedByURL", "String")
+        gql_field("fields", "[__Field!]", [
+            gql_arg("includeDeprecated", "Boolean", .Some("false"))
+        ])
+        gql_field("interfaces", "[__Type!]")
+        gql_field("possibleTypes", "[__Type!]")
+        gql_field("enumValues", "[__EnumValue!]", [
+            gql_arg("includeDeprecated", "Boolean", .Some("false"))
+        ])
+        gql_field("inputFields", "[__InputValue!]", [
+            gql_arg("includeDeprecated", "Boolean", .Some("false"))
+        ])
+        gql_field("ofType", "__Type")
+    ])
+    gql_register_object(mut s, "__Field", [
+        gql_field("name", "String!")
+        gql_field("description", "String")
+        gql_field("args", "[__InputValue!]!", [
+            gql_arg("includeDeprecated", "Boolean", .Some("false"))
+        ])
+        gql_field("type", "__Type!")
+        gql_field("isDeprecated", "Boolean!")
+        gql_field("deprecationReason", "String")
+    ])
+    gql_register_object(mut s, "__InputValue", [
+        gql_field("name", "String!")
+        gql_field("description", "String")
+        gql_field("type", "__Type!")
+        gql_field("defaultValue", "String")
+        gql_field("isDeprecated", "Boolean!")
+        gql_field("deprecationReason", "String")
+    ])
+    gql_register_object(mut s, "__EnumValue", [
+        gql_field("name", "String!")
+        gql_field("description", "String")
+        gql_field("isDeprecated", "Boolean!")
+        gql_field("deprecationReason", "String")
+    ])
+    gql_register_object(mut s, "__Directive", [
+        gql_field("name", "String!")
+        gql_field("description", "String")
+        gql_field("locations", "[__DirectiveLocation!]!")
+        gql_field("args", "[__InputValue!]!", [
+            gql_arg("includeDeprecated", "Boolean", .Some("false"))
+        ])
+        gql_field("isRepeatable", "Boolean!")
+    ])
+
+    s
+}
+
+// --- Type reference helpers ---
+
+priv fn gql_type_is_non_null(t: str) -> bool {
+    t.ends_with("!")
+}
+
+priv fn gql_type_strip_non_null(t: str) -> str {
+    if t.ends_with("!") && t.len() > 1 {
+        let sub: view str = t[0..(t.len() - 1)]
+        sub.to_owned()
+    } else {
+        t.clone()
+    }
+}
+
+priv fn gql_type_is_list(t: str) -> bool {
+    let base = gql_type_strip_non_null(t)
+    base.starts_with("[") && base.ends_with("]") && base.len() >= 2
+}
+
+priv fn gql_type_list_inner(t: str) -> str {
+    let base = gql_type_strip_non_null(t)
+    if base.starts_with("[") && base.ends_with("]") && base.len() >= 2 {
+        let sub: view str = base[1..(base.len() - 1)]
+        sub.to_owned()
+    } else {
+        base
+    }
+}
+
+priv fn gql_type_named(t: str) -> str {
+    let cur = t.clone()
+    loop {
+        if cur.ends_with("!") && cur.len() > 1 {
+            let sub: view str = cur[0..(cur.len() - 1)]
+            cur = sub.to_owned()
+            continue
+        }
+        if cur.starts_with("[") && cur.ends_with("]") && cur.len() >= 2 {
+            let sub: view str = cur[1..(cur.len() - 1)]
+            cur = sub.to_owned()
+            continue
+        }
+        break
+    }
+    cur
+}
+
+priv fn gql_schema_get_type(schema: GqlSchema, name: str) -> Option<GqlTypeDef> {
+    if schema.types.get_view(name) is .Some(tv) {
+        .Some(tv.to_owned())
+    } else {
+        .None
+    }
+}
+
+priv fn gql_schema_get_field(schema: GqlSchema, owner: str, field_name: str) -> Option<GqlFieldDef> {
+    if field_name == "__typename" {
+        return .Some(gql_field("__typename", "String!"))
+    }
+    if owner == "Query" {
+        if field_name == "__schema" {
+            return .Some(gql_field("__schema", "__Schema!"))
+        }
+        if field_name == "__type" {
+            return .Some(gql_field("__type", "__Type", [gql_arg("name", "String!")]))
+        }
+    }
+    let .Some(td) = gql_schema_get_type(schema, owner) else {
+        return .None
+    }
+    for f in td.fields {
+        if f.name == field_name {
+            return .Some(f.clone())
+        }
+    }
+    .None
+}
+
+priv fn gql_schema_is_input_type(schema: GqlSchema, type_str: str) -> bool {
+    let named = gql_type_named(type_str)
+    let .Some(td) = gql_schema_get_type(schema, named) else {
+        return false
+    }
+    match td.kind {
+        .Scalar | .Enum | .InputObject => true
+        .Object => false
+    }
+}
+
+priv fn gql_schema_is_composite_type(schema: GqlSchema, type_str: str) -> bool {
+    let named = gql_type_named(type_str)
+    let .Some(td) = gql_schema_get_type(schema, named) else {
+        return false
+    }
+    td.kind == .Object
+}
+
+// --- Introspection data builders ---
+
+priv fn gql_opt_str_json(opt: Option<str>) -> std.json.Value {
+    if opt is .Some(s) { gd_str(s.clone()) } else { .Null }
+}
+
+priv fn gql_introspect_type_ref(schema: GqlSchema, type_str: str) -> std.json.Value {
+    if gql_type_is_non_null(type_str) {
+        let inner = gql_type_strip_non_null(type_str)
+        return gd_obj_from_pairs([
+            ("kind", gd_str("NON_NULL"))
+            ("name", .Null)
+            ("description", .Null)
+            ("specifiedByURL", .Null)
+            ("fields", .Null)
+            ("interfaces", .Null)
+            ("possibleTypes", .Null)
+            ("enumValues", .Null)
+            ("inputFields", .Null)
+            ("ofType", gql_introspect_type_ref(schema, inner))
+        ])
+    }
+    if gql_type_is_list(type_str) {
+        let inner = gql_type_list_inner(type_str)
+        return gd_obj_from_pairs([
+            ("kind", gd_str("LIST"))
+            ("name", .Null)
+            ("description", .Null)
+            ("specifiedByURL", .Null)
+            ("fields", .Null)
+            ("interfaces", .Null)
+            ("possibleTypes", .Null)
+            ("enumValues", .Null)
+            ("inputFields", .Null)
+            ("ofType", gql_introspect_type_ref(schema, inner))
+        ])
+    }
+    // Shallow named reference (resolved on demand if nested fields are selected).
+    let kind_str = if gql_schema_get_type(schema, type_str) is .Some(td) {
+        td.kind.as_str()
+    } else {
+        "SCALAR"
+    }
+    let desc: std.json.Value = if gql_schema_get_type(schema, type_str) is .Some(td) {
+        gql_opt_str_json(td.description)
+    } else {
+        .Null
+    }
+    gd_obj_from_pairs([
+        ("kind", gd_str(move kind_str))
+        ("name", gd_str(type_str.clone()))
+        ("description", move desc)
+        ("specifiedByURL", .Null)
+        ("ofType", .Null)
+        ("_namedType", gd_str(type_str.clone()))
+    ])
+}
+
+priv fn gql_introspect_input_value(schema: GqlSchema, arg: GqlArgDef) -> std.json.Value {
+    gd_obj_from_pairs([
+        ("name", gd_str(arg.name.clone()))
+        ("description", gql_opt_str_json(arg.description))
+        ("type", gql_introspect_type_ref(schema, arg.type_str))
+        ("defaultValue", gql_opt_str_json(arg.default_value))
+        ("isDeprecated", gd_bool(false))
+        ("deprecationReason", .Null)
+    ])
+}
+
+priv fn gql_introspect_field(schema: GqlSchema, f: GqlFieldDef) -> std.json.Value {
+    let args_out: Vec<std.json.Value> = Vec.with_capacity(f.args.len())
+    for a in f.args {
+        args_out.push(gql_introspect_input_value(schema, a))
+    }
+    gd_obj_from_pairs([
+        ("name", gd_str(f.name.clone()))
+        ("description", gql_opt_str_json(f.description))
+        ("args", gd_list_from_vec(move args_out))
+        ("type", gql_introspect_type_ref(schema, f.type_str))
+        ("isDeprecated", gd_bool(false))
+        ("deprecationReason", .Null)
+    ])
+}
+
+priv fn gql_introspect_type_def(schema: GqlSchema, td: GqlTypeDef) -> std.json.Value {
+    let fields_json: std.json.Value = if td.kind == .Object {
+        let items: Vec<std.json.Value> = Vec.with_capacity(td.fields.len())
+        for f in td.fields {
+            items.push(gql_introspect_field(schema, f))
+        }
+        gd_list_from_vec(move items)
+    } else {
+        .Null
+    }
+    let interfaces_json: std.json.Value = if td.kind == .Object {
+        gd_list_empty()
+    } else {
+        .Null
+    }
+    let enum_json: std.json.Value = if td.kind == .Enum {
+        let items: Vec<std.json.Value> = Vec.with_capacity(td.enum_values.len())
+        for ev in td.enum_values {
+            items.push(gd_obj_from_pairs([
+                ("name", gd_str(ev.clone()))
+                ("description", .Null)
+                ("isDeprecated", gd_bool(false))
+                ("deprecationReason", .Null)
+            ]))
+        }
+        gd_list_from_vec(move items)
+    } else {
+        .Null
+    }
+    let input_json: std.json.Value = if td.kind == .InputObject {
+        let items: Vec<std.json.Value> = Vec.with_capacity(td.input_fields.len())
+        for inf in td.input_fields {
+            items.push(gql_introspect_input_value(schema, inf))
+        }
+        gd_list_from_vec(move items)
+    } else {
+        .Null
+    }
+    gd_obj_from_pairs([
+        ("kind", gd_str(td.kind.as_str()))
+        ("name", gd_str(td.name.clone()))
+        ("description", gql_opt_str_json(td.description))
+        ("specifiedByURL", .Null)
+        ("fields", move fields_json)
+        ("interfaces", move interfaces_json)
+        ("possibleTypes", .Null)
+        ("enumValues", move enum_json)
+        ("inputFields", move input_json)
+        ("ofType", .Null)
+    ])
+}
+
+priv fn gql_introspect_type_by_name(schema: GqlSchema, name: str) -> std.json.Value {
+    let .Some(td) = gql_schema_get_type(schema, name) else {
+        return .Null
+    }
+    gql_introspect_type_def(schema, td)
+}
+
+priv fn gql_introspect_directives(schema: GqlSchema) -> std.json.Value {
+    let include_locs: Vec<std.json.Value> = [gd_str("FIELD"), gd_str("FRAGMENT_SPREAD"), gd_str("INLINE_FRAGMENT")]
+    let skip_locs: Vec<std.json.Value> = [gd_str("FIELD"), gd_str("FRAGMENT_SPREAD"), gd_str("INLINE_FRAGMENT")]
+    let depr_locs: Vec<std.json.Value> = [gd_str("FIELD_DEFINITION"), gd_str("ARGUMENT_DEFINITION"), gd_str("INPUT_FIELD_DEFINITION"), gd_str("ENUM_VALUE")]
+    let include_dir = gd_obj_from_pairs([
+        ("name", gd_str("include"))
+        ("description", gd_str("Directs the executor to include this field or fragment only when the `if` argument is true."))
+        ("locations", gd_list_from_vec(move include_locs))
+        ("args", gd_list_from_vec([gql_introspect_input_value(schema, gql_arg("if", "Boolean!"))]))
+        ("isRepeatable", gd_bool(false))
+    ])
+    let skip_dir = gd_obj_from_pairs([
+        ("name", gd_str("skip"))
+        ("description", gd_str("Directs the executor to skip this field or fragment when the `if` argument is true."))
+        ("locations", gd_list_from_vec(move skip_locs))
+        ("args", gd_list_from_vec([gql_introspect_input_value(schema, gql_arg("if", "Boolean!"))]))
+        ("isRepeatable", gd_bool(false))
+    ])
+    let depr_dir = gd_obj_from_pairs([
+        ("name", gd_str("deprecated"))
+        ("description", gd_str("Marks an element of a GraphQL schema as no longer supported."))
+        ("locations", gd_list_from_vec(move depr_locs))
+        ("args", gd_list_from_vec([gql_introspect_input_value(schema, gql_arg("reason", "String", .Some("\"No longer supported\"")))]))
+        ("isRepeatable", gd_bool(false))
+    ])
+    gd_list_from_vec([move include_dir, move skip_dir, move depr_dir])
+}
+
+priv fn gql_introspect_schema(schema: GqlSchema) -> std.json.Value {
+    let types_out: Vec<std.json.Value> = Vec.with_capacity(schema.type_order.len())
+    for name in schema.type_order {
+        if gql_schema_get_type(schema, name) is .Some(td) {
+            types_out.push(gql_introspect_type_def(schema, td))
+        }
+    }
+    gd_obj_from_pairs([
+        ("description", .Null)
+        ("types", gd_list_from_vec(move types_out))
+        ("queryType", gql_introspect_type_by_name(schema, "Query"))
+        ("mutationType", gql_introspect_type_by_name(schema, "Mutation"))
+        ("subscriptionType", .Null)
+        ("directives", gql_introspect_directives(schema))
+    ])
+}

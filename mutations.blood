@@ -1,0 +1,139 @@
+namespace ownfoil
+
+// Execute validated write operations serially, under the same administration
+// lock and with the same persistence rules as the HTTP task and metadata APIs.
+priv fn apply_mutation(mut a: Administration, mut lib: Library, field: str, args: std.json.Value, loc: GqlLoc)
+    -> std.json.Value needs { std.sys.Fs, std.sys.Clock } fails { GqlError } {
+    let now = std.time.wall_ns() / 1_000_000_000
+    let bad = "Unable to update storage"
+    if field == "setTitleOverride" || field == "deleteTitleOverride" {
+        if a.importing { fail gql_err("TitleDB refresh in progress", .Some(loc)) }
+        let id = titledb_normalize_id(gd_str_or(gd_obj_get(args, "titleId"), "")) ?? fail gql_err("Invalid title id", .Some(loc))
+        let patch: Option<str> = if field == "setTitleOverride" {
+            let raw = gd_str_or(gd_obj_get(args, "record"), "")
+            let obj = std.json.Value.parse(raw) ?? fail gql_err("Invalid JSON in record argument.", .Some(loc))
+            if !obj.is_object() { fail gql_err("record must be a JSON object", .Some(loc)) }
+            .Some(move raw)
+        } else { .None }
+        let existed = a.db.overrides.contains_str(id)
+        let db = override_title(a.cfg, a.db, id, patch) ?? fail gql_err(bad, .Some(loc))
+        replace_metadata(mut a, mut lib, move db)
+        if field == "deleteTitleOverride" { return gd_bool(existed) }
+        let raw = titledb_lookup_record(a.db, id) ?? return .Null
+        let obj = std.json.Value.parse(raw) ?? return .Null
+        return gd_normalize_title(obj, id)
+    }
+    if field == "cancelTask" || field == "dismissTask" || field == "purgeFailedTasks" {
+        let id: Option<u64> = if field == "purgeFailedTasks" { .None } else {
+            .Some(parse_strict_u64(gd_str_or(gd_obj_get(args, "id"), "")) ?? fail gql_err("Invalid task id", .Some(loc)))
+        }
+        if field == "cancelTask" {
+            let log = a.tasks.clone()
+            for i in 0..log.tasks.len() {
+                if id != .Some(log.tasks[i].id) || !is_active_task_status(log.tasks[i].status) { continue }
+                if a.importing && log.tasks[i].name == TASK_KIND_TITLEDB_REFRESH && log.tasks[i].status == "running" { return gd_bool(false) }
+                log.tasks[i].status = "cancelled"
+                log.tasks[i].worker_id = .None
+                log.tasks[i].completed_at = .Some(now)
+                save_tasks(a.cfg.data_dir, log) ?? fail gql_err(bad, .Some(loc))
+                a.tasks = move log
+                a.tasks_changed = true
+                return gd_bool(true)
+            }
+            return gd_bool(false)
+        }
+        let (log, count) = dismiss_failed_tasks(a.cfg, a.tasks, id) ?? fail gql_err(bad, .Some(loc))
+        a.tasks = move log
+        a.tasks_changed = true
+        if id.is_some() { return gd_bool(count != 0) }
+        return gd_u64(count)
+    }
+    if field == "scanLibrary" || field == "enqueueTask" {
+        let name = if field == "scanLibrary" { "scan_library" } else { gd_str_or(gd_obj_get(args, "name"), "") }
+        let input = std.json.Value.parse(gd_str_or(gd_obj_get(args, "input"), "{}")) ?? fail gql_err("Invalid task input", .Some(loc))
+        if !input.is_object() || input.len() != 0 || !gd_obj_get(args, "path").is_null() {
+            fail gql_err("Only whole-library jobs are supported here", .Some(loc))
+        }
+        let job_id = if name == "update_titledb" || name == TASK_KIND_TITLEDB_REFRESH {
+            enqueue_metadata(mut a) ?? fail gql_err("Cannot queue TitleDB refresh", .Some(loc))
+        } else if name == TASK_KIND_SCAN {
+            let (next, id) = queue_job(a.cfg.data_dir, a.tasks, name, "manual", .Some(now), .None) ?? fail gql_err(bad, .Some(loc))
+            a.tasks = move next
+            a.tasks_changed = true
+            id
+        } else { fail gql_err("Unsupported task: $name", .Some(loc)) }
+        for task in a.tasks.tasks {
+            if task.id == job_id {
+                let w = std.json.Writer.new()
+                write_task_object(mut w, task)
+                let value = std.json.Value.parse(w.finish()) ?? fail gql_err(bad, .Some(loc))
+                return gd_normalize_task(value)
+            }
+        }
+    }
+    fail gql_err("Unsupported mutation: $field", .Some(loc))
+}
+
+priv fn mutation_response(mut runtime: Administration, mut lib: Library, mut ctx: GqlExecCtx, op: GqlAstOperation)
+    -> str needs { std.sys.Fs, std.sys.Clock } {
+    let fields = gql_collect_fields(ctx, "Mutation", op.selections)
+    let values: Vec<(str, std.json.Value)> = []
+    for cf in fields {
+        let .Some(defn) = gql_schema_get_field(ctx.schema, "Mutation", cf.field.name) else { continue }
+        let args = match (try gql_coerce_field_args(ctx.schema, defn, cf.field.args, ctx.vars, ctx.declared_vars, cf.field.loc)) {
+            .Ok(v) => v
+            .Err(e) => return gql_encode_result(.Null, [move e])
+        }
+        let value = if cf.field.name == "__typename" { gd_str("Mutation") } else {
+            match (try apply_mutation(mut runtime, mut lib, cf.field.name, args, cf.field.loc)) {
+                .Ok(v) => v
+                .Err(e) => return gql_encode_result(.Null, [move e])
+            }
+        }
+        let path: Vec<std.json.Value> = [gd_str(cf.response_key.clone())]
+        let completed = gql_complete_value(mut ctx, defn.type_str, value, cf.merged_selections, path, cf.field.loc) ?? return gql_encode_result(.Null, ctx.errors)
+        values.push((cf.response_key.clone(), move completed))
+    }
+    gql_encode_result(gd_obj_from_pairs(move values), ctx.errors)
+}
+
+// Let the read-only handler report syntax and operation selection errors.
+// Resolve all variables and validate the document before the first write.
+priv fn try_graphql_write(mut runtime: Administration, mut lib: Library, req: http.Request, shop: bool)
+    -> Option<http.Response> needs { std.sys.Fs, std.sys.Clock } {
+    let body = std.text.from_utf8_slice(req.body_bytes()) ?? return .None
+    let query = ""
+    let operation: Option<str> = .None
+    let variables = gd_obj_empty()
+    if (req.header("content-type") ?? "").starts_with("application/graphql") {
+        query = move body
+    } else {
+        let request = std.json.Value.parse(body) ?? return .None
+        query = gd_obj_get(request, "query").as_str() ?? return .None
+        let requested = gd_obj_get(request, "operationName")
+        if !requested.is_null() && requested.as_str().is_none() { return .None }
+        operation = requested.as_str()
+        variables = gd_obj_get(request, "variables")
+        if !variables.is_object() && !variables.is_null() { return .None }
+    }
+    if !query.contains("mutation") { return .None }
+    let doc = gql_parse_document(query) ?? return .None
+    let op = gql_select_operation(doc, operation) ?? return .None
+    if !(op.kind is .Mutation) { return .None }
+    let schema = gql_build_schema()
+    let (vars, declared_vars) = gql_resolve_variables(schema, op, variables) ?? return .None
+    let complexity: u64 = 0
+    gql_validate_selection_set(schema, doc, "Mutation", op.selections, vars, declared_vars, 0, mut complexity, Set.new()) ?? return .None
+    let info = activity_json(runtime.cfg, lib.catalog.files, runtime.tasks, runtime.db)
+    let data = graph_data_build(runtime.cfg, lib.catalog.files, runtime.db.records, info, true, shop)
+    let ctx = GqlExecCtx {
+        schema: move schema
+        data: move data
+        cfg: runtime.cfg.clone()
+        doc: move doc
+        vars: move vars
+        declared_vars: move declared_vars
+        errors: []
+    }
+    .Some(json(mutation_response(mut runtime, mut lib, mut ctx, op)))
+}

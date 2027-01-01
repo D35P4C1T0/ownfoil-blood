@@ -1,0 +1,210 @@
+namespace ownfoil
+
+test "activity_json returns tasks array, workers array, and stats object for empty library" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/lib")?
+        let cfg = Config { data_dir: "/data", roots: ["/lib"] }
+        let out = activity_json(cfg, [], TaskLog {})
+        let cur = std.json.Cursor.new(out)
+        assert cur.kind()? == .Object
+
+        let tasks_c = cur.field("tasks")?
+        assert tasks_c.kind()? == .Array
+        assert tasks_c.next_elem()?.is_none()
+
+        let workers_c = cur.field("workers")?
+        assert workers_c.kind()? == .Array
+        let .Some(w0) = workers_c.next_elem()? else { assert false }
+        assert w0.field("id")?.as_u64()? == 1
+        assert w0.field("alive")?.as_bool()?
+        assert w0.field("status")?.as_str()? == "idle"
+        assert w0.field("taskId")?.kind()? == .Null
+        assert w0.field("currentTask")?.kind()? == .Null
+
+        let stats_c = cur.field("stats")?
+        assert stats_c.kind()? == .Object
+        assert stats_c.field("totalFiles")?.as_u64()? == 0
+        assert stats_c.field("totalSize")?.as_u64()? == 0
+        assert stats_c.field("identifiedFiles")?.as_u64()? == 0
+        assert stats_c.field("unidentifiedFiles")?.as_u64()? == 0
+        assert stats_c.field("totalTitles")?.as_u64()? == 0
+        assert stats_c.field("ownedTitles")?.as_u64()? == 0
+        assert !stats_c.field("scheduler")?.field("autoRefresh")?.as_bool()?
+        assert stats_c.field("workers")?.field("total")?.as_u64()? == 1
+        assert stats_c.field("workers")?.field("idle")?.as_u64()? == 1
+        assert stats_c.field("workers")?.field("busy")?.as_u64()? == 0
+    }
+}
+
+test "activity_json computes library breakdown, root availability, worker activity, and task counts" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/lib-a")?
+        let cfg = Config {
+            data_dir: "/data"
+            roots: ["/lib-a", "/lib-missing"]
+            auto_refresh: true
+            titledb_refresh_interval: "12h"
+        }
+        let games: Vec<Game> = [
+            Game {
+                id: 1, root: "/lib-a", relative_path: "Alpha/Game [0100000000000000][v0].nsp",
+                name: "Game [0100000000000000][v0].nsp", size: 1000,
+                title_id: .Some("0100000000000000"), version: .Some(0), kind: "base"
+            }
+            Game {
+                id: 2, root: "/lib-a", relative_path: "Alpha/Update [0100000000000800][v65536].nsz",
+                name: "Update [0100000000000800][v65536].nsz", size: 400,
+                title_id: .Some("0100000000000800"), version: .Some(65536), kind: "update"
+            }
+            Game {
+                id: 3, root: "/lib-a", relative_path: "Alpha/DLC [0100000000001001][v0].xci",
+                name: "DLC [0100000000001001][v0].xci", size: 200,
+                title_id: .Some("0100000000001001"), version: .Some(0), kind: "dlc"
+            }
+            Game {
+                id: 4, root: "/lib-a", relative_path: "Beta/Orphan [0100000000002800][v65536].nsp",
+                name: "Orphan [0100000000002800][v65536].nsp", size: 300,
+                title_id: .Some("0100000000002800"), version: .Some(65536), kind: "update"
+            }
+            Game {
+                id: 5, root: "/lib-a", relative_path: "Unknown.xcz",
+                name: "Unknown.xcz", size: 100,
+                title_id: .None, version: .None, kind: "unknown"
+            }
+        ]
+        let log = TaskLog {
+            next_id: 7
+            tasks: [
+                ScanJob { id: 1, name: "scan_library", status: "completed", completion_pct: 100, completed_at: .Some(1000) }
+                ScanJob { id: 2, name: "titledb_refresh", status: "failed", error_message: .Some("timeout"), completed_at: .Some(2000) }
+                ScanJob { id: 3, name: "scan_library", status: "cancelled" }
+                ScanJob { id: 4, name: "scan_library", status: "interrupted" }
+                ScanJob { id: 5, name: "titledb_refresh", status: "running", completion_pct: 60, started_at: .Some(3000), worker_id: .Some(1) }
+                ScanJob { id: 6, name: "scan_library", status: "queued" }
+            ]
+            last_refresh_at: .Some(2000)
+            last_refresh_ok: false
+            last_refresh_failed_at: .Some(2000)
+        }
+
+        let raw = activity_json(cfg, games, log)
+        let root = std.json.Cursor.new(raw)
+
+        // Verify worker activity reports running titledb_refresh task.
+        let workers = root.field("workers")?
+        let .Some(w0) = workers.next_elem()? else { assert false }
+        assert w0.field("id")?.as_u64()? == 1
+        assert w0.field("status")?.as_str()? == "busy"
+        assert w0.field("taskId")?.as_u64()? == 5
+        assert w0.field("taskName")?.as_str()? == "titledb_refresh"
+        assert w0.field("currentTask")?.field("id")?.as_u64()? == 5
+        assert w0.field("currentTask")?.field("displayName")?.as_str()? == "Refresh TitleDB"
+
+        // Verify library & task stats.
+        let stats = root.field("stats")?
+        assert stats.field("totalFiles")?.as_u64()? == 5
+        assert stats.field("totalSize")?.as_u64()? == 2000
+        assert stats.field("identifiedFiles")?.as_u64()? == 4
+        assert stats.field("unidentifiedFiles")?.as_u64()? == 1
+        assert stats.field("totalTitles")?.as_u64()? == 2
+        assert stats.field("ownedTitles")?.as_u64()? == 1
+        assert stats.field("totalApps")?.as_u64()? == 4
+        assert stats.field("ownedApps")?.as_u64()? == 4
+        assert stats.field("baseCount")?.as_u64()? == 1
+        assert stats.field("updateCount")?.as_u64()? == 2
+        assert stats.field("dlcCount")?.as_u64()? == 1
+        assert stats.field("unknownCount")?.as_u64()? == 1
+
+        let tstats = stats.field("tasks")?
+        assert tstats.field("total")?.as_u64()? == 6
+        assert tstats.field("queued")?.as_u64()? == 1
+        assert tstats.field("running")?.as_u64()? == 1
+        assert tstats.field("completed")?.as_u64()? == 1
+        assert tstats.field("failed")?.as_u64()? == 1
+        assert tstats.field("cancelled")?.as_u64()? == 1
+        assert tstats.field("interrupted")?.as_u64()? == 1
+        assert tstats.field("active")?.as_u64()? == 2
+
+        let wstats = stats.field("workers")?
+        assert wstats.field("total")?.as_u64()? == 1
+        assert wstats.field("busy")?.as_u64()? == 1
+        assert wstats.field("idle")?.as_u64()? == 0
+
+        let sstats = stats.field("scheduler")?
+        assert sstats.field("autoRefresh")?.as_bool()?
+        assert sstats.field("refreshIntervalSeconds")?.as_i64()? == 43_200
+
+        let libs = stats.field("filesByLibrary")?
+        let .Some(la) = libs.next_elem()? else { assert false }
+        assert la.field("key")?.as_str()? == "/lib-a"
+        assert la.field("count")?.as_u64()? == 5
+        assert la.field("size")?.as_u64()? == 2000
+        assert la.field("available")?.as_bool()?
+        let .Some(lm) = libs.next_elem()? else { assert false }
+        assert lm.field("key")?.as_str()? == "/lib-missing"
+        assert lm.field("count")?.as_u64()? == 0
+        assert !lm.field("available")?.as_bool()?
+
+        // Compatible directly with realtime snapshot parser.
+        let snap = parse_realtime_snapshot(raw)
+        assert snap.tasks.len() == 6
+        assert snap.workers.len() == 1
+        assert snap.workers[0].json.contains("\"taskId\":5")
+    }
+}
+
+test "activity_json tracks multiple workers and handles filename extension edge cases" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/lib")?
+        let cfg = Config { data_dir: "/data", roots: ["/lib"] }
+        let games: Vec<Game> = [
+            Game {
+                id: 1, root: "/lib", relative_path: "Super Mario Bros. Wonder.NSP",
+                name: "Super Mario Bros. Wonder.NSP", size: 512,
+                title_id: .None, version: .None, kind: "unknown"
+            }
+            Game {
+                id: 2, root: "/lib", relative_path: ".hidden",
+                name: ".hidden", size: 64,
+                title_id: .None, version: .None, kind: "unknown"
+            }
+            Game {
+                id: 3, root: "/lib", relative_path: "README",
+                name: "README", size: 32,
+                title_id: .None, version: .None, kind: "unknown"
+            }
+        ]
+        let log = TaskLog {
+            next_id: 2
+            tasks: [
+                ScanJob { id: 1, name: "scan_library", status: "running", worker_id: .Some(2) }
+            ]
+        }
+        let raw = activity_json(cfg, games, log)
+        let root = std.json.Cursor.new(raw)
+        let workers = root.field("workers")?
+        let .Some(w1) = workers.next_elem()? else { assert false }
+        let .Some(w2) = workers.next_elem()? else { assert false }
+        assert w1.field("id")?.as_u64()? == 1
+        assert w1.field("status")?.as_str()? == "idle"
+        assert w1.field("taskId")?.kind()? == .Null
+        assert w2.field("id")?.as_u64()? == 2
+        assert w2.field("status")?.as_str()? == "busy"
+        assert w2.field("taskId")?.as_u64()? == 1
+
+        let stats = root.field("stats")?
+        assert stats.field("workers")?.field("total")?.as_u64()? == 2
+        assert stats.field("workers")?.field("busy")?.as_u64()? == 1
+        assert stats.field("workers")?.field("idle")?.as_u64()? == 1
+
+        let exts = stats.field("filesByExtension")?
+        let .Some(e0) = exts.next_elem()? else { assert false }
+        let .Some(e1) = exts.next_elem()? else { assert false }
+        assert e0.field("key")?.as_str()? == ""
+        assert e0.field("count")?.as_u64()? == 2
+        assert e0.field("size")?.as_u64()? == 96
+        assert e1.field("key")?.as_str()? == "nsp"
+        assert e1.field("count")?.as_u64()? == 1
+        assert e1.field("size")?.as_u64()? == 512
+    }
+}

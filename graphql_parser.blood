@@ -1,0 +1,852 @@
+namespace ownfoil
+
+// GraphQL document lexer and recursive-descent AST parser.
+// Supports shorthand and named operations, variables, defaults, aliases, arguments,
+// directives (@include/@skip), named and inline fragments, block strings, comments, and locations.
+
+@derive(Copy, Eq, Show)
+priv struct GqlLoc {
+    priv line: u64
+    priv col: u64
+}
+
+priv struct GqlError {
+    priv message: str
+    priv locations: Vec<GqlLoc>
+    priv path: Vec<std.json.Value>
+}
+
+priv fn gql_err(message: str, loc: Option<GqlLoc> = .None) -> GqlError {
+    let locs: Vec<GqlLoc> = if loc is .Some(l) { [l] } else { [] }
+    GqlError { message: message.clone(), locations: move locs, path: [] }
+}
+
+priv fn gql_err_with_path(message: str, loc: Option<GqlLoc>, move path: Vec<std.json.Value>) -> GqlError {
+    let locs: Vec<GqlLoc> = if loc is .Some(l) { [l] } else { [] }
+    GqlError { message: message.clone(), locations: move locs, path: move path }
+}
+
+priv fn gql_error_to_json(e: GqlError) -> std.json.Value {
+    let pairs: Vec<(str, std.json.Value)> = [
+        ("message", gd_str(e.message.clone()))
+    ]
+    if !e.locations.is_empty() {
+        let loc_items: Vec<std.json.Value> = Vec.with_capacity(e.locations.len())
+        for l in e.locations {
+            loc_items.push(gd_obj_from_pairs([
+                ("line", gd_u64(l.line))
+                ("column", gd_u64(l.col))
+            ]))
+        }
+        pairs.push(("locations", gd_list_from_vec(move loc_items)))
+    }
+    if !e.path.is_empty() {
+        pairs.push(("path", gd_list_from_vec(e.path.clone())))
+    }
+    gd_obj_from_pairs(move pairs)
+}
+
+@derive(Copy, Eq, Show)
+priv enum GqlTokKind {
+    Eof
+    Bang
+    Dollar
+    LParen
+    RParen
+    Spread
+    Colon
+    Equals
+    At
+    LBracket
+    RBracket
+    LBrace
+    RBrace
+    Pipe
+    Amp
+    Name
+    Int
+    Float
+    Str
+}
+
+priv struct GqlToken {
+    priv kind: GqlTokKind
+    priv text: str
+    priv loc: GqlLoc
+}
+
+priv struct GqlLexer {
+    priv src: str
+    priv pos: u64
+    priv line: u64
+    priv col: u64
+}
+
+priv fn gql_is_name_start(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8
+}
+
+priv fn gql_is_name_cont(b: u8) -> bool {
+    gql_is_name_start(b) || (b >= 48u8 && b <= 57u8)
+}
+
+priv fn gql_is_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn gql_lex_advance(mut lx: GqlLexer) -> u8 {
+    let b = lx.src.byte(lx.pos)
+    lx.pos += 1
+    if b == 10u8 {
+        lx.line += 1
+        lx.col = 1u64
+    } else {
+        lx.col += 1
+    }
+    b
+}
+
+priv fn gql_lex_skip_ignored(mut lx: GqlLexer) {
+    let n = lx.src.len()
+    while lx.pos < n {
+        let b = lx.src.byte(lx.pos)
+        if b == 32u8 || b == 9u8 || b == 44u8 {
+            let _ = gql_lex_advance(mut lx)
+        } else if b == 13u8 {
+            lx.pos += 1
+            if lx.pos < n && lx.src.byte(lx.pos) == 10u8 {
+                lx.pos += 1
+            }
+            lx.line += 1
+            lx.col = 1u64
+        } else if b == 10u8 {
+            let _ = gql_lex_advance(mut lx)
+        } else if b == 35u8 {
+            // Comment until newline
+            while lx.pos < n {
+                let c = lx.src.byte(lx.pos)
+                if c == 10u8 || c == 13u8 { break }
+                let _ = gql_lex_advance(mut lx)
+            }
+        } else if b == 0xEFu8 && lx.pos + 2 < n && lx.src.byte(lx.pos + 1) == 0xBBu8 && lx.src.byte(lx.pos + 2) == 0xBFu8 {
+            lx.pos += 3
+        } else {
+            break
+        }
+    }
+}
+
+priv fn gql_push_utf8(mut out: std.bytes.Bytes, cp: u32) {
+    if cp <= 0x7Fu32 {
+        out.push_byte(cp.to_u8())
+    } else if cp <= 0x7FFu32 {
+        out.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp <= 0xFFFFu32 {
+        out.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp <= 0x10FFFFu32 {
+        out.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}
+
+priv fn gql_hex_val(b: u8) -> Option<u32> {
+    if b >= 48u8 && b <= 57u8 {
+        .Some((b - 48u8).to_u32())
+    } else if b >= 65u8 && b <= 70u8 {
+        .Some((b - 55u8).to_u32())
+    } else if b >= 97u8 && b <= 102u8 {
+        .Some((b - 87u8).to_u32())
+    } else {
+        .None
+    }
+}
+
+priv fn gql_lex_hex4(mut lx: GqlLexer, loc: GqlLoc) -> u32 fails { GqlError } {
+    if lx.pos + 4 > lx.src.len() {
+        fail gql_err("Invalid unicode escape sequence.", .Some(loc))
+    }
+    let v: u32 = 0u32
+    for _ in 0..4u64 {
+        let b = gql_lex_advance(mut lx)
+        let .Some(d) = gql_hex_val(b) else {
+            fail gql_err("Invalid unicode escape sequence.", .Some(loc))
+        }
+        v = (v << 4u32) | d
+    }
+    v
+}
+
+priv fn gql_block_string_value(raw: str) -> str {
+    let lines = raw.split("\n")
+    // Strip trailing \r on each line.
+    let clean: Vec<str> = Vec.with_capacity(lines.len())
+    for line in lines {
+        if line.ends_with("\r") && line.len() > 0 {
+            let sub: view str = line[0..(line.len() - 1)]
+            clean.push(sub.to_owned())
+        } else {
+            clean.push(line.clone())
+        }
+    }
+    let common_indent: Option<u64> = .None
+    for i in 1..clean.len() {
+        let ln = clean[i]
+        let indent: u64 = 0u64
+        while indent < ln.len() && (ln.byte(indent) == 32u8 || ln.byte(indent) == 9u8) {
+            indent += 1
+        }
+        if indent < ln.len() {
+            common_indent = if common_indent is .Some(cur) { .Some(std.num.min(cur, indent)) } else { .Some(indent) }
+        }
+    }
+    if common_indent is .Some(ci) && ci > 0 {
+        for i in 1..clean.len() {
+            let ln = clean[i]
+            if ln.len() >= ci {
+                let sub: view str = ln[ci..ln.len()]
+                clean[i] = sub.to_owned()
+            } else {
+                clean[i] = ""
+            }
+        }
+    }
+    let start: u64 = 0u64
+    while start < clean.len() && clean[start].trim().is_empty() {
+        start += 1
+    }
+    let end = clean.len()
+    while end > start && clean[end - 1].trim().is_empty() {
+        end -= 1
+    }
+    let kept: Vec<str> = []
+    for i in start..end {
+        kept.push(clean[i].clone())
+    }
+    std.text.join(kept, "\n")
+}
+
+priv fn gql_lex_block_string(mut lx: GqlLexer, loc: GqlLoc) -> str fails { GqlError } {
+    // Opening """ already consumed.
+    let out = std.bytes.Bytes.new()
+    let n = lx.src.len()
+    while lx.pos < n {
+        if lx.pos + 3 < n && lx.src.byte(lx.pos) == 92u8 && lx.src.byte(lx.pos + 1) == 34u8
+            && lx.src.byte(lx.pos + 2) == 34u8 && lx.src.byte(lx.pos + 3) == 34u8 {
+            let _ = gql_lex_advance(mut lx)
+            let _ = gql_lex_advance(mut lx)
+            let _ = gql_lex_advance(mut lx)
+            let _ = gql_lex_advance(mut lx)
+            out.push_str("\"\"\"")
+            continue
+        }
+        if lx.pos + 2 < n && lx.src.byte(lx.pos) == 34u8 && lx.src.byte(lx.pos + 1) == 34u8 && lx.src.byte(lx.pos + 2) == 34u8 {
+            let _ = gql_lex_advance(mut lx)
+            let _ = gql_lex_advance(mut lx)
+            let _ = gql_lex_advance(mut lx)
+            let raw = out.to_str() ?? ""
+            return gql_block_string_value(raw)
+        }
+        let b = gql_lex_advance(mut lx)
+        out.push_byte(b)
+    }
+    fail gql_err("Unterminated block string.", .Some(loc))
+}
+
+priv fn gql_lex_string(mut lx: GqlLexer, loc: GqlLoc) -> str fails { GqlError } {
+    let n = lx.src.len()
+    // Check for block string """
+    if lx.pos + 2 < n && lx.src.byte(lx.pos) == 34u8 && lx.src.byte(lx.pos + 1) == 34u8 && lx.src.byte(lx.pos + 2) == 34u8 {
+        let _ = gql_lex_advance(mut lx)
+        let _ = gql_lex_advance(mut lx)
+        let _ = gql_lex_advance(mut lx)
+        return gql_lex_block_string(mut lx, loc)?
+    }
+    // Opening quote
+    let _ = gql_lex_advance(mut lx)
+    let out = std.bytes.Bytes.new()
+    while lx.pos < n {
+        let b = gql_lex_advance(mut lx)
+        if b == 34u8 {
+            return out.to_str() ?? ""
+        }
+        if b == 10u8 || b == 13u8 {
+            fail gql_err("Unterminated string literal.", .Some(loc))
+        }
+        if b == 92u8 {
+            if lx.pos >= n {
+                fail gql_err("Unterminated escape sequence.", .Some(loc))
+            }
+            let esc = gql_lex_advance(mut lx)
+            match esc {
+                34u8 => out.push_byte(34u8)
+                92u8 => out.push_byte(92u8)
+                47u8 => out.push_byte(47u8)
+                98u8 => out.push_byte(8u8)
+                102u8 => out.push_byte(12u8)
+                110u8 => out.push_byte(10u8)
+                114u8 => out.push_byte(13u8)
+                116u8 => out.push_byte(9u8)
+                117u8 => {
+                    let u1 = gql_lex_hex4(mut lx, loc)?
+                    if u1 >= 0xD800u32 && u1 <= 0xDBFFu32 {
+                        if lx.pos + 2 <= n && lx.src.byte(lx.pos) == 92u8 && lx.src.byte(lx.pos + 1) == 117u8 {
+                            let _ = gql_lex_advance(mut lx)
+                            let _ = gql_lex_advance(mut lx)
+                            let u2 = gql_lex_hex4(mut lx, loc)?
+                            if u2 >= 0xDC00u32 && u2 <= 0xDFFFu32 {
+                                let cp = 0x10000u32 + (((u1 - 0xD800u32) << 10u32) | (u2 - 0xDC00u32))
+                                gql_push_utf8(mut out, cp)
+                            } else {
+                                fail gql_err("Invalid unicode surrogate pair.", .Some(loc))
+                            }
+                        } else {
+                            fail gql_err("Invalid unicode surrogate pair.", .Some(loc))
+                        }
+                    } else {
+                        gql_push_utf8(mut out, u1)
+                    }
+                }
+                _ => fail gql_err("Invalid escape character in string.", .Some(loc))
+            }
+        } else {
+            out.push_byte(b)
+        }
+    }
+    fail gql_err("Unterminated string literal.", .Some(loc))
+}
+
+priv fn gql_lex_number(mut lx: GqlLexer, loc: GqlLoc) -> GqlToken fails { GqlError } {
+    let start = lx.pos
+    let n = lx.src.len()
+    let is_float = false
+    if lx.pos < n && lx.src.byte(lx.pos) == 45u8 {
+        let _ = gql_lex_advance(mut lx)
+    }
+    if lx.pos >= n || !gql_is_digit(lx.src.byte(lx.pos)) {
+        fail gql_err("Invalid number literal.", .Some(loc))
+    }
+    if lx.src.byte(lx.pos) == 48u8 {
+        let _ = gql_lex_advance(mut lx)
+        if lx.pos < n && gql_is_digit(lx.src.byte(lx.pos)) {
+            fail gql_err("Invalid leading zero in number literal.", .Some(loc))
+        }
+    } else {
+        while lx.pos < n && gql_is_digit(lx.src.byte(lx.pos)) {
+            let _ = gql_lex_advance(mut lx)
+        }
+    }
+    if lx.pos < n && lx.src.byte(lx.pos) == 46u8 {
+        is_float = true
+        let _ = gql_lex_advance(mut lx)
+        if lx.pos >= n || !gql_is_digit(lx.src.byte(lx.pos)) {
+            fail gql_err("Invalid fractional part in number literal.", .Some(loc))
+        }
+        while lx.pos < n && gql_is_digit(lx.src.byte(lx.pos)) {
+            let _ = gql_lex_advance(mut lx)
+        }
+    }
+    if lx.pos < n && (lx.src.byte(lx.pos) == 101u8 || lx.src.byte(lx.pos) == 69u8) {
+        is_float = true
+        let _ = gql_lex_advance(mut lx)
+        if lx.pos < n && (lx.src.byte(lx.pos) == 43u8 || lx.src.byte(lx.pos) == 45u8) {
+            let _ = gql_lex_advance(mut lx)
+        }
+        if lx.pos >= n || !gql_is_digit(lx.src.byte(lx.pos)) {
+            fail gql_err("Invalid exponent in number literal.", .Some(loc))
+        }
+        while lx.pos < n && gql_is_digit(lx.src.byte(lx.pos)) {
+            let _ = gql_lex_advance(mut lx)
+        }
+    }
+    let sub: view str = lx.src[start..lx.pos]
+    GqlToken {
+        kind: if is_float { .Float } else { .Int }
+        text: sub.to_owned()
+        loc
+    }
+}
+
+priv fn gql_lex_all(src: str) -> Vec<GqlToken> fails { GqlError } {
+    let lx = GqlLexer { src: src.clone(), pos: 0u64, line: 1u64, col: 1u64 }
+    let tokens: Vec<GqlToken> = []
+    let n = lx.src.len()
+    loop {
+        gql_lex_skip_ignored(mut lx)
+        let loc = GqlLoc { line: lx.line, col: lx.col }
+        if lx.pos >= n {
+            tokens.push(GqlToken { kind: .Eof, text: "", loc })
+            break
+        }
+        let b = lx.src.byte(lx.pos)
+        match b {
+            33u8 => { let _ = gql_lex_advance(mut lx); tokens.push(GqlToken { kind: .Bang, text: "!", loc }) }
+            36u8 => { let _ = gql_lex_advance(mut lx); tokens.push(GqlToken { kind: .Dollar, text: "$", loc }) }
+            40u8 => { let _ = gql_lex_advance(mut lx); tokens.push(GqlToken { kind: .LParen, text: "(", loc }) }
+            41u8 => { let _ = gql_lex_advance(mut lx); tokens.push(GqlToken { kind: .RParen, text: ")", loc }) }
+            58u8 => { let _ = gql_lex_advance(mut lx); tokens.push(GqlToken { kind: .Colon, text: ":", loc }) }
+            61u8 => { let _ = gql_lex_advance(mut lx); tokens.push(GqlToken { kind: .Equals, text: "=", loc }) }
+            64u8 => { let _ = gql_lex_advance(mut lx); tokens.push(GqlToken { kind: .At, text: "@", loc }) }
+            91u8 => { let _ = gql_lex_advance(mut lx); tokens.push(GqlToken { kind: .LBracket, text: "[", loc }) }
+            93u8 => { let _ = gql_lex_advance(mut lx); tokens.push(GqlToken { kind: .RBracket, text: "]", loc }) }
+            123u8 => { let _ = gql_lex_advance(mut lx); tokens.push(GqlToken { kind: .LBrace, text: "{", loc }) }
+            125u8 => { let _ = gql_lex_advance(mut lx); tokens.push(GqlToken { kind: .RBrace, text: "}", loc }) }
+            124u8 => { let _ = gql_lex_advance(mut lx); tokens.push(GqlToken { kind: .Pipe, text: "|", loc }) }
+            38u8 => { let _ = gql_lex_advance(mut lx); tokens.push(GqlToken { kind: .Amp, text: "&", loc }) }
+            46u8 => {
+                if lx.pos + 2 < n && lx.src.byte(lx.pos + 1) == 46u8 && lx.src.byte(lx.pos + 2) == 46u8 {
+                    let _ = gql_lex_advance(mut lx)
+                    let _ = gql_lex_advance(mut lx)
+                    let _ = gql_lex_advance(mut lx)
+                    tokens.push(GqlToken { kind: .Spread, text: "...", loc })
+                } else {
+                    fail gql_err("Unexpected '.' in GraphQL query.", .Some(loc))
+                }
+            }
+            34u8 => {
+                let s = gql_lex_string(mut lx, loc)?
+                tokens.push(GqlToken { kind: .Str, text: move s, loc })
+            }
+            _ => {
+                if b == 45u8 || gql_is_digit(b) {
+                    tokens.push(gql_lex_number(mut lx, loc)?)
+                } else if gql_is_name_start(b) {
+                    let start = lx.pos
+                    while lx.pos < n && gql_is_name_cont(lx.src.byte(lx.pos)) {
+                        let _ = gql_lex_advance(mut lx)
+                    }
+                    let sub: view str = lx.src[start..lx.pos]
+                    tokens.push(GqlToken { kind: .Name, text: sub.to_owned(), loc })
+                } else {
+                    fail gql_err("Unexpected character in GraphQL query.", .Some(loc))
+                }
+            }
+        }
+    }
+    tokens
+}
+
+// --- AST ---
+
+priv enum GqlAstValue {
+    Null { loc: GqlLoc }
+    Bool { value: bool, loc: GqlLoc }
+    Int { text: str, loc: GqlLoc }
+    Float { text: str, loc: GqlLoc }
+    Str { value: str, loc: GqlLoc }
+    Enum { name: str, loc: GqlLoc }
+    Var { name: str, loc: GqlLoc }
+    List { items: Vec<GqlAstValue>, loc: GqlLoc }
+    Obj { fields: Vec<(str, GqlAstValue)>, loc: GqlLoc }
+}
+
+priv struct GqlAstArg {
+    priv name: str
+    priv value: GqlAstValue
+    priv loc: GqlLoc
+}
+
+priv struct GqlAstDirective {
+    priv name: str
+    priv args: Vec<GqlAstArg>
+    priv loc: GqlLoc
+}
+
+priv struct GqlAstField {
+    priv alias: Option<str>
+    priv name: str
+    priv args: Vec<GqlAstArg>
+    priv directives: Vec<GqlAstDirective>
+    priv selections: Vec<GqlAstSelection>
+    priv loc: GqlLoc
+}
+
+priv enum GqlAstSelection {
+    Field { field: GqlAstField }
+    FragmentSpread { name: str, directives: Vec<GqlAstDirective>, loc: GqlLoc }
+    InlineFragment { type_condition: Option<str>, directives: Vec<GqlAstDirective>, selections: Vec<GqlAstSelection>, loc: GqlLoc }
+}
+
+priv struct GqlAstVarDef {
+    priv name: str
+    priv type_str: str
+    priv default_value: Option<GqlAstValue>
+    priv loc: GqlLoc
+}
+
+@derive(Copy, Eq, Show)
+priv enum GqlOpKind {
+    Query
+    Mutation
+    Subscription
+}
+
+priv struct GqlAstOperation {
+    priv kind: GqlOpKind
+    priv name: Option<str>
+    priv var_defs: Vec<GqlAstVarDef>
+    priv directives: Vec<GqlAstDirective>
+    priv selections: Vec<GqlAstSelection>
+    priv loc: GqlLoc
+}
+
+priv struct GqlAstFragment {
+    priv name: str
+    priv type_condition: str
+    priv directives: Vec<GqlAstDirective>
+    priv selections: Vec<GqlAstSelection>
+    priv loc: GqlLoc
+}
+
+priv struct GqlDocument {
+    priv operations: Vec<GqlAstOperation>
+    priv fragments: Map<str, GqlAstFragment>
+}
+
+priv struct GqlParser {
+    priv tokens: Vec<GqlToken>
+    priv idx: u64
+}
+
+priv fn gql_peek(p: GqlParser) -> GqlToken {
+    if p.idx < p.tokens.len() {
+        p.tokens[p.idx].clone()
+    } else {
+        GqlToken { kind: .Eof, text: "", loc: GqlLoc { line: 1u64, col: 1u64 } }
+    }
+}
+
+priv fn gql_peek_next(p: GqlParser) -> GqlToken {
+    if p.idx + 1 < p.tokens.len() {
+        p.tokens[p.idx + 1].clone()
+    } else {
+        GqlToken { kind: .Eof, text: "", loc: GqlLoc { line: 1u64, col: 1u64 } }
+    }
+}
+
+priv fn gql_bump(mut p: GqlParser) -> GqlToken {
+    let tok = gql_peek(p)
+    if p.idx < p.tokens.len() {
+        p.idx += 1
+    }
+    tok
+}
+
+priv fn gql_expect(mut p: GqlParser, kind: GqlTokKind, expected: str) -> GqlToken fails { GqlError } {
+    let tok = gql_peek(p)
+    if tok.kind != kind {
+        fail gql_err("Expected ${expected}, found '${tok.text}'.", .Some(tok.loc))
+    }
+    gql_bump(mut p)
+}
+
+priv fn gql_parse_type_ref(mut p: GqlParser, depth: u64) -> str fails { GqlError } {
+    if depth > 32u64 {
+        fail gql_err("Type reference nesting limit exceeded.", .Some(gql_peek(p).loc))
+    }
+    let tok = gql_peek(p)
+    let base = if tok.kind == .LBracket {
+        let _ = gql_bump(mut p)
+        let inner = gql_parse_type_ref(mut p, depth + 1)?
+        let _ = gql_expect(mut p, .RBracket, "']'")?
+        "[${inner}]"
+    } else if tok.kind == .Name {
+        let t = gql_bump(mut p)
+        t.text
+    } else {
+        fail gql_err("Expected type name, found '${tok.text}'.", .Some(tok.loc))
+    }
+    if gql_peek(p).kind == .Bang {
+        let _ = gql_bump(mut p)
+        "${base}!"
+    } else {
+        base
+    }
+}
+
+priv fn gql_parse_value(mut p: GqlParser, allow_var: bool, depth: u64) -> GqlAstValue fails { GqlError } {
+    if depth > 64u64 {
+        fail gql_err("Input value nesting limit exceeded.", .Some(gql_peek(p).loc))
+    }
+    let tok = gql_peek(p)
+    match tok.kind {
+        .Dollar => {
+            if !allow_var {
+                fail gql_err("Variables are not allowed in constant values.", .Some(tok.loc))
+            }
+            let _ = gql_bump(mut p)
+            let name = gql_expect(mut p, .Name, "variable name")?
+            .Var { name: name.text, loc: tok.loc }
+        }
+        .Int => {
+            let t = gql_bump(mut p)
+            .Int { text: t.text, loc: t.loc }
+        }
+        .Float => {
+            let t = gql_bump(mut p)
+            .Float { text: t.text, loc: t.loc }
+        }
+        .Str => {
+            let t = gql_bump(mut p)
+            .Str { value: t.text, loc: t.loc }
+        }
+        .Name => {
+            let t = gql_bump(mut p)
+            match t.text {
+                "true" => .Bool { value: true, loc: t.loc }
+                "false" => .Bool { value: false, loc: t.loc }
+                "null" => .Null { loc: t.loc }
+                _ => .Enum { name: t.text, loc: t.loc }
+            }
+        }
+        .LBracket => {
+            let _ = gql_bump(mut p)
+            let items: Vec<GqlAstValue> = []
+            while gql_peek(p).kind != .RBracket {
+                if gql_peek(p).kind == .Eof {
+                    fail gql_err("Unterminated list value.", .Some(tok.loc))
+                }
+                items.push(gql_parse_value(mut p, allow_var, depth + 1)?)
+            }
+            let _ = gql_expect(mut p, .RBracket, "']'")?
+            .List { items: move items, loc: tok.loc }
+        }
+        .LBrace => {
+            let _ = gql_bump(mut p)
+            let fields: Vec<(str, GqlAstValue)> = []
+            while gql_peek(p).kind != .RBrace {
+                if gql_peek(p).kind == .Eof {
+                    fail gql_err("Unterminated object value.", .Some(tok.loc))
+                }
+                let fname = gql_expect(mut p, .Name, "input field name")?
+                let _ = gql_expect(mut p, .Colon, "':'")?
+                let fval = gql_parse_value(mut p, allow_var, depth + 1)?
+                fields.push((fname.text, move fval))
+            }
+            let _ = gql_expect(mut p, .RBrace, "'}'")?
+            .Obj { fields: move fields, loc: tok.loc }
+        }
+        _ => fail gql_err("Unexpected token '${tok.text}' in value.", .Some(tok.loc))
+    }
+}
+
+priv fn gql_parse_args(mut p: GqlParser) -> Vec<GqlAstArg> fails { GqlError } {
+    if gql_peek(p).kind != .LParen {
+        return []
+    }
+    let open = gql_bump(mut p)
+    let args: Vec<GqlAstArg> = []
+    if gql_peek(p).kind == .RParen {
+        fail gql_err("Empty argument list is not valid GraphQL.", .Some(open.loc))
+    }
+    while gql_peek(p).kind != .RParen {
+        if gql_peek(p).kind == .Eof {
+            fail gql_err("Unterminated argument list.", .Some(open.loc))
+        }
+        let name = gql_expect(mut p, .Name, "argument name")?
+        let _ = gql_expect(mut p, .Colon, "':'")?
+        let val = gql_parse_value(mut p, true, 0u64)?
+        args.push(GqlAstArg { name: name.text, value: move val, loc: name.loc })
+    }
+    let _ = gql_expect(mut p, .RParen, "')'")?
+    args
+}
+
+priv fn gql_parse_directives(mut p: GqlParser) -> Vec<GqlAstDirective> fails { GqlError } {
+    let dirs: Vec<GqlAstDirective> = []
+    while gql_peek(p).kind == .At {
+        let at = gql_bump(mut p)
+        let name = gql_expect(mut p, .Name, "directive name")?
+        let args = gql_parse_args(mut p)?
+        dirs.push(GqlAstDirective { name: name.text, args: move args, loc: at.loc })
+    }
+    dirs
+}
+
+priv fn gql_parse_selection_set(mut p: GqlParser, depth: u64) -> Vec<GqlAstSelection> fails { GqlError } {
+    if depth > 64u64 {
+        fail gql_err("Query exceeds maximum parser nesting depth.", .Some(gql_peek(p).loc))
+    }
+    let open = gql_expect(mut p, .LBrace, "'{'")?
+    let items: Vec<GqlAstSelection> = []
+    if gql_peek(p).kind == .RBrace {
+        fail gql_err("Selection set cannot be empty.", .Some(open.loc))
+    }
+    while gql_peek(p).kind != .RBrace {
+        let tok = gql_peek(p)
+        if tok.kind == .Eof {
+            fail gql_err("Unterminated selection set.", .Some(open.loc))
+        }
+        if tok.kind == .Spread {
+            let spread = gql_bump(mut p)
+            let next = gql_peek(p)
+            if next.kind == .Name && next.text != "on" {
+                let fname = gql_bump(mut p)
+                let dirs = gql_parse_directives(mut p)?
+                items.push(.FragmentSpread { name: fname.text, directives: move dirs, loc: spread.loc })
+            } else {
+                let type_cond: Option<str> = if next.kind == .Name && next.text == "on" {
+                    let _ = gql_bump(mut p)
+                    let tc = gql_expect(mut p, .Name, "type condition")?
+                    .Some(tc.text)
+                } else {
+                    .None
+                }
+                let dirs = gql_parse_directives(mut p)?
+                let sels = gql_parse_selection_set(mut p, depth + 1)?
+                items.push(.InlineFragment {
+                    type_condition: move type_cond
+                    directives: move dirs
+                    selections: move sels
+                    loc: spread.loc
+                })
+            }
+        } else {
+            let first = gql_expect(mut p, .Name, "field name")?
+            let alias: Option<str> = .None
+            let name = first.text.clone()
+            if gql_peek(p).kind == .Colon {
+                let _ = gql_bump(mut p)
+                let real = gql_expect(mut p, .Name, "field name after alias")?
+                alias = .Some(first.text)
+                name = real.text
+            }
+            let args = gql_parse_args(mut p)?
+            let dirs = gql_parse_directives(mut p)?
+            let sels: Vec<GqlAstSelection> = if gql_peek(p).kind == .LBrace {
+                gql_parse_selection_set(mut p, depth + 1)?
+            } else {
+                []
+            }
+            items.push(.Field {
+                field: GqlAstField {
+                    alias: move alias
+                    name: move name
+                    args: move args
+                    directives: move dirs
+                    selections: move sels
+                    loc: first.loc
+                }
+            })
+        }
+    }
+    let _ = gql_expect(mut p, .RBrace, "'}'")?
+    items
+}
+
+priv fn gql_parse_var_defs(mut p: GqlParser) -> Vec<GqlAstVarDef> fails { GqlError } {
+    if gql_peek(p).kind != .LParen {
+        return []
+    }
+    let open = gql_bump(mut p)
+    let defs: Vec<GqlAstVarDef> = []
+    if gql_peek(p).kind == .RParen {
+        fail gql_err("Empty variable definitions list.", .Some(open.loc))
+    }
+    while gql_peek(p).kind != .RParen {
+        if gql_peek(p).kind == .Eof {
+            fail gql_err("Unterminated variable definitions.", .Some(open.loc))
+        }
+        let dollar = gql_expect(mut p, .Dollar, "'$'")?
+        let name = gql_expect(mut p, .Name, "variable name")?
+        let _ = gql_expect(mut p, .Colon, "':'")?
+        let type_str = gql_parse_type_ref(mut p, 0u64)?
+        let default_value: Option<GqlAstValue> = if gql_peek(p).kind == .Equals {
+            let _ = gql_bump(mut p)
+            .Some(gql_parse_value(mut p, false, 0u64)?)
+        } else {
+            .None
+        }
+        let _dirs = gql_parse_directives(mut p)?
+        defs.push(GqlAstVarDef {
+            name: name.text
+            type_str: move type_str
+            default_value: move default_value
+            loc: dollar.loc
+        })
+    }
+    let _ = gql_expect(mut p, .RParen, "')'")?
+    defs
+}
+
+/// Parse a GraphQL executable document into operations and fragments.
+priv fn gql_parse_document(src: str) -> GqlDocument fails { GqlError } {
+    let tokens = gql_lex_all(src)?
+    let p = GqlParser { tokens: move tokens, idx: 0u64 }
+    let operations: Vec<GqlAstOperation> = []
+    let fragments: Map<str, GqlAstFragment> = Map.new()
+
+    if gql_peek(p).kind == .Eof {
+        fail gql_err("Empty GraphQL query.", .Some(gql_peek(p).loc))
+    }
+
+    while gql_peek(p).kind != .Eof {
+        let tok = gql_peek(p)
+        if tok.kind == .LBrace {
+            let sels = gql_parse_selection_set(mut p, 0u64)?
+            operations.push(GqlAstOperation {
+                kind: .Query
+                name: .None
+                var_defs: []
+                directives: []
+                selections: move sels
+                loc: tok.loc
+            })
+        } else if tok.kind == .Name && tok.text == "fragment" {
+            let _ = gql_bump(mut p)
+            let fname = gql_expect(mut p, .Name, "fragment name")?
+            if fname.text == "on" {
+                fail gql_err("Fragment name cannot be 'on'.", .Some(fname.loc))
+            }
+            let on_tok = gql_expect(mut p, .Name, "'on'")?
+            if on_tok.text != "on" {
+                fail gql_err("Expected 'on' in fragment definition.", .Some(on_tok.loc))
+            }
+            let tc = gql_expect(mut p, .Name, "type condition")?
+            let dirs = gql_parse_directives(mut p)?
+            let sels = gql_parse_selection_set(mut p, 0u64)?
+            if fragments.contains(fname.text) {
+                fail gql_err("Duplicate fragment definition '${fname.text}'.", .Some(fname.loc))
+            }
+            let frag = GqlAstFragment {
+                name: fname.text.clone()
+                type_condition: tc.text
+                directives: move dirs
+                selections: move sels
+                loc: tok.loc
+            }
+            fragments.insert(fname.text, move frag)
+        } else if tok.kind == .Name && (tok.text == "query" || tok.text == "mutation" || tok.text == "subscription") {
+            let op_tok = gql_bump(mut p)
+            let kind: GqlOpKind = match op_tok.text {
+                "mutation" => .Mutation
+                "subscription" => .Subscription
+                _ => .Query
+            }
+            let op_name: Option<str> = if gql_peek(p).kind == .Name {
+                .Some(gql_bump(mut p).text)
+            } else {
+                .None
+            }
+            let var_defs = gql_parse_var_defs(mut p)?
+            let dirs = gql_parse_directives(mut p)?
+            let sels = gql_parse_selection_set(mut p, 0u64)?
+            operations.push(GqlAstOperation {
+                kind
+                name: move op_name
+                var_defs: move var_defs
+                directives: move dirs
+                selections: move sels
+                loc: op_tok.loc
+            })
+        } else {
+            fail gql_err("Unexpected token '${tok.text}' at top level.", .Some(tok.loc))
+        }
+    }
+
+    GqlDocument { operations: move operations, fragments }
+}

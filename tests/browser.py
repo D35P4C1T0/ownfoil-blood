@@ -466,6 +466,7 @@ async function testLibrary() {
     pathname: '/admin',
     fetchImpl: async (url, init = {}) => {
       calls.push([init.method || 'GET', url, init.body ? JSON.parse(init.body) : null]);
+      if (url === '/api/titles') return jsonResp({games:[{owned:true,app_id:'0100000000000001',name:'Alpha <script>title</script>'}]});
       if (url === '/api/catalog') {
         return jsonResp({
           entries: [
@@ -497,6 +498,7 @@ async function testLibrary() {
   assert.equal(links[0].href, '/api/get_game/1');
   // XSS filename is strictly textContent.
   assert.ok(rows[0].textContent.includes(xssName));
+  assert.ok(rows[0].textContent.includes('Alpha <script>title</script>'));
 
   // Filter by kind
   env.doc.getElementById('kind').value = 'update';
@@ -545,6 +547,11 @@ async function testSettings() {
       if (method === 'GET' && url === '/api/settings') return jsonResp(state);
       if (method === 'GET' && url === '/api/settings/library/paths') return jsonResp({ success: true, errors: [], paths: state.library.paths });
       if (method === 'GET' && url === '/api/users') return jsonResp(users);
+      if (method === 'POST' && url === '/api/settings/titles') {
+        state.titles=body;
+        return jsonResp({success:true});
+      }
+      if (method === 'POST' && url === '/api/settings/titledb/refresh') return jsonResp({success:true,id:1});
       if (method === 'POST' && url === '/api/settings/shop') {
         assert.deepEqual(Object.keys(body).sort(), ['host', 'motd', 'name', 'public']);
         Object.assign(state.shop, body);
@@ -593,6 +600,16 @@ async function testSettings() {
   assert.equal(env.doc.getElementById('services').elements.discovery.checked, true);
   assert.equal(env.doc.getElementById('watcher').elements.enabled.checked, true);
   assert.equal(env.doc.getElementById('watcher').elements.polling_interval.value, '45');
+
+  env.doc.getElementById('area').value='JP';
+  env.doc.getElementById('language').value='ja';
+  await env.doc.getElementById('locale').dispatch('submit');
+  await flush();
+  assert.equal(state.titles.region,'JP');
+  assert.equal(state.titles.language,'ja');
+  await env.doc.getElementById('refresh-titles').dispatch('submit');
+  await flush();
+  assert.ok(calls.some(([method,url])=>method==='POST'&&url==='/api/settings/titledb/refresh'));
 
   // Submit Shop
   shopForm.elements.name.value = 'Updated Shop';
@@ -714,6 +731,7 @@ async function testStats() {
   const env = createEnv(pages.stats.html, {
     pathname: '/admin/stats',
     fetchImpl: async (url) => {
+      if (url === '/api/activity') return jsonResp({workers:[{name:'Library worker',status:'idle'}],stats:{totalFiles:3}});
       assert.equal(url, '/api/catalog');
       return jsonResp({
         entries: [
@@ -726,6 +744,7 @@ async function testStats() {
   });
   env.run(pages.stats.scripts[1]);
   await flush();
+  assert.ok(env.doc.getElementById('workers').textContent.includes('Library worker · idle'));
   const totalsText = env.doc.getElementById('totals').textContent;
   assert.ok(totalsText.includes('Total files3'), totalsText);
   assert.ok(totalsText.includes('Unique titles2'), totalsText);

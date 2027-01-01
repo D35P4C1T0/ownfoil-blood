@@ -51,6 +51,8 @@ pub struct Config {
     pub db_path: str = "./data/ownfoil.db"
     pub keys_path: str = "./config/keys.txt"
     pub titledb_enabled: bool = true
+    pub local_media_enabled: bool = true
+    pub auto_refresh: bool = false
     pub titledb_region: str = "US"
     pub titledb_language: str = "en"
     pub titledb_refresh_interval: str = "24h"

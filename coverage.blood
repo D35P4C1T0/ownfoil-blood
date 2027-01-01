@@ -1,0 +1,71 @@
+namespace ownfoil
+
+// Index optional TitleDB sidecars once per publication. Avoid joining every
+// title to every CNMT while resolving GraphQL fields.
+priv fn link_artifacts(mut db: TitleDb) {
+    let dlc: Map<str, Vec<std.json.Value>> = Map.new()
+    for key in db.cnmts.keys_view() {
+        let .Some(rows) = db.cnmts.get_view(key) else { continue }
+        for item in rows {
+            let .Some(base) = item.base_title_id else { continue }
+            if titledb_cnmt_is_dlc_for(item, base) {
+                dlc.push_entry(base.clone(), gd_obj_from_pairs([
+                    ("appId", gd_str(item.title_id.clone()))
+                    ("version", gd_u64(item.version ?? 0))
+                ]))
+            }
+        }
+    }
+    let ids = db.records.keys()
+    for id in ids {
+        if !db.versions.contains_str(id) && !dlc.contains_str(id) { continue }
+        let raw = db.records.get_cloned_str(id) ?? continue
+        let record = std.json.Value.parse(raw) ?? continue
+        if db.versions.get_view(id) is .Some(info) {
+            let versions: Vec<std.json.Value> = []
+            for v in info.versions {
+                let date: std.json.Value = if info.release_dates.lookup("$v") is .Some(day) { gd_str(day.clone()) } else { .Null }
+                versions.push(gd_obj_from_pairs([("version", gd_u64(v)), ("releaseDate", move date)]))
+            }
+            record = gd_obj_set(record, "availableVersions", gd_list_from_vec(move versions))
+        }
+        if dlc.remove(id) is .Some(items) {
+            record = gd_obj_set(record, "availableDlc", gd_list_from_vec(move items))
+        }
+        db.records.insert(id.clone(), record.encode())
+    }
+}
+
+// One pass over the library and one over the optional content manifest.
+priv fn title_totals(mut stats: LibraryStats, db: TitleDb, files: Vec<Game>) {
+    let owned: Map<str, u64> = Map.new()
+    let bases: Set<str> = Set.new()
+    let incomplete: Set<str> = Set.new()
+    let outdated: Set<str> = Set.new()
+    for file in files {
+        let .Some(id) = file.title_id else { continue }
+        if file.kind == "base" { let _ = bases.insert(id.clone()) }
+        let best = std.num.max(owned.lookup(id) ?? 0, file.version ?? 0)
+        owned.insert(id.clone(), best)
+    }
+    for id in db.cnmts.keys_view() {
+        let .Some(rows) = db.cnmts.get_view(id) else { continue }
+        for row in rows {
+            let .Some(base) = row.base_title_id else { continue }
+            if !bases.contains(base) { continue }
+            if owned.lookup(id) is .Some(v) && v >= (row.version ?? 0) { continue }
+            if titledb_cnmt_is_dlc_for(row, base) { let _ = incomplete.insert(base.clone()) }
+            if titledb_cnmt_is_update_for(row, base) { let _ = outdated.insert(base.clone()) }
+        }
+    }
+    for base in bases.items_view() {
+        if !incomplete.contains(base) { stats.complete_titles += 1 }
+        if outdated.contains(base) { continue }
+        if titledb_latest_version(db, base) is .Some(latest) {
+            let update = titledb_update_id_for_base(base) ?? continue
+            let version = owned.lookup(update) ?? continue
+            if version < latest { continue }
+        }
+        stats.up_to_date_titles += 1
+    }
+}

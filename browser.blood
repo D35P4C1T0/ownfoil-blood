@@ -184,7 +184,7 @@ function draw(){
   const query=byId('search').value.trim().toLowerCase();
   const kind=byId('kind').value;
   const key=byId('sort').value;
-  const matches=entries.filter(e=>(!kind||e.kind===kind)&&(String(e.name||'')+' '+String(e.title_id||'')).toLowerCase().includes(query));
+  const matches=entries.filter(e=>(!kind||e.kind===kind)&&(String(e.name||'')+' '+String(e.displayName||'')+' '+String(e.title_id||'')).toLowerCase().includes(query));
   matches.sort((a,b)=>key==='name'?String(a.name||'').localeCompare(String(b.name||'')):Number(b[key]||0)-Number(a[key]||0));
   byId('count').textContent=matches.length+' of '+entries.length+' files';
   const notice=byId('notice');
@@ -199,7 +199,7 @@ function draw(){
     const titleRow=document.createElement('div');
     titleRow.className='entry-title';
     const nameEl=document.createElement('span');
-    nameEl.textContent=String(e.name||'Unnamed file');
+    nameEl.textContent=String(e.displayName||e.name||'Unnamed file');
     const badge=document.createElement('span');
     const k=String(e.kind||'unknown').toLowerCase();
     badge.className='badge'+(k==='base'?' ok':k==='update'?' warn':'');
@@ -208,6 +208,7 @@ function draw(){
     const meta=document.createElement('div');
     meta.className='entry-meta';
     const parts=[
+      e.displayName?e.name:'',
       e.title_id?String(e.title_id):'',
       e.version!=null?'v'+String(e.version):'',
       formatBytes(e.size)
@@ -237,6 +238,15 @@ async function load(){
     const data=await res.json();
     entries=Array.isArray(data.entries)?data.entries:(Array.isArray(data.files)?data.files:[]);
     draw();
+    const titles=await fetch('/api/titles',{credentials:'same-origin'}).then(r=>r.ok?r.json():null).catch(()=>null);
+    if(Array.isArray(titles?.games)){
+      const names=new Map(titles.games.filter(g=>g.owned&&g.name).map(g=>[g.app_id,g.name]));
+      for(const entry of entries){
+        const name=names.get(entry.title_id);
+        if(name&&name!==entry.name)entry.displayName=name;
+      }
+      draw();
+    }
   }catch(err){
     notice.hidden=false;
     notice.textContent=err&&err.message?err.message:'Unable to load the library. Try refreshing.';

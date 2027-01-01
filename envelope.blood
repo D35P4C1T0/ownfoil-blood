@@ -28,7 +28,7 @@ priv fn client_headers(req: http.Request) -> Vec<(str, str)> {
     headers
 }
 
-priv fn shop_reply(cfg: Config, games: Vec<Game>, req: http.Request, query: str, mut sections: str) -> http.Response needs { OpenSsl } {
+priv fn shop_reply(cfg: Config, games: Vec<Game>, req: http.Request, query: str, mut sections: str, db: TitleDb, accounts_state: Accounts) -> http.Response needs { OpenSsl, std.sys.Fs, std.sys.Clock } {
     let headers = client_headers(req)
     let client = identify_client(headers)
     if cfg.tinfoil_only_mode && client != .Tinfoil { return http.Response.empty(403) }
@@ -37,8 +37,8 @@ priv fn shop_reply(cfg: Config, games: Vec<Game>, req: http.Request, query: str,
     let body = if req.route_id == 11 {
         let limit = sections_limit_for_client(games.len(), query, headers)
         if limit == 50 {
-            cached_json(mut sections) { sections_json_with_limit(games, 50) }
-        } else { sections_json_with_limit(games, limit) }
+            cached_json(mut sections) { metadata_sections(games, 50, db) }
+        } else { metadata_sections(games, limit, db) }
     } else {
         if client == .Sphaira {
             return http.Response.ok(sphaira_listing_html(games, path)).with_content_type("text/html; charset=utf-8")
@@ -47,11 +47,35 @@ priv fn shop_reply(cfg: Config, games: Vec<Game>, req: http.Request, query: str,
             if path != "/" { return redirect("/") }
             return http.Response.ok(library_page()).with_content_type("text/html; charset=utf-8")
         }
+        let referrer: Option<str> = .None
+        if !cfg.shop_host.is_empty() && (client == .CyberFoil || client == .Tinfoil) {
+            let host = req.header("host") ?? ""
+            if host != cfg.shop_host { return client_error_response(client, "Incorrect URL referrer detected: $host.") }
+            let key = req.header("hauth") ?? ""
+            let label = if client == .Tinfoil { "tinfoil" } else { "cyberfoil" }
+            let file = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(host).view_of()))
+            let path = std.path.join(cfg.data_dir, "blood-$label-$file.hauth")
+            let digest = std.crypto.sha256(std.bytes.of_str(key).view_of())
+            let bound = if std.sys.Fs.exists(path) ?? return http.Response.empty(500) {
+                let saved = std.sys.Fs.read_regular_bounded_nofollow(path, 64) ?? return http.Response.empty(500)
+                if !std.crypto.ct_eq(saved.view_of(), std.bytes.of_str(std.enc.hex_32(digest)).view_of()) {
+                    return client_error_response(client, "Incorrect Hauth for URL `$host`.")
+                }
+                true
+            } else if !key.is_empty() && req.header("authorization").is_some() && session_cookie(req).is_empty() && allowed(cfg, accounts_state, req, .Admin) {
+                std.sys.Fs.write_atomic(path, std.enc.hex_32(digest)) ?? return client_error_response(client, "Failed to persist Hauth.")
+                true
+            } else { false }
+            if bound {
+                let scheme = if std.text.eq_ignore_ascii_case(req.header("x-forwarded-proto") ?? "", "https") { "https" } else { "http" }
+                referrer = .Some("${scheme}://${host}")
+            }
+        }
         if req.route_id == 17 {
             let kind = req.param(0) ?? ""
             if kind != "base" && kind != "update" && kind != "dlc" && kind != "multi" { return http.Response.empty(404) }
-            shop_json(filter_games(games, kind), cfg.motd)
-        } else { shop_json(games, cfg.motd) }
+            shop_json_with_referrer(filter_games(games, kind), cfg.motd, referrer)
+        } else { shop_json_with_referrer(games, cfg.motd, referrer) }
     }
     if client == .Tinfoil && cfg.effective_encrypt() {
         let pem = if cfg.shop_public_key.is_empty() { default_tinfoil_public_key() } else { cfg.shop_public_key.clone() }

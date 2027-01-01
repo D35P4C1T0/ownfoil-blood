@@ -1,0 +1,189 @@
+namespace ownfoil
+
+test "parse_refresh_interval_seconds parses humantime durations and rejects disabled or invalid values" {
+    assert parse_refresh_interval_seconds("24h") == .Some(86400)
+    assert parse_refresh_interval_seconds("12h") == .Some(43200)
+    assert parse_refresh_interval_seconds("30m") == .Some(1800)
+    assert parse_refresh_interval_seconds("45s") == .Some(45)
+    assert parse_refresh_interval_seconds("1h30m") == .Some(5400)
+    assert parse_refresh_interval_seconds("2 days 30 min") == .Some(174600)
+    assert parse_refresh_interval_seconds("1w") == .Some(604800)
+    assert parse_refresh_interval_seconds("3600") == .Some(3600)
+    assert parse_refresh_interval_seconds("0") == .None
+    assert parse_refresh_interval_seconds("0h") == .None
+    assert parse_refresh_interval_seconds("off") == .None
+    assert parse_refresh_interval_seconds("disabled") == .None
+    assert parse_refresh_interval_seconds("none") == .None
+    assert parse_refresh_interval_seconds("") == .None
+    assert parse_refresh_interval_seconds("-5m") == .None
+    assert parse_refresh_interval_seconds("12x") == .None
+    assert parse_refresh_interval_seconds("99999999999999999999d") == .None
+}
+
+test "refresh_due never enables automatic network refresh unless cfg.auto_refresh is true" {
+    let default_cfg = Config {}
+    assert !default_cfg.auto_refresh
+    assert !refresh_due(default_cfg, TaskLog {}, 1_700_000_000)
+
+    let disabled_titledb = Config { auto_refresh: true, titledb_enabled: false }
+    assert !refresh_due(disabled_titledb, TaskLog {}, 1_700_000_000)
+
+    let zero_interval = Config { auto_refresh: true, titledb_refresh_interval: "0" }
+    assert !refresh_due(zero_interval, TaskLog {}, 1_700_000_000)
+
+    let bad_interval = Config { auto_refresh: true, titledb_refresh_interval: "never" }
+    assert !refresh_due(bad_interval, TaskLog {}, 1_700_000_000)
+
+    let enabled_cfg = Config { auto_refresh: true, titledb_refresh_interval: "24h" }
+    assert !refresh_due(enabled_cfg, TaskLog {}, -1)
+    assert refresh_due(enabled_cfg, TaskLog {}, 1_700_000_000)
+}
+
+test "refresh_due enforces interval, failed retry backoff, active dedup, and evicted history" {
+    let cfg = Config { auto_refresh: true, titledb_refresh_interval: "24h" }
+
+    // Active running or immediate queued refresh prevents duplicate queueing.
+    let running = TaskLog {
+        next_id: 2
+        tasks: [ScanJob { id: 1, name: "titledb_refresh", status: "running", started_at: .Some(1000) }]
+    }
+    assert !refresh_due(cfg, running, 100_000)
+
+    let queued_now = TaskLog {
+        next_id: 2
+        tasks: [ScanJob { id: 1, name: "titledb_refresh", status: "queued" }]
+    }
+    assert !refresh_due(cfg, queued_now, 100_000)
+
+    // Future-scheduled queued refresh is due only when now >= run_after.
+    let queued_later = TaskLog {
+        next_id: 2
+        tasks: [ScanJob { id: 1, name: "titledb_refresh", status: "queued", run_after: .Some(5000) }]
+    }
+    assert !refresh_due(cfg, queued_later, 4999)
+    assert refresh_due(cfg, queued_later, 5000)
+
+    // Completed refresh waits full 24h interval.
+    let completed = TaskLog {
+        next_id: 2
+        tasks: [ScanJob { id: 1, name: "titledb_refresh", status: "completed", completed_at: .Some(10_000) }]
+    }
+    assert !refresh_due(cfg, completed, 9_999)
+    assert !refresh_due(cfg, completed, 10_000 + 86_399)
+    assert refresh_due(cfg, completed, 10_000 + 86_400)
+
+    // Failed refresh retries after 1h (3600s) when interval is 24h.
+    let failed = TaskLog {
+        next_id: 2
+        tasks: [ScanJob { id: 1, name: "titledb_refresh", status: "failed", completed_at: .Some(10_000) }]
+    }
+    assert !refresh_due(cfg, failed, 10_000 + 3599)
+    assert refresh_due(cfg, failed, 10_000 + 3600)
+
+    // Failed refresh with shorter configured interval (10m) retries after 10m, not 1h.
+    let fast_cfg = Config { auto_refresh: true, titledb_refresh_interval: "10m" }
+    assert !refresh_due(fast_cfg, failed, 10_000 + 599)
+    assert refresh_due(fast_cfg, failed, 10_000 + 600)
+
+    // Ring-buffer evicted refresh still honored via TaskLog.last_refresh_at.
+    let evicted = TaskLog { next_id: 120, tasks: [], last_refresh_at: .Some(20_000), last_refresh_ok: true }
+    assert !refresh_due(cfg, evicted, 20_000 + 1000)
+    assert refresh_due(cfg, evicted, 20_000 + 86_400)
+}
+
+test "schedule_titledb_job retries failures after 1h, promotes on manual queue_refresh, and clears on disable" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/sched")?
+        let cfg = Config {
+            data_dir: "/sched"
+            auto_refresh: true
+            titledb_enabled: true
+            titledb_refresh_interval: "12h"
+        }
+        let log = TaskLog {
+            next_id: 2
+            tasks: [ScanJob { id: 1, name: "titledb_refresh", status: "failed", completed_at: .Some(10_000) }]
+        }
+        save_tasks("/sched", log)?
+
+        let s1 = schedule_titledb_job(cfg, log, 10_000, false)?
+        assert s1.tasks.len() == 2
+        assert s1.tasks[1].name == "titledb_refresh"
+        assert s1.tasks[1].status == "queued"
+        assert s1.tasks[1].run_after == .Some(13_600)
+
+        // Calling again does not duplicate.
+        let s2 = schedule_titledb_job(cfg, s1, 10_050, false)?
+        assert s2.tasks.len() == 2
+
+        // Rescheduling with changed interval updates run_after.
+        let shorter = Config {
+            data_dir: "/sched"
+            auto_refresh: true
+            titledb_enabled: true
+            titledb_refresh_interval: "15m"
+        }
+        let s3 = schedule_titledb_job(shorter, s2, 10_100, true)?
+        assert s3.tasks[1].run_after == .Some(11_000)
+
+        // Manual queue_refresh promotes it immediately.
+        let promoted = queue_refresh(shorter, s3)?
+        assert promoted.tasks.len() == 2
+        assert promoted.tasks[1].run_after.is_none()
+
+        // Disabling interval removes future-scheduled jobs but keeps immediate manual jobs.
+        let with_future = TaskLog {
+            next_id: 4
+            tasks: [
+                ScanJob { id: 2, name: "titledb_refresh", status: "queued" }
+                ScanJob { id: 3, name: "titledb_refresh", status: "queued", run_after: .Some(50_000) }
+            ]
+        }
+        let off_cfg = Config { data_dir: "/sched", auto_refresh: true, titledb_refresh_interval: "0" }
+        let cleaned = schedule_titledb_job(off_cfg, with_future, 10_200, true)?
+        assert cleaned.tasks.len() == 1
+        assert cleaned.tasks[0].id == 2
+    }
+}
+
+test "scan_due, scheduled_jobs, and timestamp helpers" {
+    let cfg = Config {
+        roots: ["/games"]
+        watcher_enabled: true
+        scan_interval_seconds: 60
+        auto_refresh: true
+        titledb_refresh_interval: "6h"
+    }
+    assert scan_due(cfg, .None, 1000)
+    assert !scan_due(cfg, .Some(1000), 1059)
+    assert scan_due(cfg, .Some(1000), 1060)
+
+    let disabled_watcher = Config { roots: ["/games"], watcher_enabled: false, scan_interval_seconds: 60 }
+    assert !scan_due(disabled_watcher, .None, 1000)
+
+    let log = TaskLog {
+        next_id: 3
+        tasks: [
+            ScanJob { id: 1, name: "scan_library", status: "completed", completed_at: .Some(1000) }
+            ScanJob { id: 2, name: "titledb_refresh", status: "completed", completed_at: .Some(1000) }
+        ]
+    }
+    let jobs = scheduled_jobs(cfg, log, 1050)
+    assert jobs.len() == 2
+    assert jobs[0].name == "scan_library"
+    assert jobs[0].enabled
+    assert jobs[0].next_run_at == .Some(1060)
+    assert !jobs[0].due
+    assert jobs[1].name == "titledb_refresh"
+    assert jobs[1].enabled
+    assert jobs[1].interval_seconds == .Some(21_600)
+    assert jobs[1].next_run_at == .Some(22_600)
+    assert !jobs[1].due
+
+    let ts = parse_timestamp_epoch("2026-09-16 10:00:00")
+    assert ts == parse_timestamp_epoch("2026-09-16T10:00:00Z")
+    assert ts.is_some()
+    let .Some(epoch) = ts else { assert false }
+    assert format_epoch_rfc3339(epoch) == "2026-09-16T10:00:00Z"
+    assert parse_timestamp_epoch("not-a-date").is_none()
+}

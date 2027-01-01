@@ -1,0 +1,490 @@
+namespace ownfoil
+
+// Worker activity snapshots and library/task/scheduler statistics.
+// Compatible with upstream ownfoil-rs (`http/activity.rs`, `http/graph_data.rs`, `http/stats.html`)
+// and Blood's realtime snapshot parser (`realtime.blood::parse_realtime_snapshot`).
+
+@derive(Eq, Show)
+priv struct WorkerActivity {
+    priv id: u64
+    priv alive: bool = true
+    priv status: str = "idle"
+    priv current_task: Option<ScanJob> = .None
+}
+
+@derive(Eq, Show, std.Json)
+priv struct StatBucket {
+    priv key: str
+    priv count: u64 = 0
+    priv size: u64 = 0
+}
+
+@derive(Eq, Show, std.Json)
+priv struct LibraryStatBucket {
+    priv key: str
+    priv count: u64 = 0
+    priv size: u64 = 0
+    priv available: bool = true
+}
+
+@derive(Eq, Show, std.Json)
+priv struct AppTypeStat {
+    priv key: str
+    priv count: u64 = 0
+    priv owned: u64 = 0
+}
+
+@derive(Eq, Show, std.Json)
+priv struct VerificationStat {
+    priv status: str
+    priv count: u64 = 0
+    priv size: u64 = 0
+}
+
+@derive(Copy, Eq, Show, std.Json)
+priv struct TaskSummaryStats {
+    priv total: u64 = 0
+    priv queued: u64 = 0
+    priv running: u64 = 0
+    priv completed: u64 = 0
+    priv failed: u64 = 0
+    priv cancelled: u64 = 0
+    priv interrupted: u64 = 0
+    priv active: u64 = 0
+}
+
+@derive(Copy, Eq, Show, std.Json)
+priv struct WorkerSummaryStats {
+    priv total: u64 = 0
+    priv busy: u64 = 0
+    priv idle: u64 = 0
+}
+
+@derive(Eq, Show)
+priv struct LibraryStats {
+    priv total_files: u64 = 0
+    priv total_size: u64 = 0
+    priv identified_files: u64 = 0
+    priv unidentified_files: u64 = 0
+    priv total_titles: u64 = 0
+    priv owned_titles: u64 = 0
+    priv complete_titles: u64 = 0
+    priv up_to_date_titles: u64 = 0
+    priv total_apps: u64 = 0
+    priv owned_apps: u64 = 0
+    priv base_count: u64 = 0
+    priv update_count: u64 = 0
+    priv dlc_count: u64 = 0
+    priv unknown_count: u64 = 0
+    priv apps_by_type: Vec<AppTypeStat> = []
+    priv files_by_kind: Vec<StatBucket> = []
+    priv files_by_extension: Vec<StatBucket> = []
+    priv files_by_library: Vec<LibraryStatBucket> = []
+    priv files_by_verification_status: Vec<VerificationStat> = []
+    priv tasks: TaskSummaryStats = TaskSummaryStats {}
+    priv workers: WorkerSummaryStats = WorkerSummaryStats {}
+}
+
+priv fn build_workers(log: TaskLog) -> Vec<WorkerActivity> {
+    let max_worker: u64 = 1
+    for task in log.tasks {
+        if task.status == "running" {
+            let wid = task.worker_id ?? 1
+            if wid > max_worker {
+                max_worker = wid
+            }
+        }
+    }
+    let out: Vec<WorkerActivity> = Vec.with_capacity(max_worker)
+    for wid in 1..=max_worker {
+        let current: Option<ScanJob> = .None
+        for task in log.tasks {
+            if task.status == "running" && (task.worker_id ?? 1) == wid {
+                current = .Some(task.clone())
+                break
+            }
+        }
+        let status = if current.is_some() { "busy" } else { "idle" }
+        out.push(WorkerActivity {
+            id: wid
+            alive: true
+            status
+            current_task: move current
+        })
+    }
+    out
+}
+
+priv fn write_worker_object(mut w: std.json.Writer, worker: WorkerActivity) {
+    w.begin_object()
+    w.field_u64("id", worker.id)
+    w.field_bool("alive", worker.alive)
+    w.field_str("status", worker.status)
+    if worker.current_task is .Some(task) {
+        w.field_u64("taskId", task.id)
+        w.field_str("taskName", task.name)
+        w.key("currentTask")
+        write_task_object(mut w, task)
+    } else {
+        w.field_null("taskId")
+        w.field_null("taskName")
+        w.field_null("currentTask")
+    }
+    w.end_object()
+}
+
+priv fn write_workers_array(mut w: std.json.Writer, workers: [WorkerActivity]) {
+    w.begin_array()
+    for worker in workers {
+        write_worker_object(mut w, worker)
+    }
+    w.end_array()
+}
+
+priv fn compute_task_stats(log: TaskLog) -> TaskSummaryStats {
+    let s = TaskSummaryStats {}
+    s.total = log.tasks.len()
+    for task in log.tasks {
+        match task.status {
+            "queued" => {
+                s.queued += 1
+                s.active += 1
+            }
+            "running" => {
+                s.running += 1
+                s.active += 1
+            }
+            "completed" => s.completed += 1
+            "failed" => s.failed += 1
+            "cancelled" => s.cancelled += 1
+            "interrupted" => s.interrupted += 1
+            _ => ()
+        }
+    }
+    s
+}
+
+priv fn compute_worker_stats(workers: [WorkerActivity]) -> WorkerSummaryStats {
+    let total = workers.len()
+    let busy: u64 = 0
+    for worker in workers {
+        if worker.current_task.is_some() {
+            busy += 1
+        }
+    }
+    WorkerSummaryStats { total, busy, idle: total - busy }
+}
+
+priv fn stats_file_extension(rel_path: str) -> str {
+    let base = rel_path
+    let n = base.len()
+    let last_slash: Option<u64> = .None
+    for i in 0..n {
+        let b = base.byte(i)
+        if b == 47 || b == 92 {
+            last_slash = .Some(i)
+        }
+    }
+    let start = match last_slash {
+        .Some(pos) => pos + 1
+        .None => 0
+    }
+    let last_dot: Option<u64> = .None
+    for i in start..n {
+        if base.byte(i) == 46 {
+            last_dot = .Some(i)
+        }
+    }
+    let .Some(dot) = last_dot else {
+        return ""
+    }
+    if dot <= start || dot + 1 >= n {
+        return ""
+    }
+    let ext: view str = base[(dot + 1)..n]
+    std.text.ascii_lower_str(ext.to_owned())
+}
+
+priv fn stats_add_bucket(mut buckets: Map<str, (u64, u64)>, key: str, size: u64) {
+    let prev = buckets.lookup(key) ?? (0u64, 0u64)
+    buckets.insert(key.clone(), (prev.0 + 1, prev.1 + size))
+}
+
+priv fn stats_sorted_buckets(buckets: Map<str, (u64, u64)>) -> Vec<StatBucket> {
+    let keys = buckets.keys()
+    keys.sort_by { a, b => std.Ord.cmp(a, b) }
+    let out: Vec<StatBucket> = Vec.with_capacity(keys.len())
+    for key in keys {
+        let pair = buckets.lookup(key) ?? (0u64, 0u64)
+        out.push(StatBucket { key: key.clone(), count: pair.0, size: pair.1 })
+    }
+    out
+}
+
+priv fn compute_library_stats(cfg: Config, games: [Game], log: TaskLog) -> LibraryStats
+    needs { std.sys.Fs } {
+    let total_files = games.len()
+    let total_size: u64 = 0
+    let identified_files: u64 = 0
+    let base_count: u64 = 0
+    let update_count: u64 = 0
+    let dlc_count: u64 = 0
+    let unknown_count: u64 = 0
+
+    let all_base_titles: Set<str> = Set.new()
+    let owned_base_titles: Set<str> = Set.new()
+    let unique_apps: Set<str> = Set.new()
+    let base_apps: Set<str> = Set.new()
+    let update_apps: Set<str> = Set.new()
+    let dlc_apps: Set<str> = Set.new()
+
+    let by_ext: Map<str, (u64, u64)> = Map.new()
+    let by_lib: Map<str, (u64, u64)> = Map.new()
+    let by_kind: Map<str, (u64, u64)> = Map.new()
+
+    for root in cfg.roots {
+        if !by_lib.contains(root) {
+            by_lib.insert(root.clone(), (0u64, 0u64))
+        }
+    }
+
+    for g in games {
+        total_size += g.size
+        let kind = g.content_kind()
+        let kind_key = kind.as_str()
+        stats_add_bucket(mut by_kind, kind_key, g.size)
+        match kind {
+            .Base => base_count += 1
+            .Update => update_count += 1
+            .Dlc => dlc_count += 1
+            .Unknown => unknown_count += 1
+        }
+
+        if g.title_id is .Some(tid) {
+            identified_files += 1
+            let upper_tid = std.text.ascii_upper_str(tid)
+            let base_id = g.base_title_id() ?? upper_tid.clone()
+            let _ = all_base_titles.insert(base_id.clone())
+            if kind is .Base {
+                let _ = owned_base_titles.insert(move base_id)
+            }
+            let ver = g.version ?? 0
+            let app_key = "${upper_tid}:${ver}"
+            let _ = unique_apps.insert(app_key.clone())
+            match kind {
+                .Base => { let _ = base_apps.insert(move app_key) }
+                .Update => { let _ = update_apps.insert(move app_key) }
+                .Dlc => { let _ = dlc_apps.insert(move app_key) }
+                .Unknown => ()
+            }
+        }
+
+        let ext = stats_file_extension(g.relative_path)
+        stats_add_bucket(mut by_ext, ext, g.size)
+        stats_add_bucket(mut by_lib, g.root, g.size)
+    }
+
+    let apps_by_type: Vec<AppTypeStat> = []
+    if !base_apps.is_empty() {
+        apps_by_type.push(AppTypeStat { key: "BASE", count: base_apps.len(), owned: base_apps.len() })
+    }
+    if !dlc_apps.is_empty() {
+        apps_by_type.push(AppTypeStat { key: "DLC", count: dlc_apps.len(), owned: dlc_apps.len() })
+    }
+    if !update_apps.is_empty() {
+        apps_by_type.push(AppTypeStat { key: "UPDATE", count: update_apps.len(), owned: update_apps.len() })
+    }
+
+    let files_by_kind: Vec<StatBucket> = []
+    for k in ["base", "update", "dlc", "unknown"] {
+        if by_kind.lookup(k) is .Some(pair) {
+            files_by_kind.push(StatBucket { key: k.clone(), count: pair.0, size: pair.1 })
+        }
+    }
+
+    let files_by_extension = stats_sorted_buckets(by_ext)
+
+    let lib_keys = by_lib.keys()
+    lib_keys.sort_by { a, b => std.Ord.cmp(a, b) }
+    let files_by_library: Vec<LibraryStatBucket> = Vec.with_capacity(lib_keys.len())
+    for key in lib_keys {
+        let pair = by_lib.lookup(key) ?? (0u64, 0u64)
+        let available = std.sys.Fs.exists(key) ?? false
+        files_by_library.push(LibraryStatBucket {
+            key: key.clone()
+            count: pair.0
+            size: pair.1
+            available
+        })
+    }
+
+    let files_by_verification_status: Vec<VerificationStat> = [
+        VerificationStat { status: "VALID", count: 0, size: 0 }
+        VerificationStat { status: "REPACK", count: 0, size: 0 }
+        VerificationStat { status: "MODIFIED", count: 0, size: 0 }
+        VerificationStat { status: "CORRUPT", count: 0, size: 0 }
+        VerificationStat { status: "SIGNATURE_OK", count: 0, size: 0 }
+        VerificationStat { status: "SIGNATURE_FAILED", count: 0, size: 0 }
+        VerificationStat { status: "UNVERIFIED", count: total_files, size: total_size }
+    ]
+
+    let workers = build_workers(log)
+    let task_stats = compute_task_stats(log)
+    let worker_stats = compute_worker_stats(workers.view_of())
+
+    LibraryStats {
+        total_files
+        total_size
+        identified_files
+        unidentified_files: total_files - identified_files
+        total_titles: all_base_titles.len()
+        owned_titles: owned_base_titles.len()
+        complete_titles: 0
+        up_to_date_titles: 0
+        total_apps: unique_apps.len()
+        owned_apps: unique_apps.len()
+        base_count
+        update_count
+        dlc_count
+        unknown_count
+        apps_by_type
+        files_by_kind
+        files_by_extension
+        files_by_library
+        files_by_verification_status
+        tasks: task_stats
+        workers: worker_stats
+    }
+}
+
+priv fn write_stats_object(mut w: std.json.Writer, cfg: Config, stats: LibraryStats, log: TaskLog) {
+    let refresh_st = inspect_refresh_state(log)
+    let refresh_interval_secs = parse_refresh_interval_seconds(cfg.titledb_refresh_interval)
+
+    w.begin_object()
+    w.field_u64("totalFiles", stats.total_files)
+    w.field_u64("totalSize", stats.total_size)
+    w.field_u64("identifiedFiles", stats.identified_files)
+    w.field_u64("unidentifiedFiles", stats.unidentified_files)
+    w.field_u64("totalTitles", stats.total_titles)
+    w.field_u64("ownedTitles", stats.owned_titles)
+    w.field_u64("completeTitles", stats.complete_titles)
+    w.field_u64("upToDateTitles", stats.up_to_date_titles)
+    w.field_u64("totalApps", stats.total_apps)
+    w.field_u64("ownedApps", stats.owned_apps)
+    w.field_u64("baseCount", stats.base_count)
+    w.field_u64("updateCount", stats.update_count)
+    w.field_u64("dlcCount", stats.dlc_count)
+    w.field_u64("unknownCount", stats.unknown_count)
+
+    w.key("appsByType")
+    w.begin_array()
+    for item in stats.apps_by_type {
+        w.begin_object()
+        w.field_str("key", item.key)
+        w.field_u64("count", item.count)
+        w.field_u64("owned", item.owned)
+        w.end_object()
+    }
+    w.end_array()
+
+    w.key("filesByKind")
+    w.begin_array()
+    for item in stats.files_by_kind {
+        w.begin_object()
+        w.field_str("key", item.key)
+        w.field_u64("count", item.count)
+        w.field_u64("size", item.size)
+        w.end_object()
+    }
+    w.end_array()
+
+    w.key("filesByExtension")
+    w.begin_array()
+    for item in stats.files_by_extension {
+        w.begin_object()
+        w.field_str("key", item.key)
+        w.field_u64("count", item.count)
+        w.field_u64("size", item.size)
+        w.end_object()
+    }
+    w.end_array()
+
+    w.key("filesByLibrary")
+    w.begin_array()
+    for item in stats.files_by_library {
+        w.begin_object()
+        w.field_str("key", item.key)
+        w.field_u64("count", item.count)
+        w.field_u64("size", item.size)
+        w.field_bool("available", item.available)
+        w.end_object()
+    }
+    w.end_array()
+
+    w.key("filesByVerificationStatus")
+    w.begin_array()
+    for item in stats.files_by_verification_status {
+        w.begin_object()
+        w.field_str("status", item.status)
+        w.field_u64("count", item.count)
+        w.field_u64("size", item.size)
+        w.end_object()
+    }
+    w.end_array()
+
+    w.key("tasks")
+    w.begin_object()
+    w.field_u64("total", stats.tasks.total)
+    w.field_u64("queued", stats.tasks.queued)
+    w.field_u64("running", stats.tasks.running)
+    w.field_u64("completed", stats.tasks.completed)
+    w.field_u64("failed", stats.tasks.failed)
+    w.field_u64("cancelled", stats.tasks.cancelled)
+    w.field_u64("interrupted", stats.tasks.interrupted)
+    w.field_u64("active", stats.tasks.active)
+    w.end_object()
+
+    w.key("workers")
+    w.begin_object()
+    w.field_u64("total", stats.workers.total)
+    w.field_u64("busy", stats.workers.busy)
+    w.field_u64("idle", stats.workers.idle)
+    w.end_object()
+
+    w.key("scheduler")
+    w.begin_object()
+    w.field_bool("autoRefresh", cfg.auto_refresh)
+    w.field_bool("titledbEnabled", cfg.titledb_enabled)
+    w.field_str("refreshInterval", cfg.titledb_refresh_interval)
+    if refresh_interval_secs is .Some(secs) {
+        w.field_i64("refreshIntervalSeconds", secs)
+    } else {
+        w.field_null("refreshIntervalSeconds")
+    }
+    w.field_bool("watcherEnabled", cfg.watcher_enabled)
+    w.field_u64("scanIntervalSeconds", cfg.scan_interval_seconds)
+    write_opt_epoch_rfc3339(mut w, "lastRefreshAt", refresh_st.last_at)
+    w.field_bool("lastRefreshOk", log.last_refresh_ok)
+    w.end_object()
+
+    w.end_object()
+}
+
+/// Builds the combined activity JSON object containing `tasks` (array), `workers` (array),
+/// and `stats` (object).
+priv fn activity_json(cfg: Config, games: Vec<Game>, log: TaskLog, db: TitleDb = initial_metadata()) -> str needs { std.sys.Fs } {
+    let workers = build_workers(log)
+    let stats = compute_library_stats(cfg, games.view_of(), log)
+    title_totals(mut stats, db, games)
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("tasks")
+    write_tasks_array(mut w, log.tasks.view_of())
+    w.key("workers")
+    write_workers_array(mut w, workers.view_of())
+    w.key("stats")
+    write_stats_object(mut w, cfg, stats, log)
+    w.end_object()
+    w.finish()
+}

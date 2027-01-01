@@ -1,0 +1,1240 @@
+namespace ownfoil
+
+// Offline TitleDB cache, bounded upstream JSON parsing, override merging,
+// legacy Rust SQLite import integration, and atomic refresh with failure rollback.
+//
+// Blood state is stored separately from optional source files (`<data_dir>/titledb.json`,
+// `<data_dir>/titledb/titles.<region>.<lang>.json`) and legacy Rust SQLite databases
+// (`<data_dir>/titledb/metadata.sqlite`, `<db_path>`), leaving all external and legacy
+// files untouched.
+
+priv const TITLEDB_SCHEMA_VERSION: u64 = 1
+priv const TITLEDB_MAX_BYTES: u64 = 268_435_456 // 256 MiB (matches upstream MAX_TITLEDB_BYTES)
+priv const TITLEDB_MAX_ENTRIES: u64 = 500_000
+priv const TITLEDB_MAX_RECORD_BYTES: u64 = 1_048_576 // 1 MiB per single title record / override
+priv const TITLEDB_MAX_ARTIFACT_BYTES: u64 = 67_108_864 // 64 MiB per artifact file
+priv const TITLEDB_CDN_PREFIX: str = "https://img-eshop.cdn.nintendo.net"
+
+/// Merged TitleDB state.
+///
+/// Cross-owner contract: `records` maps normalized 16-char uppercase hex title IDs
+/// to flat camelCase JSON record strings (`name`, `iconUrl`, `bannerUrl`, `description`, etc.)
+/// with custom/extracted overrides already merged in (`custom > titledb > extract`).
+priv struct TitleDb {
+    priv records: Map<str, str>
+    priv base_records: Map<str, str>
+    priv extracted: Map<str, str>
+    priv overrides: Map<str, str>
+    priv versions: Map<str, TitleVersionInfo>
+    priv cnmts: Map<str, Vec<TitleCnmtInfo>>
+    priv languages: Map<str, Vec<str>>
+    priv regions: Map<str, Vec<str>>
+    priv region_code: str
+    priv language: str
+    priv revision: u64
+    priv loaded_from: str
+}
+
+/// Summary fields extracted from a TitleDB record (matches upstream `TitleInfo`).
+@derive(Eq, Show)
+priv struct TitleInfo {
+    priv title_id: str
+    priv name: Option<str>
+    priv icon_url: Option<str>
+    priv banner_url: Option<str>
+    priv description: Option<str>
+    priv publisher: Option<str>
+    priv source: str
+    priv record_json: str
+}
+
+/// Persisted Blood TitleDB base cache (`<data_dir>/blood-titledb.json`).
+@derive(std.Json)
+priv struct TitleDbCacheState {
+    priv version: u64 = 1
+    @std.Json(rename: "region")
+    priv region_code: str = "US"
+    priv language: str = "en"
+    priv revision: u64 = 0
+    priv titles: Map<str, str>
+    priv versions: Map<str, TitleVersionInfo>
+    priv cnmts: Map<str, Vec<TitleCnmtInfo>>
+    priv languages: Map<str, Vec<str>>
+    priv regions: Map<str, Vec<str>>
+}
+
+/// Persisted Blood TitleDB overrides (`<data_dir>/blood-titledb-overrides.json`).
+/// Stored separately from the base cache so refreshes and region switches never erase user edits.
+@derive(std.Json)
+priv struct TitleDbOverridesState {
+    priv version: u64 = 1
+    priv custom: Map<str, str>
+    priv extracted: Map<str, str>
+}
+
+/// Optional raw artifact payloads passed to an atomic refresh.
+priv struct TitleDbArtifactsRaw {
+    priv versions_json: Option<str> = .None
+    priv versions_txt: Option<str> = .None
+    priv cnmts_json: Option<str> = .None
+    priv languages_json: Option<str> = .None
+}
+
+/// Construct an empty `TitleDb` scoped to the given region and language.
+priv fn titledb_empty(region_code: str = "US", language: str = "en") -> TitleDb {
+    TitleDb {
+        records: Map.new()
+        base_records: Map.new()
+        extracted: Map.new()
+        overrides: Map.new()
+        versions: Map.new()
+        cnmts: Map.new()
+        languages: Map.new()
+        regions: Map.new()
+        region_code: region_code.clone()
+        language: language.clone()
+        revision: 0
+        loaded_from: "empty"
+    }
+}
+
+priv fn titledb_cache_path(data_dir: str) -> str {
+    std.path.join(data_dir, "blood-titledb.json")
+}
+
+priv fn titledb_overrides_path(data_dir: str) -> str {
+    std.path.join(data_dir, "blood-titledb-overrides.json")
+}
+
+priv fn titledb_source_path(data_dir: str) -> str {
+    std.path.join(data_dir, "titledb.json")
+}
+
+priv fn titledb_regional_source_path(data_dir: str, region_code: str, language: str) -> str {
+    std.path.join(std.path.join(data_dir, "titledb"), "titles.${region_code}.${language}.json")
+}
+
+priv fn titledb_legacy_sqlite_path(data_dir: str) -> str {
+    std.path.join(std.path.join(data_dir, "titledb"), "metadata.sqlite")
+}
+
+/// Validate region/language tokens (matches upstream `valid_region_or_language`).
+/// Refuses empty strings, values longer than 8 bytes, and any non-`[A-Za-z0-9_-]` byte.
+priv fn titledb_valid_region_or_language(value: str) -> bool {
+    if value.is_empty() || value.len() > 8 {
+        return false
+    }
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        let ok = (b >= 48 && b <= 57)
+            || (b >= 65 && b <= 90)
+            || (b >= 97 && b <= 122)
+            || b == 95 // '_'
+            || b == 45 // '-'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn titledb_is_ascii_hex(b: u8) -> bool {
+    (b >= 48 && b <= 57) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102)
+}
+
+/// Normalize a 16-char hex title ID (trimming whitespace and optional `0x`/`0X` prefix) to uppercase.
+priv fn titledb_normalize_id(raw: str) -> Option<str> {
+    let s = raw.trim()
+    let body = if s.starts_with("0x") || s.starts_with("0X") {
+        let tail: view str = s[2..s.len()]
+        tail.to_owned()
+    } else {
+        s
+    }
+    if body.len() != 16 {
+        return .None
+    }
+    for i in 0..16 {
+        if !titledb_is_ascii_hex(body.byte(i)) {
+            return .None
+        }
+    }
+    Option.Some(std.text.ascii_upper_str(body))
+}
+
+/// Read a bounded regular UTF-8 text file, failing with `IoError(.Invalid)` on oversized or malformed UTF-8.
+priv fn titledb_read_bounded_text(path: str, max_bytes: u64) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read_regular_bounded(path, max_bytes)?
+    try {
+        bytes.to_str()?
+    } catch {
+        std.Malformed { .. } => fail std.sys.io(.Invalid, path)
+    }
+}
+
+/// Decompress a bounded Zstandard payload (e.g. upstream `titles.<region>.<lang>.json.zst`) to UTF-8 text.
+priv fn titledb_decompress_zst_bounded(data: [u8], max_bytes: u64) -> str fails { std.sys.IoError } {
+    let raw = try {
+        std.compress.zstd.decompress(data, max_bytes)?
+    } catch {
+        _ => fail std.sys.io(.Invalid, "titledb.zst")
+    }
+    if raw.len() > max_bytes {
+        fail std.sys.io(.Invalid, "titledb.zst")
+    }
+    try {
+        std.text.from_utf8(raw)?
+    } catch {
+        std.Malformed { .. } => fail std.sys.io(.Invalid, "titledb.zst")
+    }
+}
+
+/// Normalize a JSON field key to canonical camelCase matching upstream TitleDB / GraphQL schema.
+priv fn titledb_camel_key(key: str) -> str {
+    match key {
+        "icon_url" => "iconUrl"
+        "banner_url" => "bannerUrl"
+        "title_id" => "titleId"
+        "release_date" => "releaseDate"
+        "is_demo" => "isDemo"
+        "nsu_id" => "nsuId"
+        "number_of_players" => "numberOfPlayers"
+        "parent_id" => "parentId"
+        "rating_content" => "ratingContent"
+        "latest_version" => "latestVersion"
+        "nca_key" => "key"
+        _ => {
+            if key.starts_with("_") || !key.contains("_") {
+                return key.clone()
+            }
+            let out = std.bytes.Bytes.with_capacity(key.len())
+            let upper_next = false
+            for i in 0..key.len() {
+                let b = key.byte(i)
+                if b == 95 { // '_'
+                    if !out.is_empty() {
+                        upper_next = true
+                    }
+                } else if upper_next {
+                    out.push_byte(std.text.ascii_upper(b))
+                    upper_next = false
+                } else {
+                    out.push_byte(b)
+                }
+            }
+            out.to_str() ?? key.clone()
+        }
+    }
+}
+
+priv fn titledb_is_array_field(key: str) -> bool {
+    match key {
+        "category" | "ratingContent" | "regions" | "languages" | "screenshots" | "ids" => true
+        _ => false
+    }
+}
+
+/// Normalize a single field value: unwrap JSON-encoded array strings for list fields,
+/// and optionally normalize relative `iconUrl` paths for upstream TitleDB entries.
+priv fn titledb_normalize_field_value(key: str, val: std.json.Value, normalize_cdn_icon: bool) -> std.json.Value {
+    if titledb_is_array_field(key) {
+        if val.as_str() is .Some(raw) {
+            let trimmed = raw.trim()
+            if trimmed.starts_with("[") {
+                if (try std.json.Value.parse(trimmed)) is .Ok(parsed) {
+                    if parsed.is_array() {
+                        return move parsed
+                    }
+                }
+            }
+        }
+    }
+    if normalize_cdn_icon && key == "iconUrl" {
+        if val.as_str() is .Some(url) {
+            if !url.is_empty() && !url.starts_with("http") {
+                let full = TITLEDB_CDN_PREFIX.clone()
+                full.push(url)
+                return std.json.Value.Str { value: full }
+            }
+        }
+    }
+    val.clone()
+}
+
+priv fn titledb_value_is_empty(v: std.json.Value) -> bool {
+    if v.is_null() {
+        return true
+    }
+    if v.as_str_view() is .Some(s) {
+        return s.is_empty()
+    }
+    false
+}
+
+/// Insert normalized fields from a JSON object `Value` into `fields`.
+/// When `overwrite` is true, non-empty values replace existing values (merge order: higher wins).
+/// When `overwrite` is false, existing non-empty values are preserved (fill-missing merge).
+priv fn titledb_apply_object_fields(
+    mut fields: Map<str, std.json.Value>,
+    obj: std.json.Value,
+    overwrite: bool,
+    skip_empty: bool,
+    normalize_cdn_icon: bool,
+) fails { std.sys.IoError } {
+    match obj {
+        .Object { keys, values } => {
+            let n = keys.len()
+            for i in 0..n {
+                let raw_key = keys[i]
+                let key = titledb_camel_key(raw_key)
+                let val = titledb_normalize_field_value(key, values[i], normalize_cdn_icon)
+                if skip_empty && titledb_value_is_empty(val) {
+                    continue
+                }
+                if overwrite {
+                    fields.insert(move key, move val)
+                } else {
+                    let keep_existing = match fields.get_view_str(key) {
+                        .Some(existing) => !titledb_value_is_empty(existing.to_owned())
+                        .None => false
+                    }
+                    if !keep_existing {
+                        fields.insert(move key, move val)
+                    }
+                }
+            }
+        }
+        _ => fail std.sys.io(.Invalid, "titledb.record")
+    }
+}
+
+/// Encode a `Map<str, std.json.Value>` into a compact, deterministic flat JSON object string.
+priv fn titledb_encode_fields(fields: Map<str, std.json.Value>) -> str {
+    let keys = fields.keys()
+    keys.sort_by { a, b => std.Ord.cmp(a, b) }
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_byte(123u8) // '{'
+    let first = true
+    for key in keys {
+        if fields.get_view_str(key) is .Some(val) {
+            if !first {
+                out.push_byte(44u8) // ','
+            }
+            first = false
+            out.push_str(std.json.encode(key))
+            out.push_byte(58u8) // ':'
+            out.push_str(val.encode())
+        }
+    }
+    out.push_byte(125u8) // '}'
+    out.to_str() ?? "{}"
+}
+
+/// Parse a JSON object string (enforcing `TITLEDB_MAX_RECORD_BYTES`) and return its `std.json.Value`.
+priv fn titledb_parse_json_object(raw: str, label: str) -> std.json.Value fails { std.sys.IoError } {
+    if raw.len() > TITLEDB_MAX_RECORD_BYTES {
+        fail std.sys.io(.Invalid, label)
+    }
+    let val = try {
+        std.json.Value.parse(raw)?
+    } catch {
+        std.json.Bad { .. } => fail std.sys.io(.Invalid, label)
+    }
+    if !val.is_object() {
+        fail std.sys.io(.Invalid, label)
+    }
+    move val
+}
+
+/// Normalize a single JSON record object into a flat camelCase JSON string for a given title ID.
+priv fn titledb_normalize_record_json(
+    title_id: str,
+    raw_obj: std.json.Value,
+    source: str,
+    normalize_cdn_icon: bool,
+) -> str fails { std.sys.IoError } {
+    let fields: Map<str, std.json.Value> = Map.new()
+    titledb_apply_object_fields(mut fields, raw_obj, true, false, normalize_cdn_icon)?
+    fields.insert("titleId", std.json.Value.Str { value: title_id.clone() })
+    if !source.is_empty() {
+        fields.insert("source", std.json.Value.Str { value: source.clone() })
+    }
+    titledb_encode_fields(fields)
+}
+
+/// Merge two base TitleDB records for the same title ID (preserving existing non-empty fields).
+priv fn titledb_merge_base_records(title_id: str, existing_json: str, incoming_obj: std.json.Value) -> str fails { std.sys.IoError } {
+    let existing_val = titledb_parse_json_object(existing_json, title_id)?
+    let fields: Map<str, std.json.Value> = Map.new()
+    titledb_apply_object_fields(mut fields, existing_val, true, false, false)?
+    titledb_apply_object_fields(mut fields, incoming_obj, false, true, true)?
+    fields.insert("titleId", std.json.Value.Str { value: title_id.clone() })
+    fields.insert("source", std.json.Value.Str { value: "titledb" })
+    titledb_encode_fields(fields)
+}
+
+/// Merge `extracted < base < custom` for a single normalized title ID.
+/// Returns `.None` if none of the three layers contain an entry for `title_id`.
+priv fn titledb_merge_layers(
+    title_id: str,
+    extracted_json: Option<str>,
+    base_json: Option<str>,
+    custom_json: Option<str>,
+) -> Option<str> {
+    if extracted_json.is_none() && base_json.is_none() && custom_json.is_none() {
+        return .None
+    }
+    let fields: Map<str, std.json.Value> = Map.new()
+    let has_extract = false
+    let has_base = false
+    let has_custom = false
+    if extracted_json is .Some(raw) {
+        if (try titledb_parse_json_object(raw, title_id)) is .Ok(val) {
+            if (try titledb_apply_object_fields(mut fields, val, true, true, false)) is .Ok(_) {
+                has_extract = true
+            }
+        }
+    }
+    if base_json is .Some(raw) {
+        if (try titledb_parse_json_object(raw, title_id)) is .Ok(val) {
+            if (try titledb_apply_object_fields(mut fields, val, true, true, false)) is .Ok(_) {
+                has_base = true
+            }
+        }
+    }
+    if custom_json is .Some(raw) {
+        if (try titledb_parse_json_object(raw, title_id)) is .Ok(val) {
+            if (try titledb_apply_object_fields(mut fields, val, true, true, false)) is .Ok(_) {
+                has_custom = true
+            }
+        }
+    }
+    if !has_extract && !has_base && !has_custom {
+        return .None
+    }
+    fields.insert("titleId", std.json.Value.Str { value: title_id.clone() })
+    let source = if has_custom {
+        "custom"
+    } else if has_base {
+        "titledb"
+    } else {
+        "extract"
+    }
+    fields.insert("source", std.json.Value.Str { value: source })
+    Option.Some(titledb_encode_fields(fields))
+}
+
+/// Build the full merged `records` map from `extracted`, `base_records`, and `overrides`.
+priv fn titledb_build_merged_records(
+    extracted: Map<str, str>,
+    base_records: Map<str, str>,
+    overrides: Map<str, str>,
+) -> Map<str, str> {
+    let cap = base_records.len() + overrides.len() + extracted.len()
+    let merged: Map<str, str> = Map.with_capacity(cap)
+
+    // Fast path: base records without overrides or extracted entries need no JSON re-parsing.
+    let base_keys = base_records.keys()
+    for id in base_keys {
+        let base_opt = base_records.get_cloned_str(id)
+        let ext_opt = extracted.get_cloned_str(id)
+        let ov_opt = overrides.get_cloned_str(id)
+        if ext_opt.is_none() && ov_opt.is_none() {
+            if base_opt is .Some(raw) {
+                merged.insert(id.clone(), move raw)
+            }
+        } else if titledb_merge_layers(id, ext_opt, base_opt, ov_opt) is .Some(rec) {
+            merged.insert(id.clone(), move rec)
+        }
+    }
+
+    // Extracted-only titles (not in base).
+    let ext_keys = extracted.keys()
+    for id in ext_keys {
+        if merged.contains_str(id) {
+            continue
+        }
+        let ext_opt = extracted.get_cloned_str(id)
+        let ov_opt = overrides.get_cloned_str(id)
+        if titledb_merge_layers(id, ext_opt, .None, ov_opt) is .Some(rec) {
+            merged.insert(id.clone(), move rec)
+        }
+    }
+
+    // Custom-only titles (not in base or extracted).
+    let ov_keys = overrides.keys()
+    for id in ov_keys {
+        if merged.contains_str(id) {
+            continue
+        }
+        let ov_opt = overrides.get_cloned_str(id)
+        if titledb_merge_layers(id, .None, .None, ov_opt) is .Some(rec) {
+            merged.insert(id.clone(), move rec)
+        }
+    }
+
+    move merged
+}
+
+priv fn titledb_extract_entry_id(entry: std.json.Value, outer_key: Option<str>) -> Option<str> {
+    // Prefer explicit `id`, `titleId`, `title_id` inside the entry object.
+    let explicit_present = false
+    for field_name in ["id", "titleId", "title_id"] {
+        if entry.get_view(field_name) is .Some(v) {
+            explicit_present = true
+            if v.as_str() is .Some(s) {
+                if titledb_normalize_id(s) is .Some(norm) {
+                    return Option.Some(norm)
+                }
+            }
+        }
+    }
+    if explicit_present {
+        return .None
+    }
+    if outer_key is .Some(k) {
+        return titledb_normalize_id(k)
+    }
+    .None
+}
+
+priv fn titledb_cursor_check_eof(c: std.json.Cursor, label: str) fails { std.sys.IoError } {
+    if !c.at_end() {
+        fail std.sys.io(.Invalid, label)
+    }
+}
+
+/// Bounded streaming parser for upstream TitleDB JSON (supports both top-level object maps
+/// keyed by NSU ID / title ID and legacy JSON array caches).
+priv fn titledb_parse_titles_bounded(
+    raw: str,
+    max_bytes: u64,
+    max_entries: u64,
+) -> Map<str, str> fails { std.sys.IoError } {
+    if raw.len() > max_bytes {
+        fail std.sys.io(.Invalid, "titledb.size_limit")
+    }
+    let bytes = std.bytes.of_str(raw)
+    let cursor = std.json.Cursor.new(bytes.view_of())
+    let kind = try {
+        cursor.kind()?
+    } catch {
+        std.json.Bad { .. } => fail std.sys.io(.Invalid, "titledb.json")
+    }
+    let out: Map<str, str> = Map.new()
+    let seen_entries: u64 = 0
+
+    match kind {
+        .Object => {
+            loop {
+                let next = try {
+                    cursor.next_field()?
+                } catch {
+                    std.json.Bad { .. } => fail std.sys.io(.Invalid, "titledb.json")
+                }
+                let .Some(field) = next else { break }
+                seen_entries += 1
+                if seen_entries > max_entries {
+                    fail std.sys.io(.Invalid, "titledb.entry_limit")
+                }
+                let key = try {
+                    field.key_str()?
+                } catch {
+                    std.json.Bad { .. } => fail std.sys.io(.Invalid, "titledb.json")
+                }
+                let val_kind = try {
+                    field.value.kind()?
+                } catch {
+                    std.json.Bad { .. } => fail std.sys.io(.Invalid, "titledb.json")
+                }
+                if !(val_kind is .Object) {
+                    fail std.sys.io(.Invalid, "titledb.entry")
+                }
+                let entry_raw = try {
+                    field.value.raw()?
+                } catch {
+                    std.json.Bad { .. } => fail std.sys.io(.Invalid, "titledb.entry")
+                }
+                if entry_raw.len() > TITLEDB_MAX_RECORD_BYTES {
+                    fail std.sys.io(.Invalid, "titledb.record_size")
+                }
+                let entry = try {
+                    std.json.Value.parse_bytes(entry_raw)?
+                } catch {
+                    std.json.Bad { .. } => fail std.sys.io(.Invalid, "titledb.entry")
+                }
+                let .Some(id) = titledb_extract_entry_id(entry, Option.Some(key)) else {
+                    continue
+                }
+                if out.get_cloned_str(id) is .Some(existing) {
+                    let merged = titledb_merge_base_records(id, existing, entry)?
+                    out.insert(move id, move merged)
+                } else {
+                    let normalized = titledb_normalize_record_json(id, entry, "titledb", true)?
+                    out.insert(move id, move normalized)
+                }
+            }
+            titledb_cursor_check_eof(cursor, "titledb.json")?
+        }
+        .Array => {
+            loop {
+                let next = try {
+                    cursor.next_elem()?
+                } catch {
+                    std.json.Bad { .. } => fail std.sys.io(.Invalid, "titledb.json")
+                }
+                let .Some(elem) = next else { break }
+                seen_entries += 1
+                if seen_entries > max_entries {
+                    fail std.sys.io(.Invalid, "titledb.entry_limit")
+                }
+                let elem_kind = try {
+                    elem.kind()?
+                } catch {
+                    std.json.Bad { .. } => fail std.sys.io(.Invalid, "titledb.json")
+                }
+                if !(elem_kind is .Object) {
+                    fail std.sys.io(.Invalid, "titledb.entry")
+                }
+                let entry_raw = try {
+                    elem.raw()?
+                } catch {
+                    std.json.Bad { .. } => fail std.sys.io(.Invalid, "titledb.entry")
+                }
+                if entry_raw.len() > TITLEDB_MAX_RECORD_BYTES {
+                    fail std.sys.io(.Invalid, "titledb.record_size")
+                }
+                let entry = try {
+                    std.json.Value.parse_bytes(entry_raw)?
+                } catch {
+                    std.json.Bad { .. } => fail std.sys.io(.Invalid, "titledb.entry")
+                }
+                let .Some(id) = titledb_extract_entry_id(entry, .None) else {
+                    continue
+                }
+                // Legacy array cache may nest full metadata under `record` while storing top-level `icon_url`/`banner_url`/`name`.
+                let fields: Map<str, std.json.Value> = Map.new()
+                if entry.get_view("record") is .Some(nested) {
+                    if nested.is_object() {
+                        titledb_apply_object_fields(mut fields, nested.to_owned(), true, false, true)?
+                    }
+                }
+                match entry {
+                    .Object { keys, values } => {
+                        for i in 0..keys.len() {
+                            if keys[i] == "record" {
+                                continue
+                            }
+                            let key = titledb_camel_key(keys[i])
+                            let val = titledb_normalize_field_value(key, values[i], true)
+                            if !titledb_value_is_empty(val) {
+                                fields.insert(move key, move val)
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                fields.insert("titleId", std.json.Value.Str { value: id.clone() })
+                fields.insert("source", std.json.Value.Str { value: "titledb" })
+                let normalized = titledb_encode_fields(fields)
+                if out.get_cloned_str(id) is .Some(existing) {
+                    let parsed_norm = titledb_parse_json_object(normalized, id)?
+                    let merged = titledb_merge_base_records(id, existing, parsed_norm)?
+                    out.insert(move id, move merged)
+                } else {
+                    out.insert(move id, move normalized)
+                }
+            }
+            titledb_cursor_check_eof(cursor, "titledb.json")?
+        }
+        _ => fail std.sys.io(.Invalid, "titledb.json")
+    }
+
+    move out
+}
+
+/// Bounded parser for upstream TitleDB JSON using production limits.
+priv fn titledb_parse_titles_json(raw: str) -> Map<str, str> fails { std.sys.IoError } {
+    titledb_parse_titles_bounded(raw, TITLEDB_MAX_BYTES, TITLEDB_MAX_ENTRIES)?
+}
+
+/// Save Blood TitleDB base cache atomically.
+priv fn titledb_save_cache(cfg: Config, db: TitleDb) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(cfg.data_dir)?
+    let state = TitleDbCacheState {
+        version: TITLEDB_SCHEMA_VERSION
+        region_code: db.region_code.clone()
+        language: db.language.clone()
+        revision: db.revision
+        titles: db.base_records.clone()
+        versions: db.versions.clone()
+        cnmts: db.cnmts.clone()
+        languages: db.languages.clone()
+        regions: db.regions.clone()
+    }
+    let encoded = std.json.encode(state)
+    std.sys.Fs.write_atomic(titledb_cache_path(cfg.data_dir), encoded)?
+}
+
+/// Save Blood TitleDB overrides atomically.
+priv fn titledb_save_overrides(cfg: Config, custom: Map<str, str>, extracted: Map<str, str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(cfg.data_dir)?
+    let state = TitleDbOverridesState {
+        version: TITLEDB_SCHEMA_VERSION
+        custom: custom.clone()
+        extracted: extracted.clone()
+    }
+    let encoded = std.json.encode(state)
+    std.sys.Fs.write_atomic(titledb_overrides_path(cfg.data_dir), encoded)?
+}
+
+priv fn titledb_load_overrides_file(path: str) -> TitleDbOverridesState needs { std.sys.Fs } fails { std.sys.IoError } {
+    let raw = titledb_read_bounded_text(path, TITLEDB_MAX_ARTIFACT_BYTES)?
+    let state = try {
+        std.json.decode<TitleDbOverridesState>(raw)?
+    } catch {
+        std.json.Bad { .. } => fail std.sys.io(.Invalid, path)
+    }
+    if state.version != TITLEDB_SCHEMA_VERSION {
+        fail std.sys.io(.Invalid, path)
+    }
+    // Validate and normalize stored keys/JSON objects.
+    let custom: Map<str, str> = Map.new()
+    for id in state.custom.keys() {
+        let .Some(norm) = titledb_normalize_id(id) else {
+            fail std.sys.io(.Invalid, path)
+        }
+        if state.custom.get_cloned_str(id) is .Some(rec) {
+            let parsed = titledb_parse_json_object(rec, path)?
+            let normalized = titledb_normalize_record_json(norm, parsed, "custom", false)?
+            custom.insert(move norm, move normalized)
+        }
+    }
+    let extracted: Map<str, str> = Map.new()
+    for id in state.extracted.keys() {
+        let .Some(norm) = titledb_normalize_id(id) else {
+            fail std.sys.io(.Invalid, path)
+        }
+        if state.extracted.get_cloned_str(id) is .Some(rec) {
+            let parsed = titledb_parse_json_object(rec, path)?
+            let normalized = titledb_normalize_record_json(norm, parsed, "extract", false)?
+            extracted.insert(move norm, move normalized)
+        }
+    }
+    TitleDbOverridesState {
+        version: TITLEDB_SCHEMA_VERSION
+        custom: custom.clone()
+        extracted: extracted.clone()
+    }
+}
+
+priv fn titledb_load_cache_file(path: str) -> TitleDbCacheState needs { std.sys.Fs } fails { std.sys.IoError } {
+    let raw = titledb_read_bounded_text(path, TITLEDB_MAX_BYTES)?
+    let state = try {
+        std.json.decode<TitleDbCacheState>(raw)?
+    } catch {
+        std.json.Bad { .. } => fail std.sys.io(.Invalid, path)
+    }
+    if state.version != TITLEDB_SCHEMA_VERSION {
+        fail std.sys.io(.Invalid, path)
+    }
+    move state
+}
+
+/// Load overrides from Blood state if present, otherwise import once from legacy Rust SQLite databases.
+priv fn titledb_load_or_import_overrides(cfg: Config) -> (Map<str, str>, Map<str, str>, bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let ov_path = titledb_overrides_path(cfg.data_dir)
+    if std.sys.Fs.exists(ov_path)? {
+        let loaded = titledb_load_overrides_file(ov_path)?
+        return (loaded.custom, loaded.extracted, false)
+    }
+    let custom: Map<str, str> = Map.new()
+    let extracted: Map<str, str> = Map.new()
+    let imported = false
+
+    // 1. Legacy Rust TitleDB cache SQLite (`<data_dir>/titledb/metadata.sqlite`).
+    let legacy_tdb = titledb_legacy_sqlite_path(cfg.data_dir)
+    if std.sys.Fs.exists(legacy_tdb)? {
+        let got = titledb_import_legacy_sqlite_overrides(legacy_tdb, mut custom, mut extracted)?
+        if got {
+            imported = true
+        }
+    }
+
+    // 2. Legacy Rust main DB (`cfg.db_path` / `<data_dir>/ownfoil.db`).
+    if !cfg.db_path.is_empty() && std.sys.Fs.exists(cfg.db_path)? {
+        let got = titledb_import_legacy_main_overrides(cfg.db_path, mut custom, mut extracted)?
+        if got {
+            imported = true
+        }
+    }
+
+    (custom, extracted, imported)
+}
+
+/// Load TitleDB from Blood offline cache, optional `<data_dir>/titledb.json`,
+/// regional `<data_dir>/titledb/titles.<region>.<lang>.json`, or legacy Rust SQLite.
+///
+/// Cross-owner contract.
+priv fn load_titledb(cfg: Config) -> TitleDb needs { std.sys.Fs } fails { std.sys.IoError } {
+    if cfg.titledb_enabled {
+        if !titledb_valid_region_or_language(cfg.titledb_region)
+            || !titledb_valid_region_or_language(cfg.titledb_language) {
+            fail std.sys.io(.Invalid, "titledb.region_language")
+        }
+    }
+
+    let (custom, extracted, imported_overrides) = titledb_load_or_import_overrides(cfg)?
+    if imported_overrides {
+        titledb_save_overrides(cfg, custom, extracted)?
+    }
+
+    if !cfg.titledb_enabled {
+        let records = titledb_build_merged_records(extracted, Map.new(), custom)
+        return TitleDb {
+            records
+            base_records: Map.new()
+            extracted
+            overrides: custom
+            versions: Map.new()
+            cnmts: Map.new()
+            languages: Map.new()
+            regions: Map.new()
+            region_code: cfg.titledb_region.clone()
+            language: cfg.titledb_language.clone()
+            revision: 0
+            loaded_from: "disabled"
+        }
+    }
+
+    let cache_path = titledb_cache_path(cfg.data_dir)
+    if std.sys.Fs.exists(cache_path)? {
+        let cached = titledb_load_cache_file(cache_path)?
+        if cached.region_code == cfg.titledb_region
+            && cached.language == cfg.titledb_language
+            && !cached.titles.is_empty() {
+            let records = titledb_build_merged_records(extracted, cached.titles, custom)
+            return TitleDb {
+                records
+                base_records: cached.titles
+                extracted
+                overrides: custom
+                versions: cached.versions
+                cnmts: cached.cnmts
+                languages: cached.languages
+                regions: cached.regions
+                region_code: cached.region_code
+                language: cached.language
+                revision: cached.revision
+                loaded_from: "cache"
+            }
+        }
+    }
+
+    // Cache is missing, empty, or stale for the configured region/language.
+    // Import from optional sources without mutating any source or legacy SQLite file.
+    let base_records: Map<str, str> = Map.new()
+    let versions: Map<str, TitleVersionInfo> = Map.new()
+    let cnmts: Map<str, Vec<TitleCnmtInfo>> = Map.new()
+    let languages: Map<str, Vec<str>> = Map.new()
+    let regions: Map<str, Vec<str>> = Map.new()
+    let loaded_from = "empty"
+
+    let source_json = titledb_source_path(cfg.data_dir)
+    let regional_json = titledb_regional_source_path(cfg.data_dir, cfg.titledb_region, cfg.titledb_language)
+    let legacy_sqlite = titledb_legacy_sqlite_path(cfg.data_dir)
+
+    if std.sys.Fs.exists(source_json)? {
+        let raw = titledb_read_bounded_text(source_json, TITLEDB_MAX_BYTES)?
+        base_records = titledb_parse_titles_json(raw)?
+        loaded_from = "titledb_json"
+    } else if std.sys.Fs.exists(regional_json)? {
+        let raw = titledb_read_bounded_text(regional_json, TITLEDB_MAX_BYTES)?
+        base_records = titledb_parse_titles_json(raw)?
+        loaded_from = "regional_json"
+    } else if std.sys.Fs.exists(legacy_sqlite)? {
+        let imported = titledb_import_legacy_sqlite_cache(
+            legacy_sqlite,
+            cfg.titledb_region,
+            cfg.titledb_language,
+            mut base_records,
+            mut versions,
+            mut cnmts,
+            mut languages,
+            mut regions,
+        )?
+        if imported {
+            loaded_from = "legacy_sqlite"
+        }
+    }
+
+    // Load optional artifact files from `<data_dir>/titledb/` and `<data_dir>/` if present.
+    let artifacts_loaded = titledb_load_artifact_files(
+        cfg.data_dir,
+        mut versions,
+        mut cnmts,
+        mut languages,
+        mut regions,
+    )?
+
+    let has_base_data = !base_records.is_empty() || artifacts_loaded
+    let revision: u64 = if has_base_data { 1 } else { 0 }
+    let records = titledb_build_merged_records(extracted, base_records, custom)
+    let db = TitleDb {
+        records
+        base_records
+        extracted
+        overrides: custom
+        versions
+        cnmts
+        languages
+        regions
+        region_code: cfg.titledb_region.clone()
+        language: cfg.titledb_language.clone()
+        revision
+        loaded_from
+    }
+
+    if has_base_data {
+        titledb_save_cache(cfg, db)?
+    }
+
+    move db
+}
+
+/// Parse provided raw TitleDB JSON, preserve existing overrides & artifacts, save Blood cache
+/// atomically, and return the merged `TitleDb`.
+/// Fails closed without touching existing on-disk state if parsing fails.
+///
+/// Cross-owner contract.
+priv fn import_titledb(cfg: Config, raw: str) -> TitleDb needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !titledb_valid_region_or_language(cfg.titledb_region)
+        || !titledb_valid_region_or_language(cfg.titledb_language) {
+        fail std.sys.io(.Invalid, "titledb.region_language")
+    }
+
+    // Parse and validate strictly in memory before touching disk.
+    let parsed_base = titledb_parse_titles_json(raw)?
+
+    // Preserve existing overrides and artifacts (if present and valid for this region/language).
+    let (custom, extracted, imported_overrides) = titledb_load_or_import_overrides(cfg)?
+    let versions: Map<str, TitleVersionInfo> = Map.new()
+    let cnmts: Map<str, Vec<TitleCnmtInfo>> = Map.new()
+    let languages: Map<str, Vec<str>> = Map.new()
+    let regions: Map<str, Vec<str>> = Map.new()
+    let next_rev: u64 = 1
+
+    let cache_path = titledb_cache_path(cfg.data_dir)
+    if std.sys.Fs.exists(cache_path)? {
+        if (try titledb_load_cache_file(cache_path)) is .Ok(prev) {
+            next_rev = prev.revision + 1
+            if prev.region_code == cfg.titledb_region && prev.language == cfg.titledb_language {
+                versions = prev.versions
+                cnmts = prev.cnmts
+                languages = prev.languages
+                regions = prev.regions
+            }
+        }
+    }
+
+    let records = titledb_build_merged_records(extracted, parsed_base, custom)
+    let db = TitleDb {
+        records
+        base_records: parsed_base
+        extracted
+        overrides: custom
+        versions
+        cnmts
+        languages
+        regions
+        region_code: cfg.titledb_region.clone()
+        language: cfg.titledb_language.clone()
+        revision: next_rev
+        loaded_from: "import"
+    }
+
+    titledb_save_cache(cfg, db)?
+    if imported_overrides {
+        titledb_save_overrides(cfg, db.overrides, db.extracted)?
+    }
+    move db
+}
+
+/// Atomically refresh TitleDB from raw titles JSON and optional artifact buffers.
+///
+/// Failure rollback guarantee:
+/// - All inputs (titles JSON and every provided artifact buffer) are parsed and validated
+///   in memory BEFORE any file is written.
+/// - If `current` already has base titles and `raw` parses to 0 titles (empty upstream feed),
+///   refresh fails closed so existing titles are never wiped out.
+/// - On any parse or I/O error, previous on-disk `blood-titledb.json` and `current` remain intact.
+priv fn refresh_titledb(
+    cfg: Config,
+    current: TitleDb,
+    raw: str,
+    artifacts: Option<TitleDbArtifactsRaw> = .None,
+) -> TitleDb needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !titledb_valid_region_or_language(cfg.titledb_region)
+        || !titledb_valid_region_or_language(cfg.titledb_language) {
+        fail std.sys.io(.Invalid, "titledb.region_language")
+    }
+
+    let parsed_base = titledb_parse_titles_json(raw)?
+    if parsed_base.is_empty() && !current.base_records.is_empty() {
+        fail std.sys.io(.Invalid, "titledb.empty_refresh")
+    }
+
+    let versions = current.versions.clone()
+    let cnmts = current.cnmts.clone()
+    let languages = current.languages.clone()
+    let regions = current.regions.clone()
+
+    if artifacts is .Some(art) {
+        let parsed_art = titledb_parse_artifact_buffers(
+            art.versions_json,
+            art.versions_txt,
+            art.cnmts_json,
+            art.languages_json,
+        )?
+        if !parsed_art.versions.is_empty() {
+            versions = parsed_art.versions
+        }
+        if !parsed_art.cnmts.is_empty() {
+            cnmts = parsed_art.cnmts
+        }
+        if !parsed_art.languages.is_empty() {
+            languages = parsed_art.languages
+        }
+        if !parsed_art.regions.is_empty() {
+            regions = parsed_art.regions
+        }
+    }
+
+    let records = titledb_build_merged_records(current.extracted, parsed_base, current.overrides)
+    let next = TitleDb {
+        records
+        base_records: parsed_base
+        extracted: current.extracted.clone()
+        overrides: current.overrides.clone()
+        versions
+        cnmts
+        languages
+        regions
+        region_code: cfg.titledb_region.clone()
+        language: cfg.titledb_language.clone()
+        revision: current.revision + 1
+        loaded_from: "refresh"
+    }
+
+    titledb_save_cache(cfg, next)?
+    move next
+}
+
+/// Atomically refresh TitleDB from a local JSON file (bounded read) with failure rollback.
+priv fn refresh_titledb_from_file(
+    cfg: Config,
+    current: TitleDb,
+    path: str,
+) -> TitleDb needs { std.sys.Fs } fails { std.sys.IoError } {
+    let raw = titledb_read_bounded_text(path, TITLEDB_MAX_BYTES)?
+    refresh_titledb(cfg, current, raw, .None)?
+}
+
+/// Apply or remove a custom title override, persist Blood override state atomically,
+/// and return the full merged new `TitleDb`.
+/// Passing `.None` removes the custom override for `id` and restores base/extracted metadata.
+///
+/// Cross-owner contract.
+priv fn override_title(
+    cfg: Config,
+    db: TitleDb,
+    id: str,
+    patch: Option<str>,
+) -> TitleDb needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(norm_id) = titledb_normalize_id(id) else {
+        fail std.sys.io(.Invalid, id)
+    }
+
+    let next_overrides = db.overrides.clone()
+    match patch {
+        .Some(raw_patch) => {
+            let parsed = titledb_parse_json_object(raw_patch, norm_id)?
+            let normalized = titledb_normalize_record_json(norm_id, parsed, "custom", false)?
+            next_overrides.insert(norm_id.clone(), move normalized)
+        }
+        .None => {
+            let _ = next_overrides.remove(norm_id)
+        }
+    }
+
+    // Persist atomically BEFORE returning updated in-memory DB.
+    titledb_save_overrides(cfg, next_overrides, db.extracted)?
+
+    let next_records = db.records.clone()
+    let ext_opt = db.extracted.get_cloned_str(norm_id)
+    let base_opt = db.base_records.get_cloned_str(norm_id)
+    let ov_opt = next_overrides.get_cloned_str(norm_id)
+    if titledb_merge_layers(norm_id, ext_opt, base_opt, ov_opt) is .Some(merged) {
+        next_records.insert(norm_id.clone(), move merged)
+    } else {
+        let _ = next_records.remove(norm_id)
+    }
+
+    TitleDb {
+        records: next_records
+        base_records: db.base_records.clone()
+        extracted: db.extracted.clone()
+        overrides: next_overrides
+        versions: db.versions.clone()
+        cnmts: db.cnmts.clone()
+        languages: db.languages.clone()
+        regions: db.regions.clone()
+        region_code: db.region_code.clone()
+        language: db.language.clone()
+        revision: db.revision + 1
+        loaded_from: db.loaded_from.clone()
+    }
+}
+
+/// Replace extracted fallback metadata (lowest precedence: `custom > titledb > extract`),
+/// persist atomically, and return the full merged `TitleDb`.
+priv fn titledb_set_extracted(
+    cfg: Config,
+    db: TitleDb,
+    entries: Map<str, str>,
+) -> TitleDb needs { std.sys.Fs } fails { std.sys.IoError } {
+    let next_extracted: Map<str, str> = Map.with_capacity(entries.len())
+    for raw_id in entries.keys() {
+        let .Some(norm_id) = titledb_normalize_id(raw_id) else {
+            fail std.sys.io(.Invalid, raw_id)
+        }
+        if entries.get_cloned_str(raw_id) is .Some(raw_rec) {
+            let parsed = titledb_parse_json_object(raw_rec, norm_id)?
+            let normalized = titledb_normalize_record_json(norm_id, parsed, "extract", false)?
+            next_extracted.insert(move norm_id, move normalized)
+        }
+    }
+
+    titledb_save_overrides(cfg, db.overrides, next_extracted)?
+    let next_records = titledb_build_merged_records(next_extracted, db.base_records, db.overrides)
+
+    TitleDb {
+        records: next_records
+        base_records: db.base_records.clone()
+        extracted: next_extracted
+        overrides: db.overrides.clone()
+        versions: db.versions.clone()
+        cnmts: db.cnmts.clone()
+        languages: db.languages.clone()
+        regions: db.regions.clone()
+        region_code: db.region_code.clone()
+        language: db.language.clone()
+        revision: db.revision + 1
+        loaded_from: db.loaded_from.clone()
+    }
+}
+
+/// Look up the raw flat camelCase JSON record string for a title ID (case-insensitive).
+priv fn titledb_lookup_record(db: TitleDb, title_id: str) -> Option<str> {
+    let .Some(norm) = titledb_normalize_id(title_id) else {
+        return .None
+    }
+    db.records.get_cloned_str(norm)
+}
+
+/// Look up structured summary fields for a title ID.
+priv fn titledb_lookup(db: TitleDb, title_id: str) -> Option<TitleInfo> {
+    let .Some(norm) = titledb_normalize_id(title_id) else {
+        return .None
+    }
+    let .Some(raw) = db.records.get_cloned_str(norm) else {
+        return .None
+    }
+    let Ok(val) = (try std.json.Value.parse(raw)) else {
+        return .None
+    }
+    let name: Option<str> = match val.get_view("name") {
+        .Some(v) => v.as_str()
+        .None => .None
+    }
+    let icon_url: Option<str> = match val.get_view("iconUrl") {
+        .Some(v) => v.as_str()
+        .None => .None
+    }
+    let banner_url: Option<str> = match val.get_view("bannerUrl") {
+        .Some(v) => v.as_str()
+        .None => .None
+    }
+    let description: Option<str> = match val.get_view("description") {
+        .Some(v) => v.as_str()
+        .None => .None
+    }
+    let publisher: Option<str> = match val.get_view("publisher") {
+        .Some(v) => v.as_str()
+        .None => .None
+    }
+    let source = match val.get_view("source") {
+        .Some(v) => v.as_str() ?? "titledb"
+        .None => "titledb"
+    }
+    Option.Some(TitleInfo {
+        title_id: norm
+        name
+        icon_url
+        banner_url
+        description
+        publisher
+        source
+        record_json: raw
+    })
+}
+
+/// Resolve display title name from TitleDB (including overrides), falling back to `fallback`.
+priv fn titledb_display_name(db: TitleDb, title_id: str, fallback: str) -> str {
+    if titledb_lookup(db, title_id) is .Some(info) {
+        if info.name is .Some(name) {
+            if !name.trim().is_empty() {
+                return name
+            }
+        }
+    }
+    fallback.clone()
+}
+
+/// Whether the cached TitleDB lacks rich metadata records (e.g. empty or legacy summary-only cache).
+priv fn titledb_needs_initial_refresh(db: TitleDb) -> bool {
+    if db.base_records.is_empty() {
+        return true
+    }
+    for id in db.base_records.keys() {
+        if db.base_records.get_cloned_str(id) is .Some(raw) {
+            if (try std.json.Value.parse(raw)) is .Ok(val) {
+                match val {
+                    .Object { keys, .. } => {
+                        for i in 0..keys.len() {
+                            match keys[i] {
+                                "titleId" | "id" | "name" | "iconUrl" | "bannerUrl" | "source" => {}
+                                _ => return false
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Lightweight fingerprint of base TitleDB state (matching upstream `provider_fingerprint`).
+priv fn titledb_provider_fingerprint(db: TitleDb) -> str {
+    let dated_versions: u64 = 0
+    for id in db.versions.keys() {
+        if db.versions.get_view_str(id) is .Some(v) {
+            if !v.release_dates.is_empty() {
+                dated_versions += 1
+            }
+        }
+    }
+    "v2:${db.region_code}:${db.language}:${db.base_records.len()}:${dated_versions}:${db.revision}"
+}

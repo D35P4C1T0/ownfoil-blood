@@ -1,48 +1,640 @@
 namespace ownfoil
 
-@derive(std.Json)
+priv const TASK_KIND_SCAN: str = "scan_library"
+priv const TASK_KIND_TITLEDB_REFRESH: str = "titledb_refresh"
+priv const TASK_LOG_MAX: u64 = 100
+
+@derive(Eq, Show, std.Json)
 priv struct ScanJob {
     priv id: u64
     priv name: str = "scan_library"
     priv status: str = "queued"
+    priv completion_pct: u8 = 0
+    priv error_message: Option<str> = .None
+    priv created_at: Option<i64> = .None
+    priv started_at: Option<i64> = .None
+    priv completed_at: Option<i64> = .None
+    priv run_after: Option<i64> = .None
+    priv parent_id: Option<u64> = .None
+    priv worker_id: Option<u64> = .None
+    priv trigger: str = "manual"
+    priv legacy_id: Option<u64> = .None
+    priv legacy_name: Option<str> = .None
+    priv library_input: Option<str> = .None
 }
 
-@derive(std.Json)
+@derive(Eq, Show, std.Json)
 priv struct TaskLog {
     priv next_id: u64 = 1
     priv tasks: Vec<ScanJob> = []
+    priv legacy_migrated: bool = false
+    priv last_refresh_at: Option<i64> = .None
+    priv last_refresh_ok: bool = false
+    priv last_refresh_failed_at: Option<i64> = .None
+}
+
+priv fn is_executable_task_name(name: str) -> bool {
+    name == TASK_KIND_SCAN || name == TASK_KIND_TITLEDB_REFRESH
+}
+
+priv fn is_valid_task_name(name: str) -> bool {
+    match name {
+        "scan_library"
+        | "titledb_refresh"
+        | "update_titledb"
+        | "scan_libraries"
+        | "startup"
+        | "download_media"
+        | "download_media_for_title"
+        | "download_title_media"
+        | "media_cleanup"
+        | "add_file"
+        | "remove_library"
+        | "handle_file_added"
+        | "handle_file_moved"
+        | "handle_file_deleted"
+        | "handle_dir_deleted"
+        | "process_library"
+        | "process_file"
+        | "verify_file"
+        | "compress_file"
+        | "decompress_file"
+        | "library_maintenance"
+        | "remove_outdated_updates"
+        | "remove_missing_files"
+        | "add_missing_apps"
+        | "update_titles"
+        | "add_missing_apps_for_title"
+        | "update_titles_for_title" => true
+        _ => false
+    }
+}
+
+priv fn normalize_task_name(raw: str) -> Option<str> {
+    let lower = std.text.ascii_lower_str(raw.trim())
+    match lower {
+        "update_titledb" | "titledb_refresh" => .Some(TASK_KIND_TITLEDB_REFRESH)
+        "scan_libraries" | "scan_library" => .Some(TASK_KIND_SCAN)
+        _ => if is_valid_task_name(lower) { .Some(move lower) } else { .None }
+    }
+}
+
+priv fn is_active_task_status(status: str) -> bool {
+    status == "queued" || status == "running"
+}
+
+priv fn task_display_name(name: str) -> str {
+    match name {
+        "scan_library" | "scan_libraries" => "Scan library"
+        "titledb_refresh" | "update_titledb" => "Refresh TitleDB"
+        "startup" => "Startup"
+        "process_library" => "Process library files"
+        "process_file" => "Process file"
+        "library_maintenance" => "Library maintenance"
+        "remove_outdated_updates" => "Remove outdated updates"
+        "remove_missing_files" => "Remove missing files"
+        "add_missing_apps" => "Add missing content"
+        "update_titles" => "Update titles"
+        "verify_file" => "Verify file"
+        "compress_file" => "Compress file"
+        "decompress_file" => "Decompress file"
+        "download_media" | "download_media_for_title" | "download_title_media" => "Download media"
+        "media_cleanup" => "Media cleanup"
+        "add_file" => "Add file"
+        "remove_library" => "Remove library"
+        "handle_file_added" => "New file"
+        "handle_file_moved" => "Moved file"
+        "handle_file_deleted" => "Deleted file"
+        "handle_dir_deleted" => "Deleted folder"
+        "add_missing_apps_for_title" => "Add missing content for title"
+        "update_titles_for_title" => "Update title"
+        _ => name.replace("_", " ")
+    }
+}
+
+priv fn write_opt_epoch_rfc3339(mut w: std.json.Writer, key: str, value: Option<i64>) {
+    if value is .Some(ts) {
+        w.field_str(key, format_epoch_rfc3339(ts))
+    } else {
+        w.field_null(key)
+    }
+}
+
+priv fn write_task_object(mut w: std.json.Writer, task: ScanJob) {
+    w.begin_object()
+    w.field_u64("id", task.id)
+    w.field_str("name", task.name)
+    w.field_str("taskName", task.legacy_name ?? task.name)
+    if task.library_input is .Some(input) { w.field_str("input", input) }
+    w.field_str("displayName", task_display_name(task.name))
+    w.field_str("status", task.status)
+    w.field_u64("completionPct", task.completion_pct.to_u64())
+    if task.error_message is .Some(err) {
+        w.field_str("errorMessage", err)
+    } else {
+        w.field_null("errorMessage")
+    }
+    if task.parent_id is .Some(pid) {
+        w.field_u64("parentId", pid)
+    } else {
+        w.field_null("parentId")
+    }
+    if task.worker_id is .Some(wid) {
+        w.field_u64("workerId", wid)
+    } else {
+        w.field_null("workerId")
+    }
+    w.field_str("trigger", task.trigger)
+    write_opt_epoch_rfc3339(mut w, "createdAt", task.created_at)
+    write_opt_epoch_rfc3339(mut w, "startedAt", task.started_at)
+    write_opt_epoch_rfc3339(mut w, "completedAt", task.completed_at)
+    write_opt_epoch_rfc3339(mut w, "runAfter", task.run_after)
+    w.end_object()
+}
+
+priv fn write_tasks_array(mut w: std.json.Writer, tasks: [ScanJob]) {
+    w.begin_array()
+    for task in tasks {
+        write_task_object(mut w, task)
+    }
+    w.end_array()
 }
 
 priv fn save_tasks(dir: str, log: TaskLog) needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.write_atomic(std.path.join(dir, "blood-tasks.json"), std.json.encode(log))?
 }
 
-priv fn load_tasks(dir: str) -> TaskLog needs { std.sys.Fs } fails { std.sys.IoError } {
-    let path = std.path.join(dir, "blood-tasks.json")
-    if !std.sys.Fs.exists(path)? { return TaskLog {} }
-    let log = std.json.decode<TaskLog>(read_state(path)?) ?? fail std.sys.io(.Invalid, path)
+priv fn validate_task_log(log: TaskLog, path: str) fails { std.sys.IoError } {
     let last: u64 = 0
-    let dirty = false
     for i in 0..log.tasks.len() {
         let task = log.tasks[i]
-        if task.id <= last || task.name != "scan_library" { fail std.sys.io(.Invalid, path) }
+        if task.id <= last || !is_valid_task_name(task.name) {
+            fail std.sys.io(.Invalid, path)
+        }
+        if task.completion_pct > 100 {
+            fail std.sys.io(.Invalid, path)
+        }
         last = task.id
         match task.status {
             "queued" | "running" | "completed" | "cancelled" | "interrupted" | "failed" => ()
             _ => fail std.sys.io(.Invalid, path)
         }
-        if task.status == "running" {
+    }
+    if log.next_id <= last || log.tasks.len() > TASK_LOG_MAX {
+        fail std.sys.io(.Invalid, path)
+    }
+}
+
+priv fn task_log_record_refresh_outcome(mut log: TaskLog, status: str, at: Option<i64>) {
+    let .Some(ts) = at else { return }
+    if status == "completed" {
+        let newer = match log.last_refresh_at {
+            .Some(prev) => ts >= prev
+            .None => true
+        }
+        if newer {
+            log.last_refresh_at = .Some(ts)
+            log.last_refresh_ok = true
+        }
+    } else if status == "failed" || status == "interrupted" {
+        let newer_fail = match log.last_refresh_failed_at {
+            .Some(prev) => ts >= prev
+            .None => true
+        }
+        if newer_fail {
+            log.last_refresh_failed_at = .Some(ts)
+        }
+        let newer_any = match log.last_refresh_at {
+            .Some(prev) => ts >= prev
+            .None => true
+        }
+        if newer_any {
+            log.last_refresh_at = .Some(ts)
+            log.last_refresh_ok = false
+        }
+    }
+}
+
+priv fn legacy_task_opt_str(rows: bsqlite.RowSet, row: u64, col: u64) -> Option<str> {
+    let .Some(v) = rows.cell(row, col) else { return .None }
+    if v.as_str() is .Some(s) {
+        if s.is_empty() { .None } else { .Some(s.clone()) }
+    } else {
+        .None
+    }
+}
+
+priv fn legacy_task_opt_i64(rows: bsqlite.RowSet, row: u64, col: u64) -> Option<i64> {
+    let .Some(v) = rows.cell(row, col) else { return .None }
+    v.as_i64()
+}
+
+priv fn legacy_task_opt_ts(rows: bsqlite.RowSet, row: u64, col: u64) -> Option<i64> {
+    let .Some(v) = rows.cell(row, col) else { return .None }
+    if v.as_i64() is .Some(n) {
+        return .Some(n)
+    }
+    if v.as_str() is .Some(s) {
+        return parse_timestamp_epoch(s)
+    }
+    .None
+}
+
+priv fn normalize_legacy_status(raw: str, name: str, cancel_requested: bool) -> Option<str> {
+    let lower = std.text.ascii_lower_str(raw.trim())
+    match lower {
+        "pending" | "queued" => {
+            if cancel_requested {
+                .Some("cancelled")
+            } else if is_executable_task_name(name) {
+                .Some("queued")
+            } else {
+                .Some("interrupted")
+            }
+        }
+        "running" | "waiting_for_children" => .Some("interrupted")
+        "completed" | "succeeded" | "done" | "ok" => .Some("completed")
+        "failed" | "error" => .Some("failed")
+        "cancelled" | "canceled" => .Some("cancelled")
+        "interrupted" => .Some("interrupted")
+        _ => .None
+    }
+}
+
+priv fn task_log_has_legacy_id(log: TaskLog, legacy_id: u64) -> bool {
+    for task in log.tasks {
+        if task.legacy_id == .Some(legacy_id) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn opt_i64_or(a: Option<i64>, b: Option<i64>) -> Option<i64> {
+    if a.is_some() { a } else { b }
+}
+
+priv fn task_event_time(task: ScanJob) -> Option<i64> {
+    opt_i64_or(task.completed_at, opt_i64_or(task.started_at, task.created_at))
+}
+
+priv fn task_log_prune_to_cap(mut log: TaskLog) {
+    while log.tasks.len() > TASK_LOG_MAX {
+        let evict: Option<u64> = .None
+        for i in 0..log.tasks.len() {
+            if !is_active_task_status(log.tasks[i].status) {
+                evict = .Some(i)
+                break
+            }
+        }
+        let idx = evict ?? 0
+        let removed = try {
+            let _ = log.tasks.remove(idx)?
+            true
+        } catch {
+            NotFound { .. } => false
+        }
+        if !removed {
+            break
+        }
+    }
+}
+
+priv fn read_legacy_tasks_db(db_path: str, mut log: TaskLog) -> Option<bool>
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(db_path)?
+    defer db.close()
+    let tables = db.query("SELECT name FROM sqlite_master WHERE type='table' AND name='tasks'")?
+    if tables.is_empty() {
+        return .Some(false)
+    }
+    let cols = db.query("PRAGMA table_info(tasks)")?
+    if cols.is_empty() {
+        return .Some(false)
+    }
+    let has_id = false
+    let has_name = false
+    let has_status = false
+    let has_pct = false
+    let has_err = false
+    let has_created = false
+    let has_started = false
+    let has_completed = false
+    let has_run_after = false
+    let has_parent = false
+    let has_worker = false
+    let has_input = false
+    let has_cancel = false
+    for i in 0..cols.len() {
+        match legacy_text(cols, i, 1) {
+            "id" => has_id = true
+            "task_name" => has_name = true
+            "status" => has_status = true
+            "completion_pct" => has_pct = true
+            "error_message" => has_err = true
+            "created_at" => has_created = true
+            "started_at" => has_started = true
+            "completed_at" => has_completed = true
+            "run_after" => has_run_after = true
+            "parent_id" => has_parent = true
+            "worker_id" => has_worker = true
+            "input_json" => has_input = true
+            "cancel_requested" => has_cancel = true
+            _ => ()
+        }
+    }
+    if !has_id || !has_name || !has_status {
+        return .None
+    }
+    let sql = "SELECT id, task_name, status"
+    sql.push(if has_pct { ", completion_pct" } else { ", NULL" })
+    sql.push(if has_err { ", error_message" } else { ", NULL" })
+    sql.push(if has_created { ", created_at" } else { ", NULL" })
+    sql.push(if has_started { ", started_at" } else { ", NULL" })
+    sql.push(if has_completed { ", completed_at" } else { ", NULL" })
+    sql.push(if has_run_after { ", run_after" } else { ", NULL" })
+    sql.push(if has_parent { ", parent_id" } else { ", NULL" })
+    sql.push(if has_worker { ", worker_id" } else { ", NULL" })
+    sql.push(if has_cancel { ", cancel_requested" } else { ", 0" })
+    sql.push(if has_input { ", input_json" } else { ", NULL" })
+    sql.push(" FROM tasks ORDER BY id ASC")
+
+    let rows = db.query(sql)?
+    if rows.is_empty() {
+        log.legacy_migrated = true
+        return .Some(false)
+    }
+
+    let empty_before = log.tasks.is_empty()
+    let migrated_any = false
+    let max_legacy_id: u64 = 0
+    for i in 0..rows.len() {
+        let raw_id = legacy_task_opt_i64(rows, i, 0) ?? 0
+        if raw_id <= 0 {
+            return .None
+        }
+        let legacy_id = raw_id.to_u64()
+        if legacy_id <= max_legacy_id {
+            return .None
+        }
+        max_legacy_id = legacy_id
+        if task_log_has_legacy_id(log, legacy_id) {
+            continue
+        }
+        let raw_name = legacy_text(rows, i, 1)
+        let .Some(name) = normalize_task_name(raw_name) else {
+            return .None
+        }
+        let cancel_req = (legacy_task_opt_i64(rows, i, 11) ?? 0) != 0
+        let raw_status = legacy_text(rows, i, 2)
+        let .Some(status) = normalize_legacy_status(raw_status, name, cancel_req) else {
+            return .None
+        }
+        let raw_pct = legacy_task_opt_i64(rows, i, 3) ?? 0
+        let clamped_pct = std.num.clamp(raw_pct, 0, 100).to_u8()
+        let completion_pct: u8 = if status == "completed" && clamped_pct == 0 { 100 } else { clamped_pct }
+        let error_message = legacy_task_opt_str(rows, i, 4)
+        let created_at = legacy_task_opt_ts(rows, i, 5)
+        let started_at = legacy_task_opt_ts(rows, i, 6)
+        let completed_at = legacy_task_opt_ts(rows, i, 7)
+        let run_after = legacy_task_opt_ts(rows, i, 8)
+        let parent_id: Option<u64> = match legacy_task_opt_i64(rows, i, 9) {
+            .Some(pid) if pid > 0 => .Some(pid.to_u64())
+            _ => .None
+        }
+        let worker_id: Option<u64> = if status == "running" {
+            match legacy_task_opt_i64(rows, i, 10) {
+                .Some(wid) if wid > 0 => .Some(wid.to_u64())
+                _ => .None
+            }
+        } else {
+            .None
+        }
+        let trigger = if run_after.is_some() { "scheduled" } else { "legacy" }
+
+        if name == TASK_KIND_TITLEDB_REFRESH {
+            let outcome_at = opt_i64_or(completed_at, opt_i64_or(started_at, created_at))
+            task_log_record_refresh_outcome(mut log, status, outcome_at)
+        }
+
+        let assigned_id: u64 = if empty_before {
+            legacy_id
+        } else {
+            if log.next_id == std.u64.MAX {
+                return .None
+            }
+            let id = log.next_id
+            log.next_id += 1
+            id
+        }
+
+        log.tasks.push(ScanJob {
+            id: assigned_id
+            name
+            status
+            completion_pct
+            error_message
+            created_at
+            started_at
+            completed_at
+            run_after
+            parent_id
+            worker_id
+            trigger
+            legacy_id: .Some(legacy_id)
+            legacy_name: .Some(raw_name.clone())
+            library_input: legacy_library_input(raw_name, legacy_text(rows, i, 12))
+        })
+        migrated_any = true
+    }
+
+    if empty_before && max_legacy_id > 0 {
+        if max_legacy_id == std.u64.MAX {
+            return .None
+        }
+        if log.next_id <= max_legacy_id {
+            log.next_id = max_legacy_id + 1
+        }
+    }
+    task_log_prune_to_cap(mut log)
+    log.legacy_migrated = true
+    .Some(migrated_any)
+}
+
+/// Reads legacy SQLite task history read-only from `db_path` (leaving `ownfoil.db` byte-identical)
+/// and merges normalized rows into `log`. Returns `true` if any rows were migrated.
+priv fn migrate_legacy_tasks(db_path: str, mut log: TaskLog) -> bool
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    if log.legacy_migrated {
+        return false
+    }
+    if !std.sys.Fs.exists(db_path)? {
+        return false
+    }
+    let res = read_legacy_tasks_db(db_path, mut log) ?? fail std.sys.io(.Invalid, db_path)
+    let .Some(migrated) = res else {
+        fail std.sys.io(.Invalid, db_path)
+    }
+    migrated
+}
+
+priv fn load_tasks(dir: str) -> TaskLog needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.path.join(dir, "blood-tasks.json")
+    let db_path = std.path.join(dir, "ownfoil.db")
+    let existed = std.sys.Fs.exists(path)?
+    let log = if existed {
+        std.json.decode<TaskLog>(read_state(path)?) ?? fail std.sys.io(.Invalid, path)
+    } else {
+        TaskLog {}
+    }
+    if existed {
+        validate_task_log(log, path)?
+    }
+    let dirty = false
+    for i in 0..log.tasks.len() {
+        if log.tasks[i].status == "running" {
             log.tasks[i].status = "interrupted"
+            log.tasks[i].worker_id = .None
+            if log.tasks[i].name == TASK_KIND_TITLEDB_REFRESH {
+                let at = task_event_time(log.tasks[i])
+                task_log_record_refresh_outcome(mut log, "interrupted", at)
+            }
             dirty = true
         }
     }
-    if log.next_id <= last || log.tasks.len() > 100 { fail std.sys.io(.Invalid, path) }
-    if dirty { save_tasks(dir, log)? }
+    if !log.legacy_migrated {
+        if migrate_legacy_tasks(db_path, mut log)? {
+            dirty = true
+        }
+    }
+    if dirty {
+        save_tasks(dir, log)?
+    }
     move log
 }
 
 priv fn task_snapshot(log: TaskLog) -> str {
-    "{\"tasks\":${std.json.encode(log.tasks)}}"
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("tasks")
+    write_tasks_array(mut w, log.tasks.view_of())
+    w.key("workers")
+    write_workers_array(mut w, build_workers(log).view_of())
+    w.end_object()
+    w.finish()
+}
+
+priv fn task_log_make_room(mut log: TaskLog) -> bool {
+    if log.tasks.len() < TASK_LOG_MAX {
+        return true
+    }
+    for i in 0..log.tasks.len() {
+        if !is_active_task_status(log.tasks[i].status) {
+            return try {
+                let _ = log.tasks.remove(i)?
+                true
+            } catch {
+                NotFound { .. } => false
+            }
+        }
+    }
+    false
+}
+
+priv fn queue_job(
+    dir: str,
+    log: TaskLog,
+    name: str,
+    trigger: str,
+    created_at: Option<i64>,
+    run_after: Option<i64>,
+) -> (TaskLog, u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.path.join(dir, "blood-tasks.json")
+    if !is_executable_task_name(name) {
+        fail std.sys.io(.Invalid, path)
+    }
+    let updated = log.clone()
+    if updated.next_id == std.u64.MAX {
+        fail std.sys.io(.Invalid, path)
+    }
+    if !task_log_make_room(mut updated) {
+        fail std.sys.io(.Invalid, path)
+    }
+    let id = updated.next_id
+    updated.next_id += 1
+    updated.tasks.push(ScanJob {
+        id
+        name: name.clone()
+        status: "queued"
+        completion_pct: 0
+        created_at
+        run_after
+        trigger: trigger.clone()
+    })
+    save_tasks(dir, updated)?
+    (move updated, id)
+}
+
+priv fn queue_refresh_internal(
+    cfg: Config,
+    log: TaskLog,
+    created_at: Option<i64>,
+    trigger: str,
+) -> TaskLog needs { std.sys.Fs } fails { std.sys.IoError } {
+    let updated = log.clone()
+    for i in 0..updated.tasks.len() {
+        if updated.tasks[i].name != TASK_KIND_TITLEDB_REFRESH {
+            continue
+        }
+        if updated.tasks[i].status == "running" {
+            return move updated
+        }
+        if updated.tasks[i].status == "queued" {
+            if updated.tasks[i].run_after.is_some() {
+                updated.tasks[i].run_after = .None
+                updated.tasks[i].trigger = trigger.clone()
+                save_tasks(cfg.data_dir, updated)?
+            }
+            return move updated
+        }
+    }
+    let (next_log, _id) = queue_job(cfg.data_dir, updated, TASK_KIND_TITLEDB_REFRESH, trigger, created_at, .None)?
+    move next_log
+}
+
+/// Durably enqueues a `titledb_refresh` job into `blood-tasks.json`.
+/// Deduplicates against an active `titledb_refresh` job and promotes any future-scheduled
+/// `titledb_refresh` job to run immediately.
+priv fn queue_refresh(cfg: Config, log: TaskLog) -> TaskLog needs { std.sys.Fs } fails { std.sys.IoError } {
+    queue_refresh_internal(cfg, log, .None, "manual")?
+}
+
+priv fn queue_refresh_at(cfg: Config, log: TaskLog, now: i64, trigger: str) -> TaskLog
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    queue_refresh_internal(cfg, log, .Some(now), trigger)?
+}
+
+priv fn dismiss_failed_tasks(cfg: Config, log: TaskLog, id: Option<u64>) -> (TaskLog, u64)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let updated = log.clone()
+    let kept: Vec<ScanJob> = []
+    let removed: u64 = 0
+    for task in updated.tasks {
+        let matches_id = match id {
+            .Some(target) => task.id == target
+            .None => true
+        }
+        if task.status == "failed" && matches_id {
+            removed += 1
+        } else {
+            kept.push(task.clone())
+        }
+    }
+    if removed > 0 {
+        updated.tasks = move kept
+        save_tasks(cfg.data_dir, updated)?
+    }
+    (move updated, removed)
 }
 
 priv fn task_request(mut admin: Administration, req: http.Request) -> http.Response needs { std.sys.Fs } {
@@ -50,10 +642,7 @@ priv fn task_request(mut admin: Administration, req: http.Request) -> http.Respo
     let id: u64 = 0
     if req.route_id == 54 {
         if log.next_id == std.u64.MAX { return http.Response.empty(409) }
-        if log.tasks.len() >= 100 {
-            if log.tasks[0].status == "queued" || log.tasks[0].status == "running" { return http.Response.empty(429) }
-            let _ = log.tasks.remove(0) ?? return http.Response.empty(500)
-        }
+        if !task_log_make_room(mut log) { return http.Response.empty(429) }
         id = log.next_id
         log.next_id += 1
         log.tasks.push(ScanJob { id })
@@ -61,8 +650,9 @@ priv fn task_request(mut admin: Administration, req: http.Request) -> http.Respo
         id = parse_strict_u64(req.param(0) ?? "") ?? return http.Response.empty(400)
         let found = for i in 0..log.tasks.len() {
             if log.tasks[i].id == id {
-                if log.tasks[i].status != "queued" && log.tasks[i].status != "running" { return http.Response.empty(409) }
+                if !is_active_task_status(log.tasks[i].status) { return http.Response.empty(409) }
                 log.tasks[i].status = "cancelled"
+                log.tasks[i].worker_id = .None
                 break true
             }
         } else { false }
@@ -74,13 +664,102 @@ priv fn task_request(mut admin: Administration, req: http.Request) -> http.Respo
     json("{\"success\":true,\"id\":$id}")
 }
 
+priv fn task_is_runnable_at(task: ScanJob, now: i64) -> bool {
+    if task.status != "queued" || !is_executable_task_name(task.name) {
+        return false
+    }
+    match task.run_after {
+        .None => true
+        .Some(at) => now >= at
+    }
+}
+
+priv fn has_runnable_job(log: TaskLog, now: i64) -> bool {
+    for task in log.tasks {
+        if task_is_runnable_at(task, now) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_job_cancelled(log: TaskLog, id: u64) -> bool {
+    for task in log.tasks {
+        if task.id == id {
+            return task.status != "running"
+        }
+    }
+    true
+}
+
+priv fn claim_next_job(mut admin: Administration, now: i64) -> Option<ScanJob> needs { std.sys.Fs } {
+    for i in 0..admin.tasks.tasks.len() {
+        if task_is_runnable_at(admin.tasks.tasks[i], now) {
+            let log = admin.tasks.clone()
+            log.tasks[i].status = "running"
+            log.tasks[i].worker_id = .Some(1)
+            log.tasks[i].started_at = .Some(now)
+            log.tasks[i].run_after = .None
+            save_tasks(admin.cfg.data_dir, log) ?? return .None
+            let claimed = log.tasks[i].clone()
+            admin.tasks = move log
+            admin.tasks_changed = true
+            return .Some(move claimed)
+        }
+    }
+    .None
+}
+
+priv fn update_job_progress(mut admin: Administration, id: u64, pct: u8) {
+    let clamped: u8 = if pct > 100 { 100 } else { pct }
+    for i in 0..admin.tasks.tasks.len() {
+        if admin.tasks.tasks[i].id == id && admin.tasks.tasks[i].status == "running" {
+            if clamped > admin.tasks.tasks[i].completion_pct {
+                admin.tasks.tasks[i].completion_pct = clamped
+                admin.tasks_changed = true
+            }
+            break
+        }
+    }
+}
+
+priv fn complete_job(mut admin: Administration, id: u64, ok: bool, error: Option<str>, now: i64)
+    needs { std.sys.Fs, std.sys.Stdio } {
+    for i in 0..admin.tasks.tasks.len() {
+        if admin.tasks.tasks[i].id != id || admin.tasks.tasks[i].status != "running" {
+            continue
+        }
+        let status = if ok { "completed" } else { "failed" }
+        admin.tasks.tasks[i].status = status.clone()
+        admin.tasks.tasks[i].worker_id = .None
+        admin.tasks.tasks[i].completed_at = .Some(now)
+        if ok {
+            admin.tasks.tasks[i].completion_pct = 100
+            admin.tasks.tasks[i].error_message = .None
+        } else {
+            admin.tasks.tasks[i].error_message = error.clone()
+        }
+        if admin.tasks.tasks[i].name == TASK_KIND_TITLEDB_REFRESH {
+            task_log_record_refresh_outcome(mut admin.tasks, status, .Some(now))
+        }
+        admin.tasks_changed = true
+        if (try save_tasks(admin.cfg.data_dir, admin.tasks)) is .Err(_) {
+            std.sys.Stdio.eprintln("Could not save final task status")
+        }
+        break
+    }
+}
+
 // Only the timer claims queued jobs. The library writer excludes concurrent
 // root edits, while the administration lock stays free during directory walks.
 priv fn claim_job(mut admin: Administration) -> Option<u64> needs { std.sys.Fs } {
     for i in 0..admin.tasks.tasks.len() {
-        if admin.tasks.tasks[i].status == "queued" {
+        if admin.tasks.tasks[i].status == "queued"
+            && admin.tasks.tasks[i].name == TASK_KIND_SCAN
+            && admin.tasks.tasks[i].run_after.is_none() {
             let log = admin.tasks.clone()
             log.tasks[i].status = "running"
+            log.tasks[i].worker_id = .Some(1)
             save_tasks(admin.cfg.data_dir, log) ?? return .None
             admin.tasks = move log
             admin.tasks_changed = true
@@ -97,26 +776,30 @@ priv fn run_job(admin: std.sync.Mutex<Administration>, state: std.sync.Mutex<Lib
         let cfg = admin.with { a => a.cfg.clone() }
         let scanned = try {
             scan_roots_until(cfg.roots) {
-                admin.with { a =>
-                    for task in a.tasks.tasks {
-                        if task.id == id { return task.status != "running" }
-                    }
-                    true
-                }
+                admin.with { a => is_job_cancelled(a.tasks, id) }
             }?
         }
         admin.with { mut a =>
             for i in 0..a.tasks.tasks.len() {
                 if a.tasks.tasks[i].id != id || a.tasks.tasks[i].status != "running" { continue }
                 let status = "failed"
+                let err_msg: Option<str> = .Some("Library scan failed")
                 if scanned is .Ok(scans) {
                     if (try commit_scan(cfg, scans)) is .Ok(games) {
                         let library = library_snapshot(move games)
                         state.with { mut current => current = move library }
                         status = "completed"
+                        err_msg = .None
                     }
                 }
-                a.tasks.tasks[i].status = status
+                a.tasks.tasks[i].status = status.clone()
+                a.tasks.tasks[i].worker_id = .None
+                if status == "completed" {
+                    a.tasks.tasks[i].completion_pct = 100
+                    a.tasks.tasks[i].error_message = .None
+                } else {
+                    a.tasks.tasks[i].error_message = move err_msg
+                }
                 a.tasks_changed = true
                 if (try save_tasks(cfg.data_dir, a.tasks)) is .Err(_) {
                     std.sys.Stdio.eprintln("Could not save final scan status")
@@ -126,4 +809,17 @@ priv fn run_job(admin: std.sync.Mutex<Administration>, state: std.sync.Mutex<Lib
         }
         true
     }
+}
+
+// Only expose supported scan parameters in administrative task snapshots.
+// Other legacy task inputs may contain credentials or private configuration.
+priv fn legacy_library_input(name: str, raw: str) -> Option<str> {
+    if name != "scan_library" && name != "scan_libraries" && name != "remove_missing_files" { return .None }
+    if raw.len() > 8192 { return .None }
+    let obj = std.json.Value.parse(raw) ?? return .None
+    if !obj.is_object() { return .None }
+    if obj.get_view("library_path") is .Some(value) && value.as_str() is .Some(path) {
+        return .Some("{\"library_path\":${std.json.encode(path)}}")
+    }
+    .Some("{}")
 }

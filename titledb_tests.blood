@@ -1,0 +1,510 @@
+namespace ownfoil
+
+priv fn titledb_test_cfg(data_dir: str, region_code: str = "US", language: str = "en", enabled: bool = true) -> Config {
+    Config {
+        data_dir: data_dir.clone()
+        db_path: std.path.join(data_dir, "ownfoil.db")
+        titledb_enabled: enabled
+        titledb_region: region_code.clone()
+        titledb_language: language.clone()
+    }
+}
+
+priv fn titledb_test_game(id: u64, title_id: str, kind: str, version: Option<u64>, name: str) -> Game {
+    Game {
+        id
+        root: "/games"
+        relative_path: name.clone()
+        name: name.clone()
+        size: 1024
+        title_id: Option.Some(title_id.clone())
+        version
+        kind: kind.clone()
+    }
+}
+
+test "titledb validates region language and title ids" {
+    assert(titledb_valid_region_or_language("US"))
+    assert(titledb_valid_region_or_language("zh-Hans"))
+    assert(titledb_valid_region_or_language("en_GB"))
+    assert(!titledb_valid_region_or_language(""))
+    assert(!titledb_valid_region_or_language("../../etc"))
+    assert(!titledb_valid_region_or_language("123456789"))
+    assert(!titledb_valid_region_or_language("US/en"))
+
+    assert(titledb_normalize_id("010067e01198a000") == Option.Some("010067E01198A000"))
+    assert(titledb_normalize_id(" 0x010067e01198a000 ") == Option.Some("010067E01198A000"))
+    assert(titledb_normalize_id("010067E0") == Option.None)
+    assert(titledb_normalize_id("010067E01198A00G") == Option.None)
+}
+
+test "titledb parses upstream json with camelCase normalization and bounds" {
+    let raw = r#"{
+        "70010000027982": {
+            "id": "010067e01198a000",
+            "name": "Biped",
+            "icon_url": "/i/biped.jpg",
+            "banner_url": "https://cdn.example/banner.jpg",
+            "description": "Co-op adventure",
+            "publisher": "NEXT Studios",
+            "category": "[\"Action\",\"Puzzle\"]",
+            "release_date": 20200702
+        },
+        "0100000000010000": {
+            "name": "Odyssey",
+            "iconUrl": "https://cdn.example/odyssey.jpg"
+        },
+        "999999": {
+            "id": "not-a-hex-id",
+            "name": "Skipped"
+        }
+    }"#
+    let parsed = titledb_parse_titles_json(raw)?
+    assert(parsed.len() == 2)
+
+    let .Some(biped_raw) = parsed.get_cloned_str("010067E01198A000") else {
+        assert(false)
+        return
+    }
+    let biped = std.json.Value.parse(biped_raw)?
+    assert(biped.get("titleId")?.as_str() == Option.Some("010067E01198A000"))
+    assert(biped.get("name")?.as_str() == Option.Some("Biped"))
+    assert(biped.get("iconUrl")?.as_str() == Option.Some("https://img-eshop.cdn.nintendo.net/i/biped.jpg"))
+    assert(biped.get("bannerUrl")?.as_str() == Option.Some("https://cdn.example/banner.jpg"))
+    assert(biped.get("description")?.as_str() == Option.Some("Co-op adventure"))
+    assert(biped.get("publisher")?.as_str() == Option.Some("NEXT Studios"))
+    assert(biped.get("source")?.as_str() == Option.Some("titledb"))
+    assert(biped.get("releaseDate")?.as_u64() == Option.Some(20200702))
+    let cat = biped.get("category")?
+    assert(cat.is_array() && cat.len() == 2)
+
+    let .Some(odyssey_raw) = parsed.get_cloned_str("0100000000010000") else {
+        assert(false)
+        return
+    }
+    let odyssey = std.json.Value.parse(odyssey_raw)?
+    assert(odyssey.get("name")?.as_str() == Option.Some("Odyssey"))
+
+    // Legacy array cache format with nested `record`.
+    let legacy_arr = r#"[{"id":"0100000000020000","name":"Legacy","icon_url":"/i/l.jpg","record":{"description":"From legacy array"}}]"#
+    let arr_parsed = titledb_parse_titles_json(legacy_arr)?
+    assert(arr_parsed.len() == 1)
+    let leg = std.json.Value.parse(arr_parsed.get_cloned_str("0100000000020000") ?? "{}")?
+    assert(leg.get("name")?.as_str() == Option.Some("Legacy"))
+    assert(leg.get("description")?.as_str() == Option.Some("From legacy array"))
+    assert(leg.get("iconUrl")?.as_str() == Option.Some("https://img-eshop.cdn.nintendo.net/i/l.jpg"))
+
+    // Rejects non-object root, non-object entry, trailing garbage, byte limit, and entry limit.
+    assert((try titledb_parse_titles_json("\"bad\"")).is_err())
+    assert((try titledb_parse_titles_json(r#"{"0100000000010000":123}"#)).is_err())
+    assert((try titledb_parse_titles_json(r#"{"0100000000010000":{"name":"Ok"}} trailing"#)).is_err())
+    assert((try titledb_parse_titles_bounded(raw, 16, 100)).is_err())
+    assert((try titledb_parse_titles_bounded(raw, 65536, 1)).is_err())
+}
+
+test "titledb bounded zstd decompression accepts valid frames and rejects truncated or oversized" {
+    let payload = r#"{"010067E01198A000":{"id":"010067E01198A000","name":"Biped"}}"#
+    let compressed = std.compress.zstd.compress(std.bytes.of_str(payload).view_of())
+    let decoded = titledb_decompress_zst_bounded(compressed.view_of(), 4096)?
+    assert(decoded == payload)
+
+    // Oversized uncompressed payload rejected.
+    assert((try titledb_decompress_zst_bounded(compressed.view_of(), 10)).is_err())
+
+    // Truncated frame rejected.
+    let truncated = compressed.slice(0, compressed.len() - 1)
+    assert((try titledb_decompress_zst_bounded(truncated.view_of(), 4096)).is_err())
+}
+
+test "titledb loads optional titledb.json once and reloads from separate offline Blood cache" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ownfoil-titledb-cache-")?
+        defer { let _ = try tmp.close() }
+        let data_dir = std.path.join(tmp.path(), "data")
+        std.sys.Fs.make_dir_all(data_dir)?
+        let cfg = titledb_test_cfg(data_dir)
+
+        // Empty startup succeeds with 0 entries.
+        let empty_db = load_titledb(cfg)?
+        assert(empty_db.records.is_empty())
+        assert(titledb_needs_initial_refresh(empty_db))
+
+        // Write optional source `<data_dir>/titledb.json`.
+        let src_path = std.path.join(data_dir, "titledb.json")
+        let src_json = r#"{"0100000000010000":{"id":"0100000000010000","name":"Offline Game","description":"Stored offline","iconUrl":"https://cdn.example/icon.png"}}"#
+        std.sys.Fs.write_atomic(src_path, src_json)?
+
+        // Disabled mode skips loading base titles.
+        let disabled = load_titledb(titledb_test_cfg(data_dir, "US", "en", false))?
+        assert(disabled.records.is_empty())
+
+        // Invalid region/language fails closed.
+        assert((try load_titledb(titledb_test_cfg(data_dir, "../../etc", "en", true))).is_err())
+
+        // Enabled load imports from `titledb.json` and writes separate `blood-titledb.json`.
+        let loaded = load_titledb(cfg)?
+        assert(loaded.records.len() == 1)
+        assert(loaded.loaded_from == "titledb_json")
+        assert(!titledb_needs_initial_refresh(loaded))
+        assert(std.sys.Fs.exists(titledb_cache_path(data_dir))?)
+        assert(std.sys.Fs.read_text(src_path)? == src_json)
+
+        let .Some(info) = titledb_lookup(loaded, "0100000000010000") else {
+            assert(false)
+            return
+        }
+        assert(info.name == Option.Some("Offline Game"))
+        assert(info.description == Option.Some("Stored offline"))
+
+        // Remove `titledb.json`; subsequent load serves from offline Blood cache.
+        std.sys.Fs.remove(src_path)?
+        let cached = load_titledb(cfg)?
+        assert(cached.records.len() == 1)
+        assert(cached.loaded_from == "cache")
+        assert(titledb_display_name(cached, "0100000000010000", "Fallback") == "Offline Game")
+
+        // Region switch ignores stale US cache and loads EU regional source.
+        let tdb_dir = std.path.join(data_dir, "titledb")
+        std.sys.Fs.make_dir_all(tdb_dir)?
+        std.sys.Fs.write_atomic(
+            std.path.join(tdb_dir, "titles.EU.fr.json"),
+            r#"{"0100000000020000":{"id":"0100000000020000","name":"Jeu EU"}}"#,
+        )?
+        let eu = load_titledb(titledb_test_cfg(data_dir, "EU", "fr", true))?
+        assert(eu.records.len() == 1)
+        assert(titledb_lookup(eu, "0100000000010000").is_none())
+        assert(titledb_display_name(eu, "0100000000020000", "Fallback") == "Jeu EU")
+    }
+}
+
+test "titledb overrides merge with custom > titledb > extract precedence and survive reload" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ownfoil-titledb-ov-")?
+        defer { let _ = try tmp.close() }
+        let data_dir = std.path.join(tmp.path(), "data")
+        let cfg = titledb_test_cfg(data_dir)
+
+        let db = import_titledb(
+            cfg,
+            r#"{"0100000000000000":{"id":"0100000000000000","name":"Provider","iconUrl":"https://cdn.example/p.png"}}"#,
+        )?
+
+        // Set extracted fallback metadata (fills publisher, adds homebrew title).
+        let ext: Map<str, str> = Map.new()
+        ext.insert("0100000000000000", r#"{"name":"Extracted","publisher":"File Publisher"}"#)
+        ext.insert("0100000000001000", r#"{"name":"Homebrew"}"#)
+        db = titledb_set_extracted(cfg, db, ext)?
+
+        let .Some(merged1) = titledb_lookup(db, "0100000000000000") else {
+            assert(false)
+            return
+        }
+        assert(merged1.name == Option.Some("Provider"))
+        assert(merged1.publisher == Option.Some("File Publisher"))
+        assert(merged1.source == "titledb")
+        assert(titledb_display_name(db, "0100000000001000", "X") == "Homebrew")
+
+        // Apply custom override: null/empty fields must not erase base/extracted fields; local icon path preserved.
+        db = override_title(
+            cfg,
+            db,
+            "0100000000000000",
+            Option.Some(r#"{"name":"Custom Title","publisher":null,"icon_url":"/api/media/local.png"}"#),
+        )?
+        let .Some(merged2) = titledb_lookup(db, "0100000000000000") else {
+            assert(false)
+            return
+        }
+        assert(merged2.name == Option.Some("Custom Title"))
+        assert(merged2.publisher == Option.Some("File Publisher"))
+        assert(merged2.icon_url == Option.Some("/api/media/local.png"))
+        assert(merged2.source == "custom")
+
+        // Verify records map directly satisfies cross-owner camelCase contract.
+        let .Some(flat_rec) = db.records.get_cloned_str("0100000000000000") else {
+            assert(false)
+            return
+        }
+        let parsed_rec = std.json.Value.parse(flat_rec)?
+        assert(parsed_rec.get("name")?.as_str() == Option.Some("Custom Title"))
+        assert(parsed_rec.get("iconUrl")?.as_str() == Option.Some("/api/media/local.png"))
+
+        // Custom-only title (not in base or extracted).
+        db = override_title(cfg, db, "0100000000009999", Option.Some(r#"{"name":"Custom Only"}"#))?
+        assert(titledb_display_name(db, "0100000000009999", "X") == "Custom Only")
+
+        // Reload from disk preserves overrides; re-importing base TitleDB also preserves overrides.
+        let reloaded = load_titledb(cfg)?
+        assert(titledb_display_name(reloaded, "0100000000000000", "X") == "Custom Title")
+        assert(titledb_display_name(reloaded, "0100000000009999", "X") == "Custom Only")
+
+        let reimported = import_titledb(
+            cfg,
+            r#"{"0100000000000000":{"id":"0100000000000000","name":"Provider v2","description":"Updated"}}"#,
+        )?
+        let .Some(after_import) = titledb_lookup(reimported, "0100000000000000") else {
+            assert(false)
+            return
+        }
+        assert(after_import.name == Option.Some("Custom Title"))
+        assert(after_import.description == Option.Some("Updated"))
+
+        // Reject invalid ID or non-object override without mutating state.
+        let ov_before = std.sys.Fs.read_text(titledb_overrides_path(data_dir))?
+        assert((try override_title(cfg, reimported, "bad-id", Option.Some("{}"))).is_err())
+        assert((try override_title(cfg, reimported, "0100000000000000", Option.Some("[1,2]"))).is_err())
+        assert(std.sys.Fs.read_text(titledb_overrides_path(data_dir))? == ov_before)
+
+        // Remove overrides with .None: restores provider for base title and deletes custom-only title.
+        let cleaned = override_title(cfg, reimported, "0100000000000000", .None)?
+        assert(titledb_display_name(cleaned, "0100000000000000", "X") == "Provider v2")
+        let cleaned2 = override_title(cfg, cleaned, "0100000000009999", .None)?
+        assert(titledb_lookup(cleaned2, "0100000000009999").is_none())
+    }
+}
+
+test "titledb atomic refresh rolls back on invalid titles, invalid artifacts, or empty refresh" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ownfoil-titledb-rollback-")?
+        defer { let _ = try tmp.close() }
+        let data_dir = std.path.join(tmp.path(), "data")
+        let cfg = titledb_test_cfg(data_dir)
+
+        let initial = import_titledb(
+            cfg,
+            r#"{"0100000000010000":{"id":"0100000000010000","name":"Original Title"}}"#,
+        )?
+        let cache_file = titledb_cache_path(data_dir)
+        let saved_bytes = std.sys.Fs.read_text(cache_file)?
+
+        // 1. Malformed JSON in import_titledb fails and leaves disk untouched.
+        assert((try import_titledb(cfg, "{broken")).is_err())
+        assert(std.sys.Fs.read_text(cache_file)? == saved_bytes)
+
+        // 2. Malformed artifact in refresh_titledb fails and leaves disk untouched.
+        let bad_art = Option.Some(TitleDbArtifactsRaw {
+            cnmts_json: Option.Some("{broken")
+        })
+        assert((try refresh_titledb(
+            cfg,
+            initial,
+            r#"{"0100000000010000":{"id":"0100000000010000","name":"Should Not Persist"}}"#,
+            bad_art,
+        )).is_err())
+        assert(std.sys.Fs.read_text(cache_file)? == saved_bytes)
+
+        // 3. Empty refresh payload fails closed instead of wiping existing titles.
+        assert((try refresh_titledb(cfg, initial, "{}", .None)).is_err())
+        assert(std.sys.Fs.read_text(cache_file)? == saved_bytes)
+
+        // 4. Valid atomic refresh updates titles and artifacts together.
+        let good_art = Option.Some(TitleDbArtifactsRaw {
+            versions_json: Option.Some(r#"{"0100000000010000":{"0":"2020-01-01","65536":"2021-05-01"}}"#)
+            versions_txt: Option.Some("0100000000010000 131072\n")
+            cnmts_json: Option.Some(r#"{"0100000000011001":{"0":{"titleType":130,"otherApplicationId":"0100000000010000"}}}"#)
+            languages_json: Option.Some(r#"{"0100000000010000":["en","ja"],"US":["en","fr"]}"#)
+        })
+        let refreshed = refresh_titledb(
+            cfg,
+            initial,
+            r#"{"0100000000010000":{"id":"0100000000010000","name":"Refreshed Title"}}"#,
+            good_art,
+        )?
+        assert(refreshed.revision == initial.revision + 1)
+        assert(titledb_display_name(refreshed, "0100000000010000", "X") == "Refreshed Title")
+        assert(titledb_latest_version(refreshed, "0100000000010000") == Option.Some(131072))
+        assert(titledb_dlc_for_title(refreshed, "0100000000010000").len() == 1)
+        assert(titledb_region_language_available(refreshed, "US", "fr") == Option.Some(true))
+        assert(titledb_region_language_available(refreshed, "US", "de") == Option.Some(false))
+
+        // Reload verifies atomic persistence of both titles and artifacts.
+        let reloaded = load_titledb(cfg)?
+        assert(titledb_display_name(reloaded, "0100000000010000", "X") == "Refreshed Title")
+        assert(titledb_latest_version(reloaded, "0100000000010000") == Option.Some(131072))
+        assert(titledb_dlc_for_title(reloaded, "0100000000010000").len() == 1)
+        assert(titledb_languages(reloaded, "0100000000010000") == Option.Some(["en", "ja"]))
+    }
+}
+
+test "titledb parses versions, nested cnmts, languages, and computes completeness" {
+    let art = titledb_parse_artifact_buffers(
+        Option.Some(r#"{"0100000000010000":{"versions":[0,"65536"],"latestVersion":131072},"0100000000020000":"42"}"#),
+        Option.Some("# comment\n0100000000010000 262144\n0100000000030000|7\n"),
+        Option.Some(r#"{
+            "0100000000010800":{"type":"Patch","baseId":"0100000000010000","version":"262144","requiredSystemVersion":"0x100"},
+            "0100000000011001":{"0":{"titleType":130,"otherApplicationId":"0100000000010000"},"65536":{"titleType":130,"otherApplicationId":"0100000000010000"}},
+            "0100000000011002":{"titleType":"AddOnContent","baseTitleId":"0100000000010000","version":0}
+        }"#),
+        Option.Some(r#"{"0100000000010000":{"languages":["ja","en","en"]},"GB":["en"]}"#),
+    )?
+
+    let db = titledb_empty("US", "en")
+    db.versions = art.versions
+    db.cnmts = art.cnmts
+    db.languages = art.languages
+    db.regions = art.regions
+    db.records.insert("0100000000010000", r#"{"name":"Alpha","titleId":"0100000000010000"}"#)
+    db.records.insert("0100000000040000", r#"{"name":"Simple","titleId":"0100000000040000"}"#)
+
+    assert(titledb_latest_version(db, "0100000000010000") == Option.Some(262144))
+    assert(titledb_latest_version(db, "0100000000020000") == Option.Some(42))
+    assert(titledb_latest_version(db, "0100000000030000") == Option.Some(7))
+    let .Some(upd_cnmt) = titledb_cnmt(db, "0100000000010800") else {
+        assert(false)
+        return
+    }
+    assert(upd_cnmt.required_system_version == Option.Some(256))
+    assert(titledb_languages(db, "0100000000010000") == Option.Some(["en", "ja"]))
+    assert(titledb_region_language_available(db, "GB", "en") == Option.Some(true))
+
+    // Case 1: Base + outdated update + only 1 of 2 DLCs (latest version 65536 satisfies DLC1 without v0).
+    let partial_games: Vec<Game> = [
+        titledb_test_game(1, "0100000000010000", "base", Option.Some(0), "Alpha.nsp"),
+        titledb_test_game(2, "0100000000010800", "update", Option.Some(131072), "Alpha_upd.nsp"),
+        titledb_test_game(3, "0100000000011001", "dlc", Option.Some(65536), "Alpha_dlc1.nsp"),
+        titledb_test_game(4, "0100000000040000", "base", Option.Some(0), "Simple.nsp"),
+    ]
+    let c1 = titledb_completeness(db, partial_games.view_of(), "0100000000010000")
+    assert(c1.have_base)
+    assert(!c1.up_to_date)
+    assert(!c1.complete)
+    assert(c1.owned_update_version == Option.Some(131072))
+    assert(c1.latest_update_version == Option.Some(262144))
+    assert(c1.owned_dlcs == 1 && c1.total_dlcs == 2)
+    assert(c1.missing_dlcs == ["0100000000011002"])
+
+    // Simple title with no known updates or DLCs is both up-to-date and complete.
+    let c_simple = titledb_completeness(db, partial_games.view_of(), "0100000000040000")
+    assert(c_simple.have_base && c_simple.up_to_date && c_simple.complete)
+
+    let sum1 = titledb_completeness_summary(db, partial_games.view_of())
+    assert(sum1.total == 2 && sum1.owned == 2 && sum1.up_to_date == 1 && sum1.complete == 1)
+
+    // Case 2: Add latest update + missing DLC2 -> both up-to-date and complete.
+    partial_games.push(titledb_test_game(5, "0100000000010800", "update", Option.Some(262144), "Alpha_upd2.nsp"))
+    partial_games.push(titledb_test_game(6, "0100000000011002", "dlc", Option.Some(0), "Alpha_dlc2.nsp"))
+    let c2 = titledb_completeness(db, partial_games.view_of(), "0100000000010000")
+    assert(c2.have_base && c2.up_to_date && c2.complete)
+    assert(c2.missing_dlcs.is_empty())
+
+    let enriched = titledb_enrich_title_names(db, partial_games.view_of())
+    assert(enriched.get_cloned_str("0100000000010000") == Option.Some("Alpha"))
+}
+
+test "titledb imports legacy Rust SQLite cache and overrides read-only without mutating SQLite" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ownfoil-titledb-sqlite-")?
+        defer { let _ = try tmp.close() }
+        let data_dir = std.path.join(tmp.path(), "data")
+        let tdb_dir = std.path.join(data_dir, "titledb")
+        std.sys.Fs.make_dir_all(tdb_dir)?
+
+        let meta_path = std.path.join(tdb_dir, "metadata.sqlite")
+        {
+            let sql = bsqlite.Database.open_rw(meta_path)?
+            defer sql.close()
+            let _ = sql.exec("CREATE TABLE titles (id TEXT PRIMARY KEY, icon_url TEXT, banner_url TEXT, name TEXT, record TEXT NOT NULL DEFAULT '{}')")?
+            let _ = sql.exec("CREATE TABLE extracted_titles (id TEXT PRIMARY KEY, record TEXT NOT NULL)")?
+            let _ = sql.exec("CREATE TABLE custom_titles (id TEXT PRIMARY KEY, record TEXT NOT NULL)")?
+            let _ = sql.exec("CREATE TABLE versions (title_id TEXT PRIMARY KEY, latest_version INTEGER, versions TEXT NOT NULL, release_dates TEXT NOT NULL DEFAULT '{}')")?
+            let _ = sql.exec("CREATE TABLE cnmts (app_id TEXT NOT NULL, title_id TEXT NOT NULL, title_type TEXT, base_title_id TEXT, version INTEGER, required_system_version INTEGER)")?
+            let _ = sql.exec("CREATE TABLE languages (title_id TEXT PRIMARY KEY, languages TEXT NOT NULL)")?
+            let _ = sql.exec("CREATE TABLE regions (region TEXT PRIMARY KEY, languages TEXT NOT NULL)")?
+            let _ = sql.exec("CREATE TABLE metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL)")?
+
+            let _ = sql.exec("INSERT INTO metadata VALUES ('region', 'US'), ('language', 'en')")?
+            let _ = sql.exec("INSERT INTO titles VALUES ('0100000000010000', 'https://cdn.example/i.jpg', 'https://cdn.example/b.jpg', 'SQLite Game', '{\"description\":\"From SQLite\",\"publisher\":\"SQL Pub\"}')")?
+            let _ = sql.exec("INSERT INTO extracted_titles VALUES ('0100000000010000', '{\"name\":\"Extracted Name\",\"intro\":\"Short intro\"}')")?
+            let _ = sql.exec("INSERT INTO custom_titles VALUES ('0100000000010000', '{\"name\":\"Custom SQLite Override\"}')")?
+            let _ = sql.exec("INSERT INTO versions VALUES ('0100000000010000', 131072, '[0,65536,131072]', '{\"131072\":\"2023-03-01\"}')")?
+            let _ = sql.exec("INSERT INTO cnmts VALUES ('0100000000011001', '0100000000011001', 'DLC', '0100000000010000', 0, 65536)")?
+            let _ = sql.exec("INSERT INTO languages VALUES ('0100000000010000', '[\"en\",\"es\"]')")?
+            let _ = sql.exec("INSERT INTO regions VALUES ('US', '[\"en\",\"es\"]')")?
+        }
+
+        let main_db_path = std.path.join(data_dir, "ownfoil.db")
+        {
+            let sql = bsqlite.Database.open_rw(main_db_path)?
+            defer sql.close()
+            let _ = sql.exec("CREATE TABLE title_overrides (id TEXT PRIMARY KEY, source TEXT NOT NULL, name TEXT, icon_url TEXT, nca_key TEXT)")?
+            let _ = sql.exec("INSERT INTO title_overrides VALUES ('0100000000050000', 'custom', 'Main DB Override', '/api/media/main.png', 'deadbeef')")?
+        }
+
+        let meta_before = std.sys.Fs.read(meta_path)?
+        let main_before = std.sys.Fs.read(main_db_path)?
+
+        let cfg = titledb_test_cfg(data_dir)
+        let loaded = load_titledb(cfg)?
+        assert(loaded.loaded_from == "legacy_sqlite")
+        assert(loaded.records.len() == 2)
+
+        let .Some(g1) = titledb_lookup(loaded, "0100000000010000") else {
+            assert(false)
+            return
+        }
+        assert(g1.name == Option.Some("Custom SQLite Override"))
+        assert(g1.description == Option.Some("From SQLite"))
+        assert(g1.publisher == Option.Some("SQL Pub"))
+        assert(g1.source == "custom")
+        assert(titledb_latest_version(loaded, "0100000000010000") == Option.Some(131072))
+        assert(titledb_dlc_for_title(loaded, "0100000000010000").len() == 1)
+        assert(titledb_languages(loaded, "0100000000010000") == Option.Some(["en", "es"]))
+        assert(titledb_region_language_available(loaded, "US", "es") == Option.Some(true))
+
+        let .Some(g5_raw) = loaded.records.get_cloned_str("0100000000050000") else {
+            assert(false)
+            return
+        }
+        let g5 = std.json.Value.parse(g5_raw)?
+        assert(g5.get("name")?.as_str() == Option.Some("Main DB Override"))
+        assert(g5.get("iconUrl")?.as_str() == Option.Some("/api/media/main.png"))
+        assert(g5.get("key")?.as_str() == Option.Some("deadbeef"))
+
+        // Legacy SQLite files remain byte-for-byte untouched!
+        assert(std.sys.Fs.read(meta_path)? == meta_before)
+        assert(std.sys.Fs.read(main_db_path)? == main_before)
+
+        // Region mismatch skips legacy SQLite base titles cleanly.
+        let jp = load_titledb(titledb_test_cfg(data_dir, "JP", "ja", true))?
+        assert(jp.base_records.is_empty())
+    }
+}
+
+test "titledb merges duplicate title ids, refreshes from file, and fails closed on corrupt cache" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ownfoil-titledb-edge-")?
+        defer { let _ = try tmp.close() }
+        let data_dir = std.path.join(tmp.path(), "data")
+        let cfg = titledb_test_cfg(data_dir)
+
+        // Duplicate title IDs across NSU keys fill missing fields without clobbering existing fields.
+        let dup_raw = r#"{
+            "70010000000001": {"id":"0100000000010000","name":"First Name","iconUrl":"https://cdn.example/1.jpg"},
+            "70010000000002": {"id":"0100000000010000","name":"Second Name","description":"Filled description"}
+        }"#
+        let db = import_titledb(cfg, dup_raw)?
+        let .Some(info) = titledb_lookup(db, "0100000000010000") else {
+            assert(false)
+            return
+        }
+        assert(info.name == Option.Some("First Name"))
+        assert(info.description == Option.Some("Filled description"))
+        let fp1 = titledb_provider_fingerprint(db)
+
+        // refresh_titledb_from_file updates cache atomically and bumps fingerprint.
+        let next_file = std.path.join(tmp.path(), "next.json")
+        std.sys.Fs.write_atomic(
+            next_file,
+            r#"{"0100000000010000":{"id":"0100000000010000","name":"From File"}}"#,
+        )?
+        let refreshed = refresh_titledb_from_file(cfg, db, next_file)?
+        assert(titledb_display_name(refreshed, "0100000000010000", "X") == "From File")
+        assert(titledb_provider_fingerprint(refreshed) != fp1)
+
+        // Corrupt blood-titledb.json fails closed without modifying the file.
+        let cache_file = titledb_cache_path(data_dir)
+        std.sys.Fs.write_atomic(cache_file, "{corrupt")?
+        assert((try load_titledb(cfg)).is_err())
+        assert(std.sys.Fs.read_text(cache_file)? == "{corrupt")
+    }
+}

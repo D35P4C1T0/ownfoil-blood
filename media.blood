@@ -1,0 +1,1262 @@
+/// Secure, bounded offline artwork caching, resizing, eviction, and HTTP media serving
+/// aligned with pinned upstream `ownfoil-rs` (`src/media.rs`, `src/http/native.rs`,
+/// `src/http/handlers.rs::shop_icon`, `shop_banner`, `settings_local_media_usage`).
+///
+/// Security invariants:
+/// - Offline only: never opens sockets, resolves DNS, or declares `std.sys.Net`.
+/// - Closed allowlists for `kind` (`icon`, `banner`, `screenshot`), `size` (`original`,
+///   `thumb`, `client`, `screen`), and strict `<64-lowercase-hex>.jpg` filenames.
+/// - Never uses URLs, title IDs, or record fields as local filesystem paths.
+/// - Rejects symlinks on every directory component under `{data_dir}/media` and on target files;
+///   reads are bounded and `O_NOFOLLOW` (`std.sys.Fs.read_regular_bounded_nofollow`);
+///   writes are atomic (`std.sys.Fs.write_atomic`).
+/// - Enforces strict decode caps: <= 16 MiB input, JPEG-only storage, <= 8192x8192 dimensions,
+///   <= 64 MiB RGBA8 pixel buffer (16,777,216 pixels).
+/// - Bounded disk cache with oldest-asset eviction (`media_evict_to_budget`) and grace-window
+///   orphan collection (`media_collect_json`).
+///
+/// Integration notes for lead (`main.blood` / `config.blood`):
+/// - Add `pub local_media_enabled: bool = true` to `Config`.
+/// - Wire routes (all guarded by `Access.Shop` except usage which requires `Access.Admin`):
+///   - `GET /api/media/{title}/{kind}/{position}/{size}/{hash}` -> `media_reply(cfg, records, req)`
+///   - `GET /api/shop/icon/{title}` -> `media_reply(cfg, records, req)`
+///   - `GET /api/shop/banner/{title}` -> `media_reply(cfg, records, req)`
+///   - `GET /api/settings/local_media/usage` -> `media_usage_json(cfg)` (or `media_reply`)
+/// - For online cache misses, use `media_miss_target(cfg, records, req)` + `media_validate_outbound_url`
+///   to fetch safely, then call `media_ingest` (or `media_ingest_kind`) and re-invoke `media_reply`.
+namespace ownfoil
+
+/// Maximum artwork file size accepted for decoding, caching, or serving (16 MiB, matching `media.rs`).
+priv const MEDIA_MAX_BYTES: u64 = 16_777_216u64
+
+/// Maximum single image dimension in pixels (matching `media.rs` 8192x8192 cap).
+priv const MEDIA_MAX_DIM: u32 = 8192u32
+
+/// Maximum decoded RGBA8 pixel count (64 MiB / 4 = 16,777,216 pixels, matching `media.rs` `max_alloc`).
+priv const MEDIA_MAX_PIXELS: u64 = 16_777_216u64
+
+/// Default total byte ceiling across all cached artwork renditions (512 MiB).
+priv const MEDIA_DEFAULT_MAX_CACHE_BYTES: u64 = 536_870_912u64
+
+/// Default total file count ceiling across all cached artwork renditions.
+priv const MEDIA_DEFAULT_MAX_CACHE_FILES: u64 = 65_536u64
+
+/// Default orphan collection grace period in seconds (matching `media.rs::collect`).
+priv const MEDIA_GRACE_SECONDS: u64 = 3600u64
+
+/// Maximum accepted source URL length in bytes.
+priv const MEDIA_MAX_SOURCE_LEN: u64 = 8192u64
+
+/// Immutable private Cache-Control header matching `http/native.rs::media`.
+priv const MEDIA_CACHE_CONTROL: str = "private, max-age=31536000, immutable"
+
+/// Vary header matching `http/native.rs::media`.
+priv const MEDIA_VARY: str = "Authorization, Cookie"
+
+/// Placeholder SVG Cache-Control header matching `http/responses.rs::static_png_response`.
+priv const MEDIA_PLACEHOLDER_CACHE_CONTROL: str = "public, max-age=604800, immutable"
+
+@derive(Copy, Eq, Show, std.Json)
+priv struct MediaBucketUsage {
+    priv files: u64 = 0u64
+    priv bytes: u64 = 0u64
+}
+
+@derive(Copy, Eq, Show, std.Json)
+priv struct MediaKindUsage {
+    priv original: MediaBucketUsage = MediaBucketUsage {}
+    priv thumb: MediaBucketUsage = MediaBucketUsage {}
+    priv client: MediaBucketUsage = MediaBucketUsage {}
+    priv screen: MediaBucketUsage = MediaBucketUsage {}
+}
+
+@derive(Eq, Show, std.Json)
+priv struct MediaUsage {
+    priv icon: MediaKindUsage = MediaKindUsage {}
+    priv banner: MediaKindUsage = MediaKindUsage {}
+    priv screenshot: MediaKindUsage = MediaKindUsage {}
+}
+
+@derive(Eq, Show, std.Json)
+priv struct MediaCollectReport {
+    priv removed: u64 = 0u64
+    priv usage: MediaUsage = MediaUsage {}
+}
+
+/// GraphQL / native Sphaira image descriptor matching `http/native.rs::image`.
+@derive(Eq, Show, std.Json)
+priv struct MediaImageDescriptor {
+    priv url: str
+    priv size: str
+    priv local: bool
+    priv width: Option<u32>
+    priv height: Option<u32>
+}
+
+/// Parsed cache-miss target returned by [[media_miss_target]] for optional lead network fetching.
+@derive(Eq, Show)
+priv struct MediaMissTarget {
+    priv title_id: str
+    priv kind: str
+    priv position: u64
+    priv size: str
+    priv filename: str
+    priv source_url: str
+}
+
+priv struct MediaRouteParts {
+    priv title: str
+    priv kind: str
+    priv position: u64
+    priv size: str
+    priv filename: str
+}
+
+priv struct MediaRenditions {
+    priv screen: Vec<u8>
+    priv client: Vec<u8>
+    priv thumb: Vec<u8>
+}
+
+priv struct MediaAssetGroup {
+    priv kind: str
+    priv filename: str
+    priv bytes: u64
+    priv files: u64
+    priv newest_ns: i64
+}
+
+// --- Allowlists, hashing, geometry, and format helpers ---
+
+priv fn media_kinds() -> [str; 3] {
+    ["icon", "banner", "screenshot"]
+}
+
+priv fn media_sizes() -> [str; 4] {
+    ["original", "thumb", "client", "screen"]
+}
+
+priv fn media_canonical_kind(raw: str) -> Option<str> {
+    match raw {
+        "icon" => .Some("icon"),
+        "banner" => .Some("banner"),
+        "screenshot" => .Some("screenshot"),
+        _ => .None,
+    }
+}
+
+priv fn media_canonical_size(raw: str) -> Option<str> {
+    match raw {
+        "original" => .Some("original"),
+        "thumb" => .Some("thumb"),
+        "client" => .Some("client"),
+        "screen" => .Some("screen"),
+        _ => .None,
+    }
+}
+
+priv fn media_ascii_upper(s: str) -> str {
+    let b: [u8] = s
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(b.len())
+    for i in 0u64..b.len() {
+        let c = b[i]
+        if c >= 'a' && c <= 'z' {
+            out.push_byte(c - 32u8)
+        } else {
+            out.push_byte(c)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn media_is_lower_hex_byte(c: u8) -> bool {
+    (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')
+}
+
+/// Validates a canonical hashed media filename (`<64-lowercase-hex>.jpg`).
+priv fn media_is_valid_filename(name: str) -> bool {
+    let b: [u8] = name
+    if b.len() != 68u64 { return false }
+    if b[64u64] != '.' || b[65u64] != 'j' || b[66u64] != 'p' || b[67u64] != 'g' {
+        return false
+    }
+    for i in 0u64..64u64 {
+        if !media_is_lower_hex_byte(b[i]) { return false }
+    }
+    true
+}
+
+/// SHA-256 lowercase hex digest of `source`, matching `media.rs::source_hash`.
+priv fn media_source_hash(source: str) -> str {
+    let bytes: [u8] = source
+    let digest = std.crypto.sha256(bytes)
+    std.enc.hex_str(digest[0..32])
+}
+
+/// Canonical cached artwork filename (`<sha256>.jpg`) for `source`.
+priv fn media_filename(source: str) -> str {
+    "${media_source_hash(source)}.jpg"
+}
+
+/// Target bounding box `(width, height)` for `(kind, size)`, matching `media.rs::bounds`.
+priv fn media_bounds(kind: str, size: str) -> Option<(u32, u32)> {
+    let is_icon = kind == "icon"
+    match size {
+        "thumb" => .Some(if is_icon { (176u32, 176u32) } else { (320u32, 180u32) }),
+        "client" => .Some(if is_icon { (256u32, 256u32) } else { (720u32, 405u32) }),
+        "screen" => .Some(if is_icon { (720u32, 720u32) } else { (1280u32, 720u32) }),
+        _ => .None,
+    }
+}
+
+/// Fitted positive dimensions preserving aspect ratio without upscaling and using
+/// IEEE round-ties-to-even, matching `media.rs::fit`.
+priv fn media_fit(width: u32, height: u32, kind: str, size: str) -> (u32, u32) {
+    if width == 0u32 || height == 0u32 { return (width, height) }
+    let .Some(b) = media_bounds(kind, size) else { return (width, height) }
+    let sw = b.0.to_f64() / width.to_f64()
+    let sh = b.1.to_f64() / height.to_f64()
+    let scale = std.f64.min(std.f64.min(sw, sh), 1.0)
+    let fw = std.f64.max(std.f64.round_ties_even(width.to_f64() * scale), 1.0).to_u32()
+    let fh = std.f64.max(std.f64.round_ties_even(height.to_f64() * scale), 1.0).to_u32()
+    (fw, fh)
+}
+
+/// Whether `url` has a recognized non-JPEG image extension (before `?`/`#`), matching `media.rs::remote_only`.
+priv fn media_remote_only(url: str) -> bool {
+    let b: [u8] = url
+    let end = b.len()
+    for i in 0u64..b.len() {
+        if b[i] == '?' || b[i] == '#' {
+            end = i
+            break
+        }
+    }
+    let slash: u64 = 0u64
+    let has_slash = false
+    for i in 0u64..end {
+        if b[i] == '/' {
+            slash = i
+            has_slash = true
+        }
+    }
+    let leaf_start = if has_slash { slash + 1u64 } else { 0u64 }
+    let dot: u64 = 0u64
+    let has_dot = false
+    for i in leaf_start..end {
+        if b[i] == '.' {
+            dot = i
+            has_dot = true
+        }
+    }
+    if !has_dot || dot + 1u64 >= end { return false }
+    let ext = std.text.ascii_lower_str(url[dot + 1u64..end].clone())
+    match ext {
+        "png" | "gif" | "webp" | "tif" | "tiff" | "tga" | "dds" | "bmp" | "ico" | "hdr" | "exr" | "pbm" | "pam" | "ppm" | "pgm" | "pnm" | "ff" | "avif" | "qoi" => true,
+        _ => false,
+    }
+}
+
+/// Validates that `url` is a syntactically safe `http://` or `https://` redirect target with
+/// a non-empty host and no control characters, spaces, or CRLF header-injection bytes.
+/// Explicitly rejects `file://`, relative/absolute local paths, protocol-relative URLs, etc.
+priv fn media_is_safe_redirect_url(url: str) -> bool {
+    let b: [u8] = url
+    let n = b.len()
+    if n == 0u64 || n > MEDIA_MAX_SOURCE_LEN { return false }
+    for i in 0u64..n {
+        let c = b[i]
+        if c <= 0x20u8 || c >= 0x7Fu8 { return false }
+    }
+    let rest_start: u64 = if n > 7u64 && std.bytes.eq_ignore_ascii_case(url, 0u64, 7u64, "http://") {
+        7u64
+    } else if n > 8u64 && std.bytes.eq_ignore_ascii_case(url, 0u64, 8u64, "https://") {
+        8u64
+    } else {
+        return false
+    }
+    let first = b[rest_start]
+    if first == '/' || first == '?' || first == '#' || first == ':' || first == '@' || first == '\\' {
+        return false
+    }
+    true
+}
+
+priv fn media_is_disallowed_ipv4(addr: u32, allow_loopback: bool) -> bool {
+    let a = (addr >> 24) & 0xFFu32
+    let b = (addr >> 16) & 0xFFu32
+    if a == 127u32 { return !allow_loopback }
+    if a == 0u32 || a == 10u32 || a >= 224u32 { return true }
+    if a == 100u32 && b >= 64u32 && b <= 127u32 { return true }
+    if a == 169u32 && b == 254u32 { return true }
+    if a == 172u32 && b >= 16u32 && b <= 31u32 { return true }
+    if a == 192u32 && b == 168u32 { return true }
+    false
+}
+
+priv fn media_is_disallowed_ipv6(hi: u64, lo: u64, allow_loopback: bool) -> bool {
+    if hi == 0u64 && lo == 0u64 { return true }
+    if hi == 0u64 && lo == 1u64 { return !allow_loopback }
+    // IPv4-mapped ::ffff:a.b.c.d
+    if hi == 0u64 && (lo >> 32) == 0xFFFFu64 {
+        return media_is_disallowed_ipv4((lo & 0xFFFF_FFFFu64).to_u32(), allow_loopback)
+    }
+    let top8 = (hi >> 56) & 0xFFu64
+    let top10 = (hi >> 54) & 0x3FFu64
+    // fc00::/7 ULA, fe80::/10 link-local, ff00::/8 multicast
+    if (top8 & 0xFEu64) == 0xFCu64 { return true }
+    if top10 == 0x3FAu64 { return true }
+    if top8 == 0xFFu64 { return true }
+    false
+}
+
+/// Validates an outbound artwork fetch URL against SSRF rules (matching `titledb.rs::validate_outbound_url`).
+/// Intended for lead's network fetcher; `media.blood` itself never makes network requests.
+priv fn media_validate_outbound_url(raw: str, allow_loopback: bool) -> bool {
+    if !media_is_safe_redirect_url(raw) { return false }
+    let b: [u8] = raw
+    let start: u64 = if b[4u64] == 's' || b[4u64] == 'S' { 8u64 } else { 7u64 }
+    let auth_end = b.len()
+    for i in start..b.len() {
+        let c = b[i]
+        if c == '/' || c == '?' || c == '#' {
+            auth_end = i
+            break
+        }
+        if c == '@' || c == '\\' { return false }
+    }
+    if auth_end <= start { return false }
+    let authority = raw[start..auth_end].clone()
+    let ab: [u8] = authority
+    let host = if ab[0u64] == '[' {
+        let close: u64 = 0u64
+        let found = for i in 1u64..ab.len() {
+            if ab[i] == ']' { close = i; break true }
+        } else {
+            false
+        }
+        if !found || close <= 1u64 { return false }
+        if close + 1u64 < ab.len() && ab[close + 1u64] != ':' { return false }
+        authority[1u64..close].clone()
+    } else {
+        let colon = ab.len()
+        for i in 0u64..ab.len() {
+            if ab[i] == ':' { colon = i; break }
+        }
+        authority[0u64..colon].clone()
+    }
+    if host.is_empty() { return false }
+    let lower = std.text.ascii_lower_str(host)
+    if !allow_loopback {
+        if lower == "localhost"
+            || lower.ends_with(".localhost")
+            || lower.ends_with(".local")
+            || lower.ends_with(".internal") {
+            return false
+        }
+    }
+    if http.parse_ip(host) is .Some(ip) {
+        return match ip {
+            .V4 { addr } => !media_is_disallowed_ipv4(addr, allow_loopback),
+            .V6 { hi, lo } => !media_is_disallowed_ipv6(hi, lo, allow_loopback),
+        }
+    }
+    true
+}
+
+// --- Record JSON parsing ---
+
+/// Extracts `iconUrl`, `bannerUrl`, or `screenshots[position]` from a flat camelCase title JSON
+/// record (supporting both array and JSON-string-encoded `screenshots`, matching `native.rs`).
+priv fn media_record_source(record_json: str, kind: str, position: u64) -> Option<str> {
+    let bytes: [u8] = record_json
+    let cur = std.json.Cursor.new(bytes)
+    let found: Option<str> = match kind {
+        "icon" => cur.opt_str("iconUrl") ?? .None,
+        "banner" => cur.opt_str("bannerUrl") ?? .None,
+        "screenshot" => {
+            let opt_sc = cur.opt_field("screenshots") ?? .None
+            let .Some(sc) = opt_sc else { return .None }
+            let sc_kind = sc.kind() ?? .Null
+            match sc_kind {
+                .Array => media_array_str_at(mut sc, position),
+                .Str => {
+                    let raw = sc.as_str() ?? ""
+                    if raw.is_empty() { return .None }
+                    let raw_bytes: [u8] = raw
+                    let inner = std.json.Cursor.new(raw_bytes)
+                    let inner_kind = inner.kind() ?? .Null
+                    if inner_kind == .Array { media_array_str_at(mut inner, position) } else { .None }
+                }
+                _ => .None,
+            }
+        }
+        _ => .None,
+    }
+    if found is .Some(s) {
+        if s.is_empty() { .None } else { .Some(move s) }
+    } else {
+        .None
+    }
+}
+
+priv fn media_array_str_at(mut arr: std.json.Cursor, position: u64) -> Option<str> {
+    let idx: u64 = 0u64
+    loop {
+        let next = arr.next_elem() ?? .None
+        let .Some(elem) = next else { return .None }
+        if idx == position {
+            let s = elem.as_str() ?? ""
+            return if s.is_empty() { .None } else { .Some(move s) }
+        }
+        idx += 1u64
+    }
+}
+
+priv fn media_record_local_enabled(record_json: str, default_local: bool) -> bool {
+    let bytes: [u8] = record_json
+    let cur = std.json.Cursor.new(bytes)
+    let opt = cur.opt_bool("_localMediaEnabled") ?? .None
+    opt ?? default_local
+}
+
+/// Extracts all validated artwork filenames referenced by `records` into a `"kind/filename"` set.
+priv fn media_collect_record_refs(records: Map<str, str>) -> Set<str> {
+    let keep: Set<str> = Set.new<str>()
+    let keys = records.keys_view()
+    for i in 0u64..keys.len() {
+        let .Some(rec_view) = records.get_view(keys[i]) else { continue }
+        let rec: str = rec_view.to_owned()
+        for kind in ["icon", "banner"] {
+            if media_record_source(rec, kind, 0u64) is .Some(url) {
+                media_insert_ref(mut keep, kind, url)
+            }
+        }
+        media_collect_screenshot_refs(rec, mut keep)
+    }
+    keep
+}
+
+priv fn media_insert_ref(mut keep: Set<str>, kind: str, url: str) {
+    if media_local_url_filename(url) is .Some(fname) {
+        let _ = keep.insert("${kind}/${fname}")
+    } else if !url.is_empty() {
+        let _ = keep.insert("${kind}/${media_filename(url)}")
+    }
+}
+
+priv fn media_collect_screenshot_refs(record_json: str, mut keep: Set<str>) {
+    let bytes: [u8] = record_json
+    let cur = std.json.Cursor.new(bytes)
+    let opt_sc = cur.opt_field("screenshots") ?? .None
+    let .Some(sc) = opt_sc else { return }
+    let sc_kind = sc.kind() ?? .Null
+    if sc_kind == .Array {
+        media_insert_array_refs(mut sc, mut keep)
+    } else if sc_kind == .Str {
+        let raw = sc.as_str() ?? ""
+        if !raw.is_empty() {
+            let raw_bytes: [u8] = raw
+            let inner = std.json.Cursor.new(raw_bytes)
+            if (inner.kind() ?? .Null) == .Array {
+                media_insert_array_refs(mut inner, mut keep)
+            }
+        }
+    }
+}
+
+priv fn media_insert_array_refs(mut arr: std.json.Cursor, mut keep: Set<str>) {
+    loop {
+        let next = arr.next_elem() ?? .None
+        let .Some(elem) = next else { break }
+        let url = elem.as_str() ?? ""
+        if !url.is_empty() {
+            media_insert_ref(mut keep, "screenshot", url)
+        }
+    }
+}
+
+// --- Safe path parsing & filesystem primitives ---
+
+priv fn media_parse_u64_strict(s: str) -> Option<u64> {
+    let b: [u8] = s
+    if b.len() == 0u64 || b.len() > 20u64 { return .None }
+    for i in 0u64..b.len() {
+        if b[i] < '0' || b[i] > '9' { return .None }
+    }
+    (try std.num.parse_u64(s)).ok()
+}
+
+priv fn media_is_safe_title_segment(s: str) -> bool {
+    let b: [u8] = s
+    if b.len() == 0u64 || b.len() > 64u64 { return false }
+    if s == "." || s == ".." { return false }
+    for i in 0u64..b.len() {
+        let c = b[i]
+        if c <= 0x20u8 || c >= 0x7Fu8 || c == '/' || c == '\\' || c == '%' || c == '?' || c == '#' {
+            return false
+        }
+    }
+    true
+}
+
+/// Strictly parses `/api/media/{title}/{kind}/{position}/{size}/{hash}`.
+/// Rejects percent-encoding, traversal, extra/missing segments, non-allowlisted kind/size,
+/// invalid position, and non-canonical filenames.
+priv fn media_parse_api_media_path(path: str) -> Option<MediaRouteParts> {
+    if !path.starts_with("/api/media/") { return .None }
+    let b: [u8] = path
+    for i in 0u64..b.len() {
+        let c = b[i]
+        if c <= 0x20u8 || c >= 0x7Fu8 || c == '\\' || c == '%' || c == '?' || c == '#' {
+            return .None
+        }
+    }
+    let rest = path[11u64..path.len()].clone()
+    let segs = rest.split("/")
+    if segs.len() != 5u64 { return .None }
+    let title = segs[0u64]
+    let kind_raw = segs[1u64]
+    let pos_raw = segs[2u64]
+    let size_raw = segs[3u64]
+    let hash_raw = segs[4u64]
+    if !media_is_safe_title_segment(title) { return .None }
+    let .Some(kind) = media_canonical_kind(kind_raw) else { return .None }
+    let .Some(position) = media_parse_u64_strict(pos_raw) else { return .None }
+    let .Some(size) = media_canonical_size(size_raw) else { return .None }
+    if !media_is_valid_filename(hash_raw) { return .None }
+    .Some(MediaRouteParts {
+        title: title.clone()
+        kind
+        position
+        size
+        filename: hash_raw.clone()
+    })
+}
+
+/// Extracts the validated `<64-hex>.jpg` trailing filename if `url` is a valid `/api/media/...` path.
+priv fn media_local_url_filename(url: str) -> Option<str> {
+    if media_parse_api_media_path(url) is .Some(parts) {
+        .Some(move parts.filename)
+    } else {
+        .None
+    }
+}
+
+priv fn media_is_real_dir_or_missing(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.stat(path)?
+        st.kind == .Dir
+    } catch {
+        std.sys.IoError { kind, .. } => kind == .NotFound,
+    }
+}
+
+priv fn media_is_existing_real_dir(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.stat(path)?
+        st.kind == .Dir
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn media_dir_path(cfg: Config, kind: str, size: str) -> str {
+    std.path.join(std.path.join(std.path.join(cfg.data_dir, "media"), kind), size)
+}
+
+priv fn media_file_path(cfg: Config, kind: str, size: str, filename: str) -> str {
+    std.path.join(media_dir_path(cfg, kind, size), filename)
+}
+
+priv fn media_source_file_path(cfg: Config, filename: str) -> str {
+    std.path.join(std.path.join(std.path.join(cfg.data_dir, "media"), "source"), filename)
+}
+
+/// Verifies `media`, `media/{kind}`, and `media/{kind}/{size}` are real directories (never symlinks)
+/// and creates any missing directories beneath `cfg.data_dir`.
+priv fn media_ensure_dir_safe(cfg: Config, kind: str, size: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let media_root = std.path.join(cfg.data_dir, "media")
+    if !media_is_real_dir_or_missing(media_root) {
+        fail std.sys.io(.Invalid, media_root)
+    }
+    let kind_dir = std.path.join(media_root, kind)
+    if !media_is_real_dir_or_missing(kind_dir) {
+        fail std.sys.io(.Invalid, kind_dir)
+    }
+    let size_dir = std.path.join(kind_dir, size)
+    if !media_is_real_dir_or_missing(size_dir) {
+        fail std.sys.io(.Invalid, size_dir)
+    }
+    std.sys.Fs.make_dir_all(size_dir)?
+    if !media_is_existing_real_dir(media_root)
+        || !media_is_existing_real_dir(kind_dir)
+        || !media_is_existing_real_dir(size_dir) {
+        fail std.sys.io(.Invalid, size_dir)
+    }
+    size_dir
+}
+
+/// Checks that the parent chain `{data_dir}/media/{sub1}/{sub2}` (when present) contains only real directories.
+priv fn media_parent_chain_safe(cfg: Config, kind: str, size: str) -> bool needs { std.sys.Fs } {
+    let media_root = std.path.join(cfg.data_dir, "media")
+    if !media_is_existing_real_dir(media_root) { return false }
+    let kind_dir = std.path.join(media_root, kind)
+    if !media_is_existing_real_dir(kind_dir) { return false }
+    let size_dir = std.path.join(kind_dir, size)
+    media_is_existing_real_dir(size_dir)
+}
+
+priv fn media_source_dir_safe(cfg: Config) -> bool needs { std.sys.Fs } {
+    let media_root = std.path.join(cfg.data_dir, "media")
+    if !media_is_existing_real_dir(media_root) { return false }
+    media_is_existing_real_dir(std.path.join(media_root, "source"))
+}
+
+/// Atomically writes `bytes` to `path`, refusing to overwrite symlinks or non-regular files.
+priv fn media_write_file_safe(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let ok_target = try {
+        let st = std.sys.Fs.stat(path)?
+        st.kind == .File
+    } catch {
+        std.sys.IoError { kind, .. } => kind == .NotFound,
+    }
+    if !ok_target { fail std.sys.io(.Invalid, path) }
+    std.sys.Fs.write_atomic(path, bytes)?
+}
+
+/// Reads a regular file safely without following symlinks and enforcing `MEDIA_MAX_BYTES`.
+priv fn media_read_regular_safe(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.stat(path)?
+        if st.kind != .File || st.len > MEDIA_MAX_BYTES { return .None }
+        let buf = std.sys.Fs.read_regular_bounded_nofollow(path, MEDIA_MAX_BYTES)?
+        .Some(std.bytes.Bytes.into_vec(move buf))
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+priv fn media_read_cached_rendition(cfg: Config, kind: str, size: str, filename: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    if !media_parent_chain_safe(cfg, kind, size) { return .None }
+    media_read_regular_safe(media_file_path(cfg, kind, size, filename))
+}
+
+priv fn media_has_cached_rendition(cfg: Config, kind: str, size: str, filename: str) -> bool needs { std.sys.Fs } {
+    if !media_parent_chain_safe(cfg, kind, size) { return false }
+    try {
+        let st = std.sys.Fs.stat(media_file_path(cfg, kind, size, filename))?
+        st.kind == .File && st.len <= MEDIA_MAX_BYTES
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+// --- Image decoding, progressive resizing, and full-chroma JPEG encoding ---
+
+priv fn media_decode_caps() -> image.Caps {
+    image.Caps { max_pixels: MEDIA_MAX_PIXELS, max_chunks: image.DEFAULT_MAX_CHUNKS }
+}
+
+/// Inspects and decodes JPEG artwork under strict byte, dimension (8192x8192), and pixel (64 MiB) caps.
+priv fn media_decode_jpeg(bytes: [u8]) -> image.Image fails { std.sys.IoError } {
+    if bytes.len() == 0u64 || bytes.len() > MEDIA_MAX_BYTES {
+        fail std.sys.io(.Invalid, "Artwork exceeds download limit")
+    }
+    let caps = media_decode_caps()
+    let header = image.inspect(bytes, caps) catch {
+        _ => fail std.sys.io(.Invalid, "Invalid artwork header")
+    }
+    if header.format != .Jpeg {
+        fail std.sys.io(.Invalid, "Only JPEG artwork can be stored")
+    }
+    if header.w == 0u32 || header.h == 0u32 || header.w > MEDIA_MAX_DIM || header.h > MEDIA_MAX_DIM {
+        fail std.sys.io(.Invalid, "Artwork dimensions exceed limit")
+    }
+    if header.w.to_u64() * header.h.to_u64() > MEDIA_MAX_PIXELS {
+        fail std.sys.io(.Invalid, "Artwork pixel budget exceeded")
+    }
+    let decoded = image.decode(bytes, caps) catch {
+        _ => fail std.sys.io(.Invalid, "Failed to decode JPEG artwork")
+    }
+    if decoded.w == 0u32 || decoded.h == 0u32 || decoded.w > MEDIA_MAX_DIM || decoded.h > MEDIA_MAX_DIM {
+        fail std.sys.io(.Invalid, "Decoded artwork dimensions exceed limit")
+    }
+    move decoded
+}
+
+/// Resizes `source` with Bilinear (Triangle) filter when needed and encodes full-chroma (4:4:4)
+/// baseline JPEG at quality 90 (`thumb`) or 85 (`client`/`screen`), matching `media.rs::render_step`.
+priv fn media_render_step(source: view image.Image, kind: str, size: str) -> (image.Image, Vec<u8>) fails { std.sys.IoError } {
+    let target = media_fit(source.w, source.h, kind, size)
+    let resized: image.Image = if target.0 == source.w && target.1 == source.h {
+        image.Image { w: source.w, h: source.h, pixels: source.pixels.clone() }
+    } else {
+        image.resample(source, target.0, target.1, .Bilinear) catch {
+            _ => fail std.sys.io(.Invalid, "Failed to resize artwork")
+        }
+    }
+    let quality: u32 = if size == "thumb" { 90u32 } else { 85u32 }
+    let encoded = image.jpeg.encode(resized, quality) catch {
+        _ => fail std.sys.io(.Invalid, "Failed to encode JPEG rendition")
+    }
+    (move resized, move encoded)
+}
+
+/// Downscales progressively `screen -> client -> thumb` for `kind`, preserving original bytes
+/// for `screen` when the image already fits within `screen` bounds (matching `media.rs::ingest`).
+priv fn media_render_for_kind(decoded: view image.Image, original_bytes: [u8], kind: str) -> MediaRenditions fails { std.sys.IoError } {
+    let screen_dims = media_fit(decoded.w, decoded.h, kind, "screen")
+    let (after_screen, screen_bytes): (image.Image, Vec<u8>) = if screen_dims.0 == decoded.w && screen_dims.1 == decoded.h {
+        (image.Image { w: decoded.w, h: decoded.h, pixels: decoded.pixels.clone() }, original_bytes.to_vec())
+    } else {
+        media_render_step(decoded, kind, "screen")?
+    }
+    let (after_client, client_bytes) = media_render_step(after_screen, kind, "client")?
+    let (_after_thumb, thumb_bytes) = media_render_step(after_client, kind, "thumb")?
+    MediaRenditions {
+        screen: move screen_bytes
+        client: move client_bytes
+        thumb: move thumb_bytes
+    }
+}
+
+priv fn media_write_kind_renditions(cfg: Config, kind: str, filename: str, original: [u8], renditions: view MediaRenditions) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir_orig = media_ensure_dir_safe(cfg, kind, "original")?
+    let dir_screen = media_ensure_dir_safe(cfg, kind, "screen")?
+    let dir_client = media_ensure_dir_safe(cfg, kind, "client")?
+    let dir_thumb = media_ensure_dir_safe(cfg, kind, "thumb")?
+    media_write_file_safe(std.path.join(dir_orig, filename), original)?
+    media_write_file_safe(std.path.join(dir_screen, filename), renditions.screen.view_of())?
+    media_write_file_safe(std.path.join(dir_client, filename), renditions.client.view_of())?
+    media_write_file_safe(std.path.join(dir_thumb, filename), renditions.thumb.view_of())?
+}
+
+/// Validates, decodes, resizes, and atomically caches JPEG artwork for `source` across all
+/// artwork kinds (`icon`, `banner`, `screenshot`) and renditions (`original`, `screen`, `client`,
+/// `thumb`), then enforces the bounded disk cache budget via oldest-asset eviction.
+priv fn media_ingest(cfg: Config, source: str, bytes: [u8]) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    media_ingest_with_budget(cfg, source, bytes, MEDIA_DEFAULT_MAX_CACHE_BYTES, MEDIA_DEFAULT_MAX_CACHE_FILES)?
+}
+
+/// Bounded variant of [[media_ingest]] accepting explicit cache byte and file ceilings.
+priv fn media_ingest_with_budget(cfg: Config, source: str, bytes: [u8], max_bytes: u64, max_files: u64) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    if source.is_empty() || source.len() > MEDIA_MAX_SOURCE_LEN {
+        fail std.sys.io(.Invalid, "Invalid artwork source")
+    }
+    let decoded = media_decode_jpeg(bytes)?
+    let filename = media_filename(source)
+    let icon_renditions = media_render_for_kind(decoded, bytes, "icon")?
+    // `banner` and `screenshot` share identical rendition bounds (320x180, 720x405, 1280x720).
+    let wide_renditions = media_render_for_kind(decoded, bytes, "banner")?
+    media_write_kind_renditions(cfg, "icon", filename, bytes, icon_renditions)?
+    media_write_kind_renditions(cfg, "banner", filename, bytes, wide_renditions)?
+    media_write_kind_renditions(cfg, "screenshot", filename, bytes, wide_renditions)?
+    let _ = media_evict_to_budget(cfg, max_bytes, max_files, .Some(filename.clone()))?
+}
+
+/// Kind-specific artwork ingestion returning original `(width, height)`, matching `media.rs::ingest`.
+priv fn media_ingest_kind(cfg: Config, kind: str, source: str, bytes: [u8]) -> (u32, u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if source.is_empty() || source.len() > MEDIA_MAX_SOURCE_LEN {
+        fail std.sys.io(.Invalid, "Invalid artwork source")
+    }
+    let .Some(canon_kind) = media_canonical_kind(kind) else {
+        fail std.sys.io(.Invalid, "Invalid artwork kind")
+    }
+    media_ingest_kind_as(cfg, canon_kind, media_filename(source), bytes, MEDIA_DEFAULT_MAX_CACHE_BYTES, MEDIA_DEFAULT_MAX_CACHE_FILES)?
+}
+
+priv fn media_ingest_kind_as(cfg: Config, canon_kind: str, filename: str, bytes: [u8], max_bytes: u64, max_files: u64) -> (u32, u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !media_is_valid_filename(filename) {
+        fail std.sys.io(.Invalid, "Invalid artwork filename")
+    }
+    let decoded = media_decode_jpeg(bytes)?
+    let dims = (decoded.w, decoded.h)
+    let renditions = media_render_for_kind(decoded, bytes, canon_kind)?
+    media_write_kind_renditions(cfg, canon_kind, filename, bytes, renditions)?
+    let _ = media_evict_to_budget(cfg, max_bytes, max_files, .Some(filename.clone()))?
+    dims
+}
+
+// --- Bounded eviction, orphan collection, and usage accounting ---
+
+priv fn media_cmp_asset_groups(a: MediaAssetGroup, b: MediaAssetGroup) -> Ordering {
+    if a.newest_ns < b.newest_ns { return .Less }
+    if a.newest_ns > b.newest_ns { return .Greater }
+    if a.kind < b.kind { return .Less }
+    if a.kind > b.kind { return .Greater }
+    if a.filename < b.filename { return .Less }
+    if a.filename > b.filename { return .Greater }
+    .Equal
+}
+
+/// Evicts oldest `(kind, filename)` asset groups (all renditions together) until total cached
+/// artwork across `KINDS x SIZES` fits within `max_bytes` and `max_files`.
+/// Never follows symlinks, never touches non-canonical filenames, and preserves `pinned_filename`.
+priv fn media_evict_to_budget(cfg: Config, max_bytes: u64, max_files: u64, pinned_filename: Option<str>) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let media_root = std.path.join(cfg.data_dir, "media")
+    if !media_is_existing_real_dir(media_root) { return 0u64 }
+    let total_bytes: u64 = 0u64
+    let total_files: u64 = 0u64
+    let groups_idx: Map<str, u64> = Map.new<str, u64>()
+    let groups: Vec<MediaAssetGroup> = []
+    for kind in media_kinds() {
+        let kind_dir = std.path.join(media_root, kind)
+        if !media_is_existing_real_dir(kind_dir) { continue }
+        for size in media_sizes() {
+            let size_dir = std.path.join(kind_dir, size)
+            if !media_is_existing_real_dir(size_dir) { continue }
+            let entries = std.sys.Fs.list(size_dir) ?? []
+            for entry in entries {
+                if entry.kind != .File || !media_is_valid_filename(entry.name) { continue }
+                let full = std.path.join(size_dir, entry.name)
+                let ok_st = (try std.sys.Fs.stat(full)).ok()
+                let .Some(st) = ok_st else { continue }
+                if st.kind != .File { continue }
+                total_bytes += st.len
+                total_files += 1u64
+                let key = "${kind}/${entry.name}"
+                if groups_idx.lookup(key) is .Some(idx) {
+                    groups[idx].bytes += st.len
+                    groups[idx].files += 1u64
+                    if st.modified.ns > groups[idx].newest_ns {
+                        groups[idx].newest_ns = st.modified.ns
+                    }
+                } else {
+                    let idx = groups.len()
+                    groups_idx.insert(move key, idx)
+                    groups.push(MediaAssetGroup {
+                        kind: kind.clone()
+                        filename: entry.name.clone()
+                        bytes: st.len
+                        files: 1u64
+                        newest_ns: st.modified.ns
+                    })
+                }
+            }
+        }
+    }
+    if total_bytes <= max_bytes && total_files <= max_files { return 0u64 }
+    let candidates: Vec<MediaAssetGroup> = []
+    for g in move groups {
+        let is_pinned = if pinned_filename is .Some(pin) { g.filename == pin } else { false }
+        if !is_pinned {
+            candidates.push(move g)
+        }
+    }
+    candidates.sort_by { a, b => media_cmp_asset_groups(a, b) }
+    let removed: u64 = 0u64
+    for g in candidates {
+        if total_bytes <= max_bytes && total_files <= max_files { break }
+        for size in media_sizes() {
+            let full = media_file_path(cfg, g.kind, size, g.filename)
+            let ok_st = (try std.sys.Fs.stat(full)).ok()
+            let .Some(st) = ok_st else { continue }
+            if st.kind != .File { continue }
+            std.sys.Fs.remove(full)?
+            removed += 1u64
+            total_bytes = if total_bytes >= st.len { total_bytes - st.len } else { 0u64 }
+            total_files = if total_files > 0u64 { total_files - 1u64 } else { 0u64 }
+        }
+    }
+    removed
+}
+
+/// Scans one `(kind, size)` cache directory, counting only regular files (never symlinks).
+priv fn media_scan_bucket(cfg: Config, kind: str, size: str) -> MediaBucketUsage needs { std.sys.Fs } {
+    if !media_parent_chain_safe(cfg, kind, size) { return MediaBucketUsage {} }
+    let dir = media_dir_path(cfg, kind, size)
+    let entries = std.sys.Fs.list(dir) ?? []
+    let files: u64 = 0u64
+    let bytes: u64 = 0u64
+    for entry in entries {
+        if entry.kind != .File { continue }
+        let full = std.path.join(dir, entry.name)
+        let ok_st = (try std.sys.Fs.stat(full)).ok()
+        let .Some(st) = ok_st else { continue }
+        if st.kind != .File { continue }
+        files += 1u64
+        bytes += st.len
+    }
+    MediaBucketUsage { files, bytes }
+}
+
+priv fn media_scan_kind(cfg: Config, kind: str) -> MediaKindUsage needs { std.sys.Fs } {
+    MediaKindUsage {
+        original: media_scan_bucket(cfg, kind, "original")
+        thumb: media_scan_bucket(cfg, kind, "thumb")
+        client: media_scan_bucket(cfg, kind, "client")
+        screen: media_scan_bucket(cfg, kind, "screen")
+    }
+}
+
+priv fn media_usage(cfg: Config) -> MediaUsage needs { std.sys.Fs } {
+    MediaUsage {
+        icon: media_scan_kind(cfg, "icon")
+        banner: media_scan_kind(cfg, "banner")
+        screenshot: media_scan_kind(cfg, "screenshot")
+    }
+}
+
+/// Filesystem accounting JSON matching `media.rs::usage` and `GET /api/settings/local_media/usage`.
+priv fn media_usage_json(cfg: Config) -> str needs { std.sys.Fs } {
+    std.json.encode(media_usage(cfg))
+}
+
+/// Grace-window orphan eviction matching `media.rs::collect`: removes unreferenced canonical
+/// artwork files older than `grace_seconds` and returns `{"removed":N,"usage":{...}}`.
+priv fn media_collect_json(cfg: Config, records: Map<str, str>, now_ns: i64, grace_seconds: u64 = MEDIA_GRACE_SECONDS) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let keep = media_collect_record_refs(records)
+    let grace_ns: i64 = if grace_seconds > 9_223_372_036u64 {
+        std.i64.MAX
+    } else {
+        grace_seconds.to_i64() * 1_000_000_000i64
+    }
+    let removed: u64 = 0u64
+    let media_root = std.path.join(cfg.data_dir, "media")
+    if media_is_existing_real_dir(media_root) {
+        for kind in media_kinds() {
+            let kind_dir = std.path.join(media_root, kind)
+            if !media_is_existing_real_dir(kind_dir) { continue }
+            for size in media_sizes() {
+                let size_dir = std.path.join(kind_dir, size)
+                if !media_is_existing_real_dir(size_dir) { continue }
+                let entries = std.sys.Fs.list(size_dir) ?? []
+                for entry in entries {
+                    if entry.kind != .File || !media_is_valid_filename(entry.name) { continue }
+                    let full = std.path.join(size_dir, entry.name)
+                    let ok_st = (try std.sys.Fs.stat(full)).ok()
+                    let .Some(st) = ok_st else { continue }
+                    if st.kind != .File { continue }
+                    let key = "${kind}/${entry.name}"
+                    let age_ns: i64 = if now_ns > st.modified.ns { now_ns - st.modified.ns } else { 0i64 }
+                    if !keep.contains(key) && age_ns >= grace_ns {
+                        std.sys.Fs.remove(full)?
+                        removed += 1u64
+                    }
+                }
+            }
+        }
+    }
+    std.json.encode(MediaCollectReport { removed, usage: media_usage(cfg) })
+}
+
+// --- Native / GraphQL image projection helper (matching `http/native.rs::image`) ---
+
+/// Projects a native/GraphQL image descriptor for `(title_id, kind, position, size)` from a
+/// flat camelCase title JSON record, inspecting cached original dimensions offline if available.
+priv fn media_image_descriptor(cfg: Config, title_id: str, record_json: str, kind: str, position: u64, size: str) -> Option<MediaImageDescriptor> needs { std.sys.Fs } {
+    let .Some(canon_kind) = media_canonical_kind(kind) else { return .None }
+    let .Some(source_url) = media_record_source(record_json, canon_kind, position) else { return .None }
+    let local_enabled = media_record_local_enabled(record_json, cfg.local_media_enabled)
+    let is_local_url = source_url.starts_with("/api/media/")
+    if (!local_enabled || media_remote_only(source_url)) && !is_local_url {
+        return .Some(MediaImageDescriptor {
+            url: source_url
+            size: size.clone()
+            local: false
+            width: .None
+            height: .None
+        })
+    }
+    let size_lower = std.text.ascii_lower_str(size)
+    let filename = if is_local_url {
+        let .Some(f) = media_local_url_filename(source_url) else { return .None }
+        f
+    } else {
+        media_filename(source_url)
+    }
+    let dims = media_cached_original_dims(cfg, canon_kind, filename)
+    let (out_w, out_h): (Option<u32>, Option<u32>) = if dims is .Some(d) {
+        let fitted = media_fit(d.0, d.1, canon_kind, size_lower)
+        if fitted.0 == 0u32 || fitted.1 == 0u32 { (.None, .None) } else { (.Some(fitted.0), .Some(fitted.1)) }
+    } else {
+        (.None, .None)
+    }
+    let out_url = if is_local_url {
+        if media_parse_api_media_path(source_url) is .Some(parts) {
+            "/api/media/${parts.title}/${parts.kind}/${parts.position}/${size_lower}/${parts.filename}"
+        } else {
+            source_url
+        }
+    } else {
+        "/api/media/${title_id}/${canon_kind}/${position}/${size_lower}/${filename}"
+    }
+    .Some(MediaImageDescriptor {
+        url: move out_url
+        size: size.clone()
+        local: true
+        width: out_w
+        height: out_h
+    })
+}
+
+priv fn media_cached_original_dims(cfg: Config, kind: str, filename: str) -> Option<(u32, u32)> needs { std.sys.Fs } {
+    let .Some(bytes) = media_read_cached_rendition(cfg, kind, "original", filename) else { return .None }
+    let header = image.probe(bytes.view_of(), media_decode_caps())
+    if header is .Some(h) {
+        if h.w > 0u32 && h.h > 0u32 { .Some((h.w, h.h)) } else { .None }
+    } else {
+        .None
+    }
+}
+
+/// Identifies an uncached remote JPEG target for `/api/media/...` so the lead can perform
+/// guarded network fetching when `cfg.local_media_enabled` is true.
+priv fn media_miss_target(cfg: Config, records: Map<str, str>, req: http.Request) -> Option<MediaMissTarget> needs { std.sys.Fs } {
+    if !cfg.local_media_enabled { return .None }
+    let path = std.text.from_utf8_slice(req.path()) ?? ""
+    let .Some(parts) = media_parse_api_media_path(path) else { return .None }
+    if media_has_cached_rendition(cfg, parts.kind, parts.size, parts.filename) { return .None }
+    let upper = media_ascii_upper(parts.title)
+    let .Some(rec_view) = records.get_view(upper) else { return .None }
+    let .Some(url) = media_record_source(rec_view.to_owned(), parts.kind, parts.position) else { return .None }
+    if parts.filename != media_filename(url) { return .None }
+    if media_remote_only(url) || !media_is_safe_redirect_url(url) { return .None }
+    .Some(MediaMissTarget {
+        title_id: move upper
+        kind: move parts.kind
+        position: parts.position
+        size: move parts.size
+        filename: move parts.filename
+        source_url: move url
+    })
+}
+
+// --- HTTP serving (`media_reply`) ---
+
+priv fn media_guess_content_type(bytes: [u8]) -> str {
+    let header = image.probe(bytes, media_decode_caps())
+    if header is .Some(h) {
+        match h.format {
+            .Png => "image/png",
+            .Webp => "image/webp",
+            _ => "image/jpeg",
+        }
+    } else {
+        "image/jpeg"
+    }
+}
+
+/// RFC 9110 weak comparison for `If-None-Match` against quoted `etag` (e.g. `"<64hex>.jpg"`).
+priv fn media_etag_matches(header_val: Option<str>, etag: str) -> bool {
+    let .Some(raw) = header_val else { return false }
+    let trimmed = raw.trim()
+    if trimmed == "*" || trimmed == etag { return true }
+    let parts = trimmed.split(",")
+    for part in parts {
+        let token = part.trim()
+        if token == etag { return true }
+        if token.starts_with("W/") && token[2u64..token.len()] == etag { return true }
+    }
+    false
+}
+
+priv fn media_not_modified(etag: str) -> http.Response {
+    http.Response.empty(304u16)
+        .with_header("ETag", etag)
+        .with_header("Cache-Control", MEDIA_CACHE_CONTROL)
+        .with_header("Vary", MEDIA_VARY)
+}
+
+priv fn media_redirect_307(url: str) -> http.Response {
+    if !media_is_safe_redirect_url(url) { return http.Response.empty(404u16) }
+    http.Response.empty(307u16).with_header("Location", url)
+}
+
+priv fn media_placeholder_response(is_head: bool) -> http.Response {
+    let svg = placeholder_svg()
+    if is_head {
+        http.Response {
+            status: 200u16
+            content_type: "image/svg+xml"
+            headers: ""
+            body: .SizedEmpty(svg.len())
+        }.with_header("Cache-Control", MEDIA_PLACEHOLDER_CACHE_CONTROL)
+    } else {
+        http.Response.ok(move svg)
+            .with_content_type("image/svg+xml")
+            .with_header("Cache-Control", MEDIA_PLACEHOLDER_CACHE_CONTROL)
+    }
+}
+
+priv fn media_bytes_response(move bytes: Vec<u8>, etag: str, is_head: bool) -> http.Response {
+    let ct = media_guess_content_type(bytes.view_of())
+    let len = bytes.len()
+    if is_head {
+        http.Response {
+            status: 200u16
+            content_type: ct
+            headers: ""
+            body: .SizedEmpty(len)
+        }
+            .with_header("ETag", etag)
+            .with_header("Cache-Control", MEDIA_CACHE_CONTROL)
+            .with_header("Vary", MEDIA_VARY)
+    } else {
+        http.Response.bytes(200u16, move bytes)
+            .with_content_type(ct)
+            .with_header("ETag", etag)
+            .with_header("Cache-Control", MEDIA_CACHE_CONTROL)
+            .with_header("Vary", MEDIA_VARY)
+    }
+}
+
+priv fn media_serve_cached_bytes(move bytes: Vec<u8>, etag: str, req: http.Request, is_head: bool) -> http.Response {
+    if media_etag_matches(req.header("if-none-match"), etag) {
+        return media_not_modified(etag)
+    }
+    media_bytes_response(move bytes, etag, is_head)
+}
+
+priv fn media_read_legacy_source(cfg: Config, kind: str, size: str, filename: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    if size != "original" {
+        if media_read_cached_rendition(cfg, kind, "original", filename) is .Some(orig) {
+            return .Some(move orig)
+        }
+    }
+    if media_source_dir_safe(cfg) {
+        if media_read_regular_safe(media_source_file_path(cfg, filename)) is .Some(legacy) {
+            return .Some(move legacy)
+        }
+    }
+    .None
+}
+
+priv fn media_handle_native(cfg: Config, records: Map<str, str>, req: http.Request, path: str, is_head: bool) -> http.Response needs { std.sys.Fs } {
+    let .Some(parts) = media_parse_api_media_path(path) else {
+        return http.Response.empty(404u16)
+    }
+    let etag = "\"${parts.filename}\""
+    // Fast path: requested rendition already cached on disk.
+    if media_read_cached_rendition(cfg, parts.kind, parts.size, parts.filename) is .Some(bytes) {
+        return media_serve_cached_bytes(move bytes, etag, req, is_head)
+    }
+    // Cache miss: verify title record & source URL hash match strictly.
+    let upper = media_ascii_upper(parts.title)
+    let .Some(rec_view) = records.get_view(upper) else {
+        return http.Response.empty(404u16)
+    }
+    let rec: str = rec_view.to_owned()
+    let .Some(url) = media_record_source(rec, parts.kind, parts.position) else {
+        return http.Response.empty(404u16)
+    }
+    let matches_remote = parts.filename == media_filename(url)
+    let matches_local = if media_local_url_filename(url) is .Some(f) { f == parts.filename } else { false }
+    if !matches_remote && !matches_local {
+        return http.Response.empty(404u16)
+    }
+    if media_remote_only(url) {
+        return media_redirect_307(url)
+    }
+    // Offline fallback: materialize renditions from cached `original` or legacy `media/source/`
+    // (or redirect 307 if the legacy cached file is non-JPEG, matching `native_tests.rs`).
+    if media_read_legacy_source(cfg, parts.kind, parts.size, parts.filename) is .Some(src_bytes) {
+        let probed = image.probe(src_bytes.view_of(), media_decode_caps())
+        let is_jpeg = if probed is .Some(h) { h.format == .Jpeg } else { false }
+        if !is_jpeg {
+            return media_redirect_307(url)
+        }
+        if !cfg.local_media_enabled {
+            return media_redirect_307(url)
+        }
+        let materialized = (try media_ingest_kind_as(
+            cfg,
+            parts.kind,
+            parts.filename,
+            src_bytes.view_of(),
+            MEDIA_DEFAULT_MAX_CACHE_BYTES,
+            MEDIA_DEFAULT_MAX_CACHE_FILES,
+        )).is_ok()
+        if !materialized { return http.Response.empty(404u16) }
+        if media_read_cached_rendition(cfg, parts.kind, parts.size, parts.filename) is .Some(rendered) {
+            return media_serve_cached_bytes(move rendered, etag, req, is_head)
+        }
+        return http.Response.empty(404u16)
+    }
+    // Offline cache miss: redirect only if local media caching is disabled and URL is safe HTTP(S);
+    // otherwise fail closed with 404 (matching `native.rs` when download is unavailable).
+    if !cfg.local_media_enabled && media_is_safe_redirect_url(url) {
+        return media_redirect_307(url)
+    }
+    http.Response.empty(404u16)
+}
+
+priv fn media_handle_shop_artwork(cfg: Config, records: Map<str, str>, req: http.Request, prefix_len: u64, kind: str, path: str, is_head: bool) -> http.Response needs { std.sys.Fs } {
+    let raw_id = path[prefix_len..path.len()]
+    if !media_is_safe_title_segment(raw_id) {
+        return http.Response.empty(404u16)
+    }
+    let tid = if raw_id.ends_with(".png") {
+        raw_id[0u64..raw_id.len() - 4u64]
+    } else {
+        raw_id
+    }
+    if tid.is_empty() { return media_placeholder_response(is_head) }
+    let upper = media_ascii_upper(tid)
+    if records.get_view(upper) is .Some(rec_view) {
+        if media_record_source(rec_view.to_owned(), kind, 0u64) is .Some(url) {
+            if media_is_safe_redirect_url(url) {
+                return media_redirect_307(url)
+            }
+            if url.starts_with("/api/media/") {
+                if media_parse_api_media_path(url) is .Some(parts) {
+                    if media_read_cached_rendition(cfg, parts.kind, parts.size, parts.filename) is .Some(bytes) {
+                        return media_serve_cached_bytes(move bytes, "\"${parts.filename}\"", req, is_head)
+                    }
+                }
+            }
+        }
+    }
+    media_placeholder_response(is_head)
+}
+
+/// Offline HTTP media router serving:
+/// - `GET`/`HEAD` `/api/media/{title}/{kind}/{position}/{size}/{hash}`
+/// - `GET`/`HEAD` `/api/shop/icon/{title}`
+/// - `GET`/`HEAD` `/api/shop/banner/{title}`
+/// - `GET`/`HEAD` `/api/settings/local_media/usage`
+///
+/// Auth (`Access.Shop` for artwork routes, `Access.Admin` for usage) must be enforced by the caller.
+priv fn media_reply(cfg: Config, records: Map<str, str>, req: http.Request) -> http.Response needs { std.sys.Fs } {
+    let path = std.text.from_utf8_slice(req.path()) ?? ""
+    if path.is_empty() { return http.Response.empty(404u16) }
+    let pb: [u8] = path
+    for i in 0u64..pb.len() {
+        let c = pb[i]
+        if c <= 0x20u8 || c >= 0x7Fu8 || c == '\\' || c == '?' || c == '#' {
+            return http.Response.empty(404u16)
+        }
+    }
+    let method = req.method()
+    let is_head = method == .Head
+    let is_get_or_head = method == .Get || is_head
+    if path == "/api/settings/local_media/usage" {
+        if !is_get_or_head { return http.Response.empty(405u16).with_header("Allow", "GET, HEAD") }
+        let body = media_usage_json(cfg)
+        if is_head {
+            return http.Response {
+                status: 200u16
+                content_type: "application/json"
+                headers: ""
+                body: .SizedEmpty(body.len())
+            }.with_header("Cache-Control", "private, no-store")
+        }
+        return http.Response.ok(move body)
+            .with_content_type("application/json")
+            .with_header("Cache-Control", "private, no-store")
+    }
+    if path.starts_with("/api/media/") {
+        if !is_get_or_head { return http.Response.empty(405u16).with_header("Allow", "GET, HEAD") }
+        return media_handle_native(cfg, records, req, path, is_head)
+    }
+    if path.starts_with("/api/shop/icon/") {
+        if !is_get_or_head { return http.Response.empty(405u16).with_header("Allow", "GET, HEAD") }
+        return media_handle_shop_artwork(cfg, records, req, 15u64, "icon", path, is_head)
+    }
+    if path.starts_with("/api/shop/banner/") {
+        if !is_get_or_head { return http.Response.empty(405u16).with_header("Allow", "GET, HEAD") }
+        return media_handle_shop_artwork(cfg, records, req, 17u64, "banner", path, is_head)
+    }
+    http.Response.empty(404u16)
+}

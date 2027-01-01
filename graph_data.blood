@@ -1,0 +1,2081 @@
+namespace ownfoil
+
+// GraphQL data projection, filtering, sorting, pagination, statistics, and artwork projection.
+// Mirrors upstream ownfoil-rs `src/http/graph_data.rs`, `src/http/native.rs`, and `src/media.rs`.
+
+priv fn gd_null() -> std.json.Value {
+    .Null
+}
+
+priv fn gd_bool(v: bool) -> std.json.Value {
+    .Bool { value: v }
+}
+
+priv fn gd_str(move v: str) -> std.json.Value {
+    .Str { value: move v }
+}
+
+priv fn gd_u64(v: u64) -> std.json.Value {
+    std.json.Value.from_u64(v)
+}
+
+priv fn gd_i64(v: i64) -> std.json.Value {
+    std.json.Value.from_i64(v)
+}
+
+priv fn gd_f64(v: f64) -> std.json.Value {
+    std.json.Value.from_f64(v)
+}
+
+priv fn gd_list_empty() -> std.json.Value {
+    let items: buf<std.json.Value> = std.buf.new()
+    .List { items }
+}
+
+priv fn gd_list_from_vec(move vs: Vec<std.json.Value>) -> std.json.Value {
+    let items: buf<std.json.Value> = std.buf.new()
+    for v in move vs {
+        std.buf.push(mut items, move v)
+    }
+    .List { items }
+}
+
+priv fn gd_obj_empty() -> std.json.Value {
+    let keys: buf<str> = std.buf.new()
+    let values: buf<std.json.Value> = std.buf.new()
+    .Object { keys, values }
+}
+
+priv fn gd_obj_from_pairs(move pairs: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let keys: buf<str> = std.buf.new()
+    let values: buf<std.json.Value> = std.buf.new()
+    for pair in move pairs {
+        std.buf.push(mut keys, move pair.0)
+        std.buf.push(mut values, move pair.1)
+    }
+    .Object { keys, values }
+}
+
+priv fn gd_obj_get(obj: std.json.Value, key: str) -> std.json.Value {
+    if obj.get_view(key) is .Some(v) {
+        v.to_owned()
+    } else {
+        .Null
+    }
+}
+
+priv fn gd_obj_has(obj: std.json.Value, key: str) -> bool {
+    obj.get_view(key).is_some()
+}
+
+priv fn gd_obj_set(obj: std.json.Value, key: str, move val: std.json.Value) -> std.json.Value {
+    let keys: buf<str> = std.buf.new()
+    let values: buf<std.json.Value> = std.buf.new()
+    let replaced = false
+    if obj is .Object { keys: ok, values: ov } {
+        let n = std.num.min(std.buf.len(ok), std.buf.len(ov))
+        for i in 0..n {
+            let k = std.buf.get(ok, i)
+            if k == key {
+                if !replaced {
+                    std.buf.push(mut keys, key.clone())
+                    std.buf.push(mut values, val.clone())
+                    replaced = true
+                }
+            } else {
+                std.buf.push(mut keys, k.clone())
+                std.buf.push(mut values, std.buf.get(ov, i).clone())
+            }
+        }
+    }
+    if !replaced {
+        std.buf.push(mut keys, key.clone())
+        std.buf.push(mut values, move val)
+    }
+    .Object { keys, values }
+}
+
+priv fn gd_obj_remove(obj: std.json.Value, key: str) -> std.json.Value {
+    let keys: buf<str> = std.buf.new()
+    let values: buf<std.json.Value> = std.buf.new()
+    if obj is .Object { keys: ok, values: ov } {
+        let n = std.num.min(std.buf.len(ok), std.buf.len(ov))
+        for i in 0..n {
+            let k = std.buf.get(ok, i)
+            if k != key {
+                std.buf.push(mut keys, k.clone())
+                std.buf.push(mut values, std.buf.get(ov, i).clone())
+            }
+        }
+    }
+    .Object { keys, values }
+}
+
+priv fn gd_obj_entries(obj: std.json.Value) -> Vec<(str, std.json.Value)> {
+    let out: Vec<(str, std.json.Value)> = []
+    if obj is .Object { keys, values } {
+        let n = std.num.min(std.buf.len(keys), std.buf.len(values))
+        for i in 0..n {
+            out.push((std.buf.get(keys, i).clone(), std.buf.get(values, i).clone()))
+        }
+    }
+    out
+}
+
+priv fn gd_list_items(v: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if v is .List { items } {
+        let n = std.buf.len(items)
+        for i in 0..n {
+            out.push(std.buf.get(items, i).clone())
+        }
+    }
+    out
+}
+
+priv fn gd_str_or(v: std.json.Value, fallback: str) -> str {
+    v.as_str() ?? fallback
+}
+
+priv fn gd_bool_or(v: std.json.Value, fallback: bool) -> bool {
+    v.as_bool() ?? fallback
+}
+
+priv fn gd_u64_or(v: std.json.Value, fallback: u64) -> u64 {
+    if v.as_u64() is .Some(n) {
+        return n
+    }
+    if v.as_str() is .Some(s) {
+        let p: Option<u64> = try std.num.parse_u64(s.trim())
+        if p is .Some(n) {
+            return n
+        }
+    }
+    fallback
+}
+
+priv fn gd_i64_or(v: std.json.Value, fallback: i64) -> i64 {
+    if v.as_i64() is .Some(n) {
+        return n
+    }
+    if v.as_u64() is .Some(n) {
+        if n <= 9223372036854775807u64 {
+            return n.to_i64()
+        }
+    }
+    if v.as_str() is .Some(s) {
+        let p: Option<i64> = try std.num.parse_i64(s.trim())
+        if p is .Some(n) {
+            return n
+        }
+    }
+    fallback
+}
+
+priv fn gd_num_f64(v: std.json.Value) -> Option<f64> {
+    if v.as_f64() is .Some(f) {
+        return .Some(f)
+    }
+    if v.as_i64() is .Some(n) {
+        return .Some(n.to_f64())
+    }
+    if v.as_u64() is .Some(n) {
+        return .Some(n.to_f64())
+    }
+    .None
+}
+
+priv fn gd_val_eq(a: std.json.Value, b: std.json.Value) -> bool {
+    match (a, b) {
+        (.Null, .Null) => true
+        (.Bool { value: x }, .Bool { value: y }) => x == y
+        (.Str { value: x }, .Str { value: y }) => x == y
+        (.Number { value: nx }, .Number { value: ny }) => {
+            if nx.text == ny.text { return true }
+            if a.as_i64() is .Some(ix) && b.as_i64() is .Some(iy) {
+                return ix == iy
+            }
+            if a.as_u64() is .Some(ux) && b.as_u64() is .Some(uy) {
+                return ux == uy
+            }
+            if gd_num_f64(a) is .Some(fx) && gd_num_f64(b) is .Some(fy) {
+                return fx == fy
+            }
+            false
+        }
+        (.List { items: lx }, .List { items: ly }) => {
+            let n = std.buf.len(lx)
+            if n != std.buf.len(ly) { return false }
+            for i in 0..n {
+                if !gd_val_eq(std.buf.get(lx, i), std.buf.get(ly, i)) {
+                    return false
+                }
+            }
+            true
+        }
+        (.Object { .. }, .Object { .. }) => {
+            let ea = gd_obj_entries(a)
+            let eb = gd_obj_entries(b)
+            if ea.len() != eb.len() { return false }
+            for pair in ea {
+                if !gd_obj_has(b, pair.0) { return false }
+                if !gd_val_eq(pair.1, gd_obj_get(b, pair.0)) { return false }
+            }
+            true
+        }
+        _ => false
+    }
+}
+
+priv fn gd_list_contains(list: Vec<std.json.Value>, needle: std.json.Value) -> bool {
+    for item in list {
+        if gd_val_eq(item, needle) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn gd_mark(value: std.json.Value, flag: str) -> std.json.Value {
+    if value.is_object() {
+        gd_obj_set(value, flag, gd_bool(true))
+    } else {
+        value
+    }
+}
+
+priv fn gd_contains_ignore_case(haystack: str, needle_lower: str) -> bool {
+    if needle_lower.is_empty() {
+        return true
+    }
+    std.text.lower(haystack).contains(needle_lower)
+}
+
+priv fn gd_is_hex_16(raw: str) -> bool {
+    if raw.len() != 16 {
+        return false
+    }
+    for i in 0..16u64 {
+        if !std.text.is_ascii_hexdigit(raw.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn gd_path_extension(path: str) -> str {
+    let base = path.clone()
+    let n = path.len()
+    let last_slash: Option<u64> = .None
+    for i in 0..n {
+        if path.byte(i) == 47u8 || path.byte(i) == 92u8 {
+            last_slash = .Some(i)
+        }
+    }
+    if last_slash is .Some(pos) {
+        if pos + 1 < n {
+            let sub: view str = path[(pos + 1)..n]
+            base = sub.to_owned()
+        } else {
+            return ""
+        }
+    }
+    let bn = base.len()
+    let last_dot: Option<u64> = .None
+    for i in 0..bn {
+        if base.byte(i) == 46u8 {
+            last_dot = .Some(i)
+        }
+    }
+    let .Some(dot) = last_dot else { return "" }
+    if dot == 0 || dot + 1 >= bn {
+        return ""
+    }
+    let ext: view str = base[(dot + 1)..bn]
+    ext.to_owned()
+}
+
+priv fn gd_path_parent(rel: str) -> str {
+    let n = rel.len()
+    let last_slash: Option<u64> = .None
+    for i in 0..n {
+        if rel.byte(i) == 47u8 {
+            last_slash = .Some(i)
+        }
+    }
+    let .Some(pos) = last_slash else { return "" }
+    let sub: view str = rel[0..pos]
+    sub.to_owned()
+}
+
+/// Registered upstream task names matching `ownfoil-rs/src/tasks.rs::NAMES`.
+priv fn graph_registered_task_name(name: str) -> bool {
+    match name {
+        "startup"
+        | "download_media"
+        | "download_media_for_title"
+        | "download_title_media"
+        | "media_cleanup"
+        | "add_file"
+        | "remove_library"
+        | "handle_file_added"
+        | "handle_file_moved"
+        | "handle_file_deleted"
+        | "handle_dir_deleted"
+        | "scan_library"
+        | "scan_libraries"
+        | "process_library"
+        | "process_file"
+        | "update_titledb"
+        | "verify_file"
+        | "compress_file"
+        | "decompress_file"
+        | "library_maintenance"
+        | "remove_outdated_updates"
+        | "remove_missing_files"
+        | "add_missing_apps"
+        | "update_titles"
+        | "add_missing_apps_for_title"
+        | "update_titles_for_title" => true
+        _ => false
+    }
+}
+
+priv fn gd_normalize_task_status(raw: str) -> str {
+    match std.text.ascii_lower_str(raw.trim()) {
+        "pending" | "queued" => "PENDING"
+        "running" => "RUNNING"
+        "waiting_for_children" => "WAITING_FOR_CHILDREN"
+        "completed" | "done" | "succeeded" | "ok" => "COMPLETED"
+        "failed" | "error" | "interrupted" | "cancelled" | "canceled" => "FAILED"
+        _ => "PENDING"
+    }
+}
+
+priv fn gd_value_to_opt_str(v: std.json.Value) -> std.json.Value {
+    match v {
+        .Null => .Null
+        .Str { value } => gd_str(value.clone())
+        _ => gd_str(v.encode())
+    }
+}
+
+priv fn gd_normalize_task(raw: std.json.Value) -> std.json.Value {
+    let id_val = gd_obj_get(raw, "id")
+    let id_str = match id_val {
+        .Str { value } => value.clone()
+        .Null => "0"
+        _ => id_val.encode()
+    }
+    let task_name = gd_str_or(gd_obj_get(raw, "taskName"), "")
+    if task_name.is_empty() {
+        task_name = gd_str_or(gd_obj_get(raw, "task_name"), "")
+    }
+    if task_name.is_empty() {
+        task_name = gd_str_or(gd_obj_get(raw, "name"), "")
+    }
+    let display_name = gd_str_or(gd_obj_get(raw, "displayName"), "")
+    if display_name.is_empty() {
+        display_name = gd_str_or(gd_obj_get(raw, "display_name"), task_name)
+    }
+    let status = gd_normalize_task_status(gd_str_or(gd_obj_get(raw, "status"), "pending"))
+    let default_pct: i64 = if status == "COMPLETED" { 100i64 } else { 0i64 }
+    let pct_raw = gd_obj_get(raw, "completionPct")
+    let pct = if !pct_raw.is_null() {
+        gd_i64_or(pct_raw, default_pct)
+    } else {
+        gd_i64_or(gd_obj_get(raw, "completion_pct"), default_pct)
+    }
+    let exit_code_raw = if gd_obj_has(raw, "exitCode") { gd_obj_get(raw, "exitCode") } else { gd_obj_get(raw, "exit_code") }
+    let exit_code: std.json.Value = if exit_code_raw.is_null() { .Null } else { gd_i64(gd_i64_or(exit_code_raw, 0i64)) }
+    let err_msg = if gd_obj_has(raw, "errorMessage") { gd_obj_get(raw, "errorMessage") } else { gd_obj_get(raw, "error_message") }
+    let created_at = if gd_obj_has(raw, "createdAt") { gd_obj_get(raw, "createdAt") } else { gd_obj_get(raw, "created_at") }
+    let started_at = if gd_obj_has(raw, "startedAt") { gd_obj_get(raw, "startedAt") } else { gd_obj_get(raw, "started_at") }
+    let completed_at = if gd_obj_has(raw, "completedAt") { gd_obj_get(raw, "completedAt") } else { gd_obj_get(raw, "completed_at") }
+    let run_after = if gd_obj_has(raw, "runAfter") { gd_obj_get(raw, "runAfter") } else { gd_obj_get(raw, "run_after") }
+    let parent_raw = if gd_obj_has(raw, "parentId") { gd_obj_get(raw, "parentId") } else { gd_obj_get(raw, "parent_id") }
+    let parent_id: std.json.Value = match parent_raw {
+        .Null => .Null
+        .Str { value } => gd_str(value.clone())
+        _ => gd_str(parent_raw.encode())
+    }
+    let worker_raw = if gd_obj_has(raw, "workerId") { gd_obj_get(raw, "workerId") } else { gd_obj_get(raw, "worker_id") }
+    let worker_id: std.json.Value = if worker_raw.is_null() { .Null } else { gd_i64(gd_i64_or(worker_raw, 0i64)) }
+    let input_raw = if gd_obj_has(raw, "input") { gd_obj_get(raw, "input") } else { gd_obj_get(raw, "input_json") }
+    let output_raw = if gd_obj_has(raw, "output") { gd_obj_get(raw, "output") } else { gd_obj_get(raw, "output_json") }
+
+    gd_obj_from_pairs([
+        ("id", gd_str(move id_str))
+        ("taskName", gd_str(move task_name))
+        ("displayName", gd_str(move display_name))
+        ("status", gd_str(move status))
+        ("completionPct", gd_i64(pct))
+        ("exitCode", move exit_code)
+        ("errorMessage", gd_value_to_opt_str(err_msg))
+        ("createdAt", gd_value_to_opt_str(created_at))
+        ("startedAt", gd_value_to_opt_str(started_at))
+        ("completedAt", gd_value_to_opt_str(completed_at))
+        ("runAfter", gd_value_to_opt_str(run_after))
+        ("parentId", move parent_id)
+        ("workerId", move worker_id)
+        ("input", gd_value_to_opt_str(input_raw))
+        ("output", gd_value_to_opt_str(output_raw))
+    ])
+}
+
+priv fn gd_normalize_worker(raw: std.json.Value, tasks: Vec<std.json.Value>) -> std.json.Value {
+    let id = gd_i64_or(gd_obj_get(raw, "id"), 0i64)
+    let pid_raw = gd_obj_get(raw, "pid")
+    let pid: std.json.Value = if pid_raw.is_null() { .Null } else { gd_i64(gd_i64_or(pid_raw, 0i64)) }
+    let alive = gd_bool_or(gd_obj_get(raw, "alive"), false)
+    let cur_raw = if gd_obj_has(raw, "currentTask") {
+        gd_obj_get(raw, "currentTask")
+    } else {
+        gd_obj_get(raw, "current_task")
+    }
+    let current_task: std.json.Value = if cur_raw.is_object() {
+        gd_normalize_task(cur_raw)
+    } else {
+        let tid_raw = if gd_obj_has(raw, "taskId") { gd_obj_get(raw, "taskId") } else { gd_obj_get(raw, "task_id") }
+        if !tid_raw.is_null() {
+            let want_id = match tid_raw {
+                .Str { value } => value
+                _ => tid_raw.encode()
+            }
+            let found: std.json.Value = .Null
+            for t in tasks {
+                if gd_str_or(gd_obj_get(t, "id"), "") == want_id {
+                    found = t.clone()
+                    break
+                }
+            }
+            move found
+        } else {
+            .Null
+        }
+    }
+    gd_obj_from_pairs([
+        ("id", gd_i64(id))
+        ("pid", move pid)
+        ("alive", gd_bool(alive))
+        ("currentTask", move current_task)
+    ])
+}
+
+priv fn gd_normalize_title(raw: std.json.Value, title_id: str) -> std.json.Value {
+    let out = if raw.is_object() { raw.clone() } else { gd_obj_empty() }
+    out = gd_obj_set(out, "titleId", gd_str(title_id.clone()))
+    if !gd_obj_has(out, "source") || gd_obj_get(out, "source").is_null() {
+        out = gd_obj_set(out, "source", gd_str("titledb"))
+    }
+    if !gd_obj_has(out, "_catalogue") {
+        out = gd_obj_set(out, "_catalogue", gd_bool(true))
+    }
+    if !gd_obj_has(out, "ownership") {
+        out = gd_obj_set(out, "ownership", .Null)
+    }
+    let str_keys: Vec<str> = [
+        "releaseDate"
+        "isDemo"
+        "nsuId"
+        "numberOfPlayers"
+        "parentId"
+        "rank"
+        "rating"
+        "size"
+        "version"
+    ]
+    for key in str_keys {
+        let v = gd_obj_get(out, key)
+        if !v.is_null() && !v.is_str() {
+            out = gd_obj_set(out, key, gd_str(v.encode()))
+        }
+    }
+    let arr_keys: Vec<str> = [
+        "category"
+        "ratingContent"
+        "regions"
+        "languages"
+        "screenshots"
+        "ids"
+    ]
+    for key in arr_keys {
+        let v = gd_obj_get(out, key)
+        if v.as_str() is .Some(raw_arr) {
+            let parsed: std.json.Value = match (try std.json.Value.parse(raw_arr)) {
+                .Ok(pv) => if pv.is_array() { pv } else { .Null }
+                .Err(_) => .Null
+            }
+            out = gd_obj_set(out, key, move parsed)
+        }
+    }
+    out
+}
+
+priv fn gd_file_value(file_id: u64, game: Game, libraries: Vec<std.json.Value>) -> std.json.Value {
+    let lib_id: i64 = 0i64
+    for lib in libraries {
+        if gd_str_or(gd_obj_get(lib, "path"), "") == game.root {
+            lib_id = gd_i64_or(gd_obj_get(lib, "id"), 0i64)
+            break
+        }
+    }
+    let ext = gd_path_extension(game.relative_path)
+    if ext.is_empty() {
+        ext = gd_path_extension(game.name)
+    }
+    let ext_lower = std.text.ascii_lower_str(ext)
+    let compressed = ext_lower == "nsz" || ext_lower == "xcz"
+    let identified = game.title_id.is_some()
+    let nb_content: i64 = if identified { 1i64 } else { 0i64 }
+    let folder = gd_path_parent(game.relative_path)
+    let filepath = std.path.join(game.root, game.relative_path)
+
+    gd_obj_from_pairs([
+        ("id", gd_str("${file_id}"))
+        ("libraryId", gd_i64(lib_id))
+        ("filename", gd_str(game.name.clone()))
+        ("folder", gd_str(move folder))
+        ("extension", gd_str(move ext))
+        ("size", gd_u64(game.size))
+        ("compressed", gd_bool(compressed))
+        ("multicontent", gd_bool(false))
+        ("nbContent", gd_i64(nb_content))
+        ("identified", gd_bool(identified))
+        ("identificationType", .Null)
+        ("identificationError", .Null)
+        ("identificationAttempts", gd_i64(0i64))
+        ("organized", gd_bool(false))
+        ("downloadCount", gd_i64(0i64))
+        ("signatureValid", .Null)
+        ("hashValid", .Null)
+        ("hashModified", .Null)
+        ("verificationError", .Null)
+        ("verifiedAt", .Null)
+        ("mtime", .Null)
+        ("addedAt", .Null)
+        ("verificationStatus", gd_str("UNVERIFIED"))
+        ("filepath", gd_str(move filepath))
+        ("_root", gd_str(game.root.clone()))
+    ])
+}
+
+priv fn gd_verification_rank(status: str) -> u64 {
+    match status {
+        "VALID" => 0u64
+        "REPACK" => 1u64
+        "SIGNATURE_OK" => 2u64
+        "UNVERIFIED" => 3u64
+        "SIGNATURE_FAILED" => 4u64
+        "MODIFIED" => 5u64
+        _ => 6u64
+    }
+}
+
+priv fn gd_cmp_bool(a: bool, b: bool) -> Ordering {
+    if a == b { .Equal } else if !a { .Less } else { .Greater }
+}
+
+/// Exact total order for download-copy selection matching upstream `file_rank`.
+priv fn gd_cmp_file_rank(a: std.json.Value, b: std.json.Value, prefer_multicontent: bool) -> Ordering {
+    let sa = gd_str_or(gd_obj_get(a, "verificationStatus"), "UNVERIFIED")
+    let sb = gd_str_or(gd_obj_get(b, "verificationStatus"), "UNVERIFIED")
+    let bad_a = sa == "CORRUPT" || sa == "SIGNATURE_FAILED" || sa == "MODIFIED"
+    let bad_b = sb == "CORRUPT" || sb == "SIGNATURE_FAILED" || sb == "MODIFIED"
+    let c = gd_cmp_bool(bad_a, bad_b)
+    if !(c is .Equal) { return c }
+
+    let mc_a = gd_bool_or(gd_obj_get(a, "multicontent"), false) != prefer_multicontent
+    let mc_b = gd_bool_or(gd_obj_get(b, "multicontent"), false) != prefer_multicontent
+    let c2 = gd_cmp_bool(mc_a, mc_b)
+    if !(c2 is .Equal) { return c2 }
+
+    let cnmt_a = gd_str_or(gd_obj_get(a, "identificationType"), "") != "cnmt"
+    let cnmt_b = gd_str_or(gd_obj_get(b, "identificationType"), "") != "cnmt"
+    let c3 = gd_cmp_bool(cnmt_a, cnmt_b)
+    if !(c3 is .Equal) { return c3 }
+
+    let c4 = std.Ord.cmp(gd_verification_rank(sa), gd_verification_rank(sb))
+    if !(c4 is .Equal) { return c4 }
+
+    let comp_a = !gd_bool_or(gd_obj_get(a, "compressed"), false)
+    let comp_b = !gd_bool_or(gd_obj_get(b, "compressed"), false)
+    let c5 = gd_cmp_bool(comp_a, comp_b)
+    if !(c5 is .Equal) { return c5 }
+
+    let org_a = !gd_bool_or(gd_obj_get(a, "organized"), false)
+    let org_b = !gd_bool_or(gd_obj_get(b, "organized"), false)
+    let c6 = gd_cmp_bool(org_a, org_b)
+    if !(c6 is .Equal) { return c6 }
+
+    let aa_val = gd_obj_get(a, "addedAt")
+    let ab_val = gd_obj_get(b, "addedAt")
+    let c7 = gd_cmp_bool(aa_val.is_null(), ab_val.is_null())
+    if !(c7 is .Equal) { return c7 }
+
+    let c8 = std.Ord.cmp(gd_str_or(aa_val, ""), gd_str_or(ab_val, ""))
+    if !(c8 is .Equal) { return c8 }
+
+    std.Ord.cmp(gd_u64_or(gd_obj_get(a, "id"), 0u64), gd_u64_or(gd_obj_get(b, "id"), 0u64))
+}
+
+/// Complete snapshot used to evaluate GraphQL queries.
+priv struct GraphData {
+    priv titles: Vec<std.json.Value>
+    priv title_index: Map<str, u64>
+    priv apps: Vec<std.json.Value>
+    priv files: Vec<std.json.Value>
+    priv libraries: Vec<std.json.Value>
+    priv tasks: Vec<std.json.Value>
+    priv workers: Vec<std.json.Value>
+    priv activity_stats: Option<std.json.Value>
+    priv can_admin: bool
+    priv can_shop: bool
+    priv local_media_enabled: bool
+    priv prefer_multicontent: bool
+}
+
+priv fn gd_extract_record_versions(rec: std.json.Value) -> Vec<(u64, Option<str>)> {
+    let out: Vec<(u64, Option<str>)> = []
+    let release_dates = gd_obj_get(rec, "releaseDates")
+    let raw_vs = if gd_obj_has(rec, "availableVersions") {
+        gd_obj_get(rec, "availableVersions")
+    } else {
+        gd_obj_get(rec, "versions")
+    }
+    if raw_vs.is_array() {
+        for item in gd_list_items(raw_vs) {
+            if item.is_object() {
+                let v = gd_u64_or(gd_obj_get(item, "version"), 0u64)
+                let rd = gd_obj_get(item, "releaseDate").as_str()
+                out.push((v, move rd))
+            } else if item.is_number() || item.is_str() {
+                let v = gd_u64_or(item, 0u64)
+                let rd = gd_obj_get(release_dates, "${v}").as_str()
+                out.push((v, move rd))
+            }
+        }
+    } else if raw_vs.is_object() {
+        for pair in gd_obj_entries(raw_vs) {
+            let pv: Option<u64> = try std.num.parse_u64(pair.0)
+            if pv is .Some(v) {
+                let rd = pair.1.as_str()
+                out.push((v, move rd))
+            }
+        }
+    }
+    out.sort_by { (a: (u64, Option<str>), b: (u64, Option<str>)) -> Ordering => std.Ord.cmp(a.0, b.0) }
+    out
+}
+
+priv fn gd_add_known_app(mut apps: Vec<std.json.Value>, title: str, app_id: str, version: u64, kind: str, rd: Option<str>) {
+    for a in apps {
+        if gd_str_or(gd_obj_get(a, "appId"), "") == app_id && gd_u64_or(gd_obj_get(a, "appVersion"), 0u64) == version {
+            return
+        }
+    }
+    let rd_val: std.json.Value = if rd is .Some(s) { gd_str(s.clone()) } else { .Null }
+    apps.push(gd_obj_from_pairs([
+        ("id", gd_str("${app_id}:${version}"))
+        ("titleId", gd_str(title.clone()))
+        ("appId", gd_str(app_id.clone()))
+        ("appVersion", gd_u64(version))
+        ("appType", gd_str(kind.clone()))
+        ("owned", gd_bool(false))
+        ("releaseDate", move rd_val)
+        ("displayVersion", .Null)
+        ("_fileIds", gd_list_empty())
+    ]))
+}
+
+/// Build a `GraphData` snapshot from `Config`, `Vec<Game>`, `records` (`TITLE_ID -> flat JSON`),
+/// and `activity_json` (`{"tasks": [...], "workers": [...], "stats": {...}}`).
+priv fn graph_data_build(
+    cfg: Config,
+    games: Vec<Game>,
+    records: Map<str, str>,
+    activity_json: str,
+    can_admin: bool,
+    can_shop: bool,
+    native: NativeLinks = NativeLinks {},
+) -> GraphData needs { std.sys.Fs } {
+    // Parse optional settings from cfg.management_json and Config.
+    let prefer_multicontent = false
+    let local_media_enabled = cfg.local_media_enabled
+    let mgmt_trimmed = cfg.management_json.trim()
+    if !mgmt_trimmed.is_empty() {
+        if (try std.json.Value.parse(mgmt_trimmed)) is .Ok(mval) {
+            let dedup = gd_obj_get(mval, "deduplication")
+            if dedup.is_object() && gd_obj_has(dedup, "prefer_multicontent") {
+                prefer_multicontent = gd_bool_or(gd_obj_get(dedup, "prefer_multicontent"), false)
+            }
+            let lm = gd_obj_get(mval, "local_media")
+            if lm.is_object() && gd_obj_has(lm, "enabled") {
+                local_media_enabled = gd_bool_or(gd_obj_get(lm, "enabled"), true)
+            }
+        }
+    }
+    // Touch Fs cleanly to detect local media directory presence if configured.
+    let _media_dir_exists = try {
+        std.sys.Fs.exists(std.path.join(cfg.data_dir, "media"))?
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+
+    // Parse activity_json for tasks, workers, optional libraries, and optional stats.
+    let tasks: Vec<std.json.Value> = []
+    let workers: Vec<std.json.Value> = []
+    let libraries: Vec<std.json.Value> = []
+    let activity_stats: Option<std.json.Value> = .None
+    let act_trimmed = activity_json.trim()
+    if !act_trimmed.is_empty() {
+        if (try std.json.Value.parse(act_trimmed)) is .Ok(act) {
+            if act.is_object() {
+                let raw_tasks = gd_obj_get(act, "tasks")
+                if raw_tasks.is_array() {
+                    for t in gd_list_items(raw_tasks) {
+                        if t.is_object() {
+                            tasks.push(gd_normalize_task(t))
+                        }
+                    }
+                }
+                let raw_workers = gd_obj_get(act, "workers")
+                if raw_workers.is_array() {
+                    for w in gd_list_items(raw_workers) {
+                        if w.is_object() {
+                            workers.push(gd_normalize_worker(w, tasks))
+                        }
+                    }
+                }
+                let raw_libs = gd_obj_get(act, "libraries")
+                if raw_libs.is_array() {
+                    for l in gd_list_items(raw_libs) {
+                        if l.is_object() {
+                            let lid = gd_obj_get(l, "id")
+                            let lid_str = match lid {
+                                .Str { value } => value.clone()
+                                .Null => "${libraries.len() + 1}"
+                                _ => lid.encode()
+                            }
+                            libraries.push(gd_obj_from_pairs([
+                                ("id", gd_str(move lid_str))
+                                ("path", gd_str(gd_str_or(gd_obj_get(l, "path"), "")))
+                                ("unavailableSince", gd_value_to_opt_str(gd_obj_get(l, "unavailableSince")))
+                                ("lastScan", gd_value_to_opt_str(gd_obj_get(l, "lastScan")))
+                            ]))
+                        }
+                    }
+                }
+                let raw_stats = gd_obj_get(act, "stats")
+                if raw_stats.is_object() {
+                    let entries = gd_obj_entries(raw_stats)
+                    if !entries.is_empty() {
+                        activity_stats = .Some(move raw_stats)
+                    }
+                }
+            }
+        }
+    }
+
+    // Populate libraries from cfg.roots if activity_json did not supply them.
+    if libraries.is_empty() {
+        for i in 0..cfg.roots.len() {
+            libraries.push(gd_obj_from_pairs([
+                ("id", gd_str("${i + 1}"))
+                ("path", gd_str(cfg.roots[i].clone()))
+                ("unavailableSince", .Null)
+                ("lastScan", .Null)
+            ]))
+        }
+    }
+
+    // Load TitleDB records into deterministic title map.
+    let titles: Vec<std.json.Value> = []
+    let title_index: Map<str, u64> = Map.new()
+    let rec_keys: Vec<str> = Vec.with_capacity(records.len())
+    for k in records.keys_view() {
+        rec_keys.push(k.clone())
+    }
+    rec_keys.sort()
+    for raw_key in rec_keys {
+        let .Some(raw_json) = records.get_view(raw_key) else { continue }
+        let key = std.text.ascii_upper_str(raw_key.trim())
+        if key.is_empty() { continue }
+        let parsed = match (try std.json.Value.parse(raw_json.to_owned())) {
+            .Ok(v) => v
+            .Err(_) => continue
+        }
+        if !parsed.is_object() { continue }
+        let norm = gd_normalize_title(parsed, key)
+        if title_index.get_view(key) is .Some(existing_idx) {
+            titles[existing_idx] = move norm
+        } else {
+            let idx = titles.len()
+            titles.push(move norm)
+            title_index.insert(move key, idx)
+        }
+    }
+
+    // Build files and owned apps from games.
+    let files: Vec<std.json.Value> = Vec.with_capacity(games.len())
+    let apps: Vec<std.json.Value> = []
+    let links: Map<str, Vec<str>> = Map.new()
+    let app_seen: Set<str> = Set.new()
+
+    for i in 0..games.len() {
+        let g = games[i]
+        let file_id = stable_file_id(i, g)
+        let file = gd_file_value(file_id, g, libraries)
+        if native_token(native, g) is .Some(token) {
+            file = gd_obj_set(file, "downloadToken", gd_str(move token))
+        }
+        files.push(move file)
+        if g.title_id is .Some(raw_tid) {
+            let app_id = std.text.ascii_upper_str(raw_tid.trim())
+            if app_id.is_empty() { continue }
+            let kind = normalize_kind(g.kind)
+            let app_type = app_type_for_kind(kind)
+            let base_id = derive_base_title_id(kind, .Some(app_id.clone())) ?? app_id.clone()
+            let ver = g.version ?? 0u64
+            let key = "${app_id}:${ver}"
+            let id = native.apps.lookup(key) ?? key.clone()
+            links.push_entry(id.clone(), "${file_id}")
+            if !app_seen.contains(id) {
+                let _ = app_seen.insert(id.clone())
+                apps.push(gd_obj_from_pairs([
+                    ("id", gd_str(move id))
+                    ("titleId", gd_str(move base_id))
+                    ("appId", gd_str(move app_id))
+                    ("appVersion", gd_u64(ver))
+                    ("appType", gd_str(move app_type))
+                    ("owned", gd_bool(true))
+                    ("releaseDate", .Null)
+                    ("displayVersion", .Null)
+                ]))
+            }
+        }
+    }
+
+    // Collect tracked title IDs from apps.
+    let tracked_set: Set<str> = Set.new()
+    for a in apps {
+        let tid = gd_str_or(gd_obj_get(a, "titleId"), "")
+        if !tid.is_empty() {
+            let _ = tracked_set.insert(move tid)
+        }
+    }
+    let tracked: Vec<str> = Vec.with_capacity(tracked_set.len())
+    for tid in tracked_set.items_view() {
+        tracked.push(tid.clone())
+    }
+    tracked.sort()
+
+    // For valid 16-char hex tracked titles: ensure unrecognized title, known base/update/dlc apps, and releaseDates.
+    for id in tracked {
+        if !gd_is_hex_16(id) { continue }
+        let upper = std.text.ascii_upper_str(id)
+        gd_add_known_app(mut apps, upper, upper, 0u64, "BASE", .None)
+        if !title_index.contains(upper) {
+            let idx = titles.len()
+            titles.push(gd_obj_from_pairs([
+                ("titleId", gd_str(upper.clone()))
+                ("source", gd_str("unrecognized"))
+                ("_catalogue", gd_bool(false))
+                ("ownership", .Null)
+            ]))
+            title_index.insert(upper.clone(), idx)
+        }
+        // Check record for known versions and release dates.
+        if title_index.get_view(upper) is .Some(tidx) {
+            let rec = titles[tidx].clone()
+            let known_vs = gd_extract_record_versions(rec)
+            if !known_vs.is_empty() {
+                let prefix: view str = upper[0..13]
+                let update_id = "${prefix}800"
+                for kv in known_vs {
+                    gd_add_known_app(mut apps, upper, update_id, kv.0, "UPDATE", kv.1)
+                    if kv.1 is .Some(rd) {
+                        for j in 0..apps.len() {
+                            if gd_str_or(gd_obj_get(apps[j], "appId"), "") == update_id
+                                && gd_u64_or(gd_obj_get(apps[j], "appVersion"), 0u64) == kv.0
+                                && gd_obj_get(apps[j], "releaseDate").is_null() {
+                                apps[j] = gd_obj_set(apps[j], "releaseDate", gd_str(rd.clone()))
+                            }
+                        }
+                    }
+                }
+            }
+            // Also check explicit availableDlc on record.
+            let raw_dlc = gd_obj_get(rec, "availableDlc")
+            if raw_dlc.is_array() {
+                for ditem in gd_list_items(raw_dlc) {
+                    let did = std.text.ascii_upper_str(gd_str_or(gd_obj_get(ditem, "appId"), ""))
+                    if !did.is_empty() {
+                        let dver = gd_u64_or(gd_obj_get(ditem, "version"), 0u64)
+                        gd_add_known_app(mut apps, upper, did, dver, "DLC", .None)
+                    }
+                }
+            }
+        }
+    }
+
+    // Attach _fileIds to every app.
+    for i in 0..apps.len() {
+        let aid = gd_str_or(gd_obj_get(apps[i], "id"), "")
+        let fids: Vec<std.json.Value> = []
+        if links.get_view(aid) is .Some(ids_view) {
+            for fid in ids_view.to_owned() {
+                fids.push(gd_str(fid.clone()))
+            }
+        }
+        apps[i] = gd_obj_set(apps[i], "_fileIds", gd_list_from_vec(move fids))
+    }
+
+    // Hydrate downloadUrl, downloadSize, downloadExtension, addedAt, and latestOwnedVersion on apps.
+    let files_by_id: Map<str, u64> = Map.new()
+    for i in 0..files.len() {
+        let fid = gd_str_or(gd_obj_get(files[i], "id"), "")
+        if !fid.is_empty() {
+            files_by_id.insert(move fid, i)
+        }
+    }
+    for i in 0..apps.len() {
+        let fids = gd_list_items(gd_obj_get(apps[i], "_fileIds"))
+        let copies: Vec<std.json.Value> = []
+        for fid_val in fids {
+            let key = gd_str_or(fid_val, "")
+            if files_by_id.get_view(key) is .Some(fidx) {
+                copies.push(files[fidx].clone())
+            }
+        }
+        copies.sort_by { (a: std.json.Value, b: std.json.Value) -> Ordering =>
+            gd_cmp_file_rank(a, b, prefer_multicontent)
+        }
+        let max_added: Option<str> = .None
+        for c in copies {
+            if gd_obj_get(c, "addedAt").as_str() is .Some(ts) {
+                if max_added is .Some(cur) {
+                    if ts > cur { max_added = .Some(move ts) }
+                } else {
+                    max_added = .Some(move ts)
+                }
+            }
+        }
+        apps[i] = gd_obj_set(apps[i], "addedAt", if max_added is .Some(ts) { gd_str(move ts) } else { .Null })
+        if !copies.is_empty() {
+            let best = copies[0].clone()
+            let dl_url = if gd_obj_get(best, "downloadToken").as_str() is .Some(tok) {
+                "/api/download/${tok}"
+            } else {
+                "/api/get_game/${gd_str_or(gd_obj_get(best, "id"), "")}"
+            }
+            apps[i] = gd_obj_set(apps[i], "downloadUrl", gd_str(move dl_url))
+            apps[i] = gd_obj_set(apps[i], "downloadSize", gd_obj_get(best, "size"))
+            apps[i] = gd_obj_set(apps[i], "downloadExtension", gd_obj_get(best, "extension"))
+        }
+    }
+
+    // Compute latestOwnedVersion maps.
+    let latest_upd_ver: Map<str, u64> = Map.new()
+    let latest_upd_val: Map<str, std.json.Value> = Map.new()
+    let latest_app_ver: Map<str, u64> = Map.new()
+    let latest_app_val: Map<str, std.json.Value> = Map.new()
+
+    for a in apps {
+        if !gd_bool_or(gd_obj_get(a, "owned"), false) { continue }
+        let ver = gd_u64_or(gd_obj_get(a, "appVersion"), 0u64)
+        let summary = gd_obj_from_pairs([
+            ("version", gd_u64(ver))
+            ("owned", gd_bool(true))
+            ("releaseDate", gd_obj_get(a, "releaseDate"))
+            ("displayVersion", gd_obj_get(a, "displayVersion"))
+        ])
+        if gd_str_or(gd_obj_get(a, "appType"), "") == "UPDATE" {
+            let tid = gd_str_or(gd_obj_get(a, "titleId"), "")
+            if !tid.is_empty() {
+                let replace = if latest_upd_ver.get_view(tid) is .Some(best) {
+                    ver >= best
+                } else {
+                    true
+                }
+                if replace {
+                    latest_upd_ver.insert(tid.clone(), ver)
+                    latest_upd_val.insert(move tid, summary.clone())
+                }
+            }
+        }
+        let aid = gd_str_or(gd_obj_get(a, "appId"), "")
+        if !aid.is_empty() {
+            let replace = if latest_app_ver.get_view(aid) is .Some(best) {
+                ver >= best
+            } else {
+                true
+            }
+            if replace {
+                latest_app_ver.insert(aid.clone(), ver)
+                latest_app_val.insert(move aid, move summary)
+            }
+        }
+    }
+    for i in 0..apps.len() {
+        let latest: std.json.Value = if gd_str_or(gd_obj_get(apps[i], "appType"), "") == "BASE" {
+            let tid = gd_str_or(gd_obj_get(apps[i], "titleId"), "")
+            if latest_upd_val.get_view(tid) is .Some(v) { v.to_owned() } else { .Null }
+        } else {
+            let aid = gd_str_or(gd_obj_get(apps[i], "appId"), "")
+            if latest_app_val.get_view(aid) is .Some(v) { v.to_owned() } else { .Null }
+        }
+        apps[i] = gd_obj_set(apps[i], "latestOwnedVersion", move latest)
+    }
+
+    // Compute ownership for tracked titles.
+    let apps_by_title: Map<str, Vec<u64>> = Map.new()
+    for i in 0..apps.len() {
+        let tid = std.text.ascii_upper_str(gd_str_or(gd_obj_get(apps[i], "titleId"), ""))
+        if !tid.is_empty() {
+            apps_by_title.push_entry(move tid, i)
+        }
+    }
+    for tid in tracked {
+        let upper = std.text.ascii_upper_str(tid)
+        let .Some(tidx) = title_index.get_view(upper) else { continue }
+        let have_base = false
+        let latest_upd: Option<u64> = .None
+        let have_upd: Option<u64> = .None
+        let complete = true
+        if apps_by_title.get_view(upper) is .Some(aidxs) {
+            for aidx in aidxs.to_owned() {
+                let a = apps[aidx]
+                let atype = gd_str_or(gd_obj_get(a, "appType"), "")
+                let owned = gd_bool_or(gd_obj_get(a, "owned"), false)
+                let ver = gd_u64_or(gd_obj_get(a, "appVersion"), 0u64)
+                if atype == "BASE" && owned {
+                    have_base = true
+                } else if atype == "UPDATE" {
+                    latest_upd = if latest_upd is .Some(cur) { .Some(std.num.max(cur, ver)) } else { .Some(ver) }
+                    if owned {
+                        have_upd = if have_upd is .Some(cur) { .Some(std.num.max(cur, ver)) } else { .Some(ver) }
+                    }
+                } else if atype == "DLC" && !owned {
+                    complete = false
+                }
+            }
+        }
+        let up_to_date = match (have_upd, latest_upd) {
+            (_, .None) => true
+            (.None, .Some(_)) => false
+            (.Some(h), .Some(l)) => h >= l
+        }
+        let own_obj = gd_obj_from_pairs([
+            ("haveBase", gd_bool(have_base))
+            ("upToDate", gd_bool(up_to_date))
+            ("complete", gd_bool(complete))
+        ])
+        titles[tidx] = gd_obj_set(titles[tidx], "ownership", move own_obj)
+    }
+
+    GraphData {
+        titles
+        title_index
+        apps
+        files
+        libraries
+        tasks
+        workers
+        activity_stats
+        can_admin
+        can_shop
+        local_media_enabled
+        prefer_multicontent
+    }
+}
+
+priv fn graph_title_lookup(data: GraphData, raw_id: str) -> std.json.Value {
+    let key = std.text.ascii_upper_str(raw_id.trim())
+    if data.title_index.get_view(key) is .Some(idx) {
+        data.titles[idx].clone()
+    } else {
+        .Null
+    }
+}
+
+priv fn graph_available_versions(data: GraphData, title_id: str) -> std.json.Value {
+    let title = graph_title_lookup(data, title_id)
+    if title.is_null() {
+        return gd_list_empty()
+    }
+    let known = gd_extract_record_versions(title)
+    let out: Vec<std.json.Value> = Vec.with_capacity(known.len())
+    for kv in known {
+        let rd: std.json.Value = if kv.1 is .Some(s) { gd_str(s.clone()) } else { .Null }
+        out.push(gd_obj_from_pairs([
+            ("version", gd_u64(kv.0))
+            ("releaseDate", move rd)
+        ]))
+    }
+    gd_list_from_vec(move out)
+}
+
+priv fn graph_available_dlc(data: GraphData, title_id: str) -> std.json.Value {
+    let upper = std.text.ascii_upper_str(title_id.trim())
+    if upper.is_empty() {
+        return gd_list_empty()
+    }
+    let seen: Set<str> = Set.new()
+    let rows: Vec<(str, Option<u64>)> = []
+    let title = graph_title_lookup(data, upper)
+    if title.is_object() {
+        let explicit = gd_obj_get(title, "availableDlc")
+        if explicit.is_array() {
+            for item in gd_list_items(explicit) {
+                let aid = std.text.ascii_upper_str(gd_str_or(gd_obj_get(item, "appId"), ""))
+                if !aid.is_empty() && !seen.contains(aid) {
+                    let _ = seen.insert(aid.clone())
+                    let v = gd_obj_get(item, "version").as_u64()
+                    rows.push((move aid, v))
+                }
+            }
+        }
+    }
+    for t in data.titles {
+        let tid = std.text.ascii_upper_str(gd_str_or(gd_obj_get(t, "titleId"), ""))
+        if tid.is_empty() || tid == upper || seen.contains(tid) { continue }
+        let parent_match = std.text.ascii_upper_str(gd_str_or(gd_obj_get(t, "parentId"), "")) == upper
+        let dlc_match = !tid.ends_with("000") && !tid.ends_with("800")
+            && (derive_base_title_id("dlc", .Some(tid.clone())) ?? "") == upper
+        if parent_match || dlc_match {
+            let _ = seen.insert(tid.clone())
+            let ver_val = gd_obj_get(t, "version")
+            let v: Option<u64> = if ver_val.is_null() { .None } else { .Some(gd_u64_or(ver_val, 0u64)) }
+            rows.push((move tid, v))
+        }
+    }
+    rows.sort_by { (a: (str, Option<u64>), b: (str, Option<u64>)) -> Ordering => std.Ord.cmp(a.0, b.0) }
+    let out: Vec<std.json.Value> = Vec.with_capacity(rows.len())
+    for row in move rows {
+        let v_json: std.json.Value = if row.1 is .Some(n) { gd_u64(n) } else { .Null }
+        out.push(gd_obj_from_pairs([
+            ("appId", gd_str(move row.0))
+            ("version", move v_json)
+        ]))
+    }
+    gd_list_from_vec(move out)
+}
+
+priv fn gd_buckets_to_json(counts: Map<str, u64>, sizes: Map<str, u64>) -> std.json.Value {
+    let keys: Vec<str> = Vec.with_capacity(counts.len())
+    for k in counts.keys_view() {
+        keys.push(k.clone())
+    }
+    keys.sort()
+    let out: Vec<std.json.Value> = Vec.with_capacity(keys.len())
+    for k in keys {
+        let c = counts.get_view(k) ?? 0u64
+        let s = sizes.get_view(k) ?? 0u64
+        out.push(gd_obj_from_pairs([
+            ("key", gd_str(k.clone()))
+            ("count", gd_u64(c))
+            ("size", gd_u64(s))
+        ]))
+    }
+    gd_list_from_vec(move out)
+}
+
+/// Computes `LibraryStats` matching upstream `GraphData::stats()` and role-gating in `graphql.rs`.
+priv fn graph_stats(data: GraphData) -> std.json.Value {
+    if !data.can_shop {
+        return gd_obj_from_pairs([
+            ("totalFiles", gd_u64(0u64))
+            ("totalSize", gd_u64(0u64))
+            ("identifiedFiles", gd_u64(0u64))
+            ("unidentifiedFiles", gd_u64(0u64))
+            ("totalTitles", gd_u64(0u64))
+            ("ownedTitles", gd_u64(0u64))
+            ("completeTitles", gd_u64(0u64))
+            ("upToDateTitles", gd_u64(0u64))
+            ("totalApps", gd_u64(0u64))
+            ("ownedApps", gd_u64(0u64))
+            ("appsByType", .Null)
+            ("filesByExtension", .Null)
+            ("filesByLibrary", .Null)
+            ("filesByVerificationStatus", .Null)
+        ])
+    }
+
+    let ext_counts: Map<str, u64> = Map.new()
+    let ext_sizes: Map<str, u64> = Map.new()
+    let lib_counts: Map<str, u64> = Map.new()
+    let lib_sizes: Map<str, u64> = Map.new()
+    let ver_counts: Map<str, u64> = Map.new()
+    let ver_sizes: Map<str, u64> = Map.new()
+
+    for lib in data.libraries {
+        let p = gd_str_or(gd_obj_get(lib, "path"), "")
+        if !lib_counts.contains(p) {
+            lib_counts.insert(p.clone(), 0u64)
+            lib_sizes.insert(move p, 0u64)
+        }
+    }
+
+    let total_size: u64 = 0u64
+    let identified_files: u64 = 0u64
+    let unidentified_files: u64 = 0u64
+
+    for f in data.files {
+        let sz = gd_u64_or(gd_obj_get(f, "size"), 0u64)
+        total_size += sz
+        if gd_bool_or(gd_obj_get(f, "identified"), false) {
+            identified_files += 1
+        } else {
+            unidentified_files += 1
+        }
+        let ext = gd_str_or(gd_obj_get(f, "extension"), "")
+        let ec = ext_counts.get_view(ext) ?? 0u64
+        let es = ext_sizes.get_view(ext) ?? 0u64
+        ext_counts.insert(ext.clone(), ec + 1)
+        ext_sizes.insert(move ext, es + sz)
+
+        let root = gd_str_or(gd_obj_get(f, "_root"), "")
+        let lc = lib_counts.get_view(root) ?? 0u64
+        let ls = lib_sizes.get_view(root) ?? 0u64
+        lib_counts.insert(root.clone(), lc + 1)
+        lib_sizes.insert(move root, ls + sz)
+
+        let vs = gd_str_or(gd_obj_get(f, "verificationStatus"), "UNVERIFIED")
+        let vc = ver_counts.get_view(vs) ?? 0u64
+        let vsz = ver_sizes.get_view(vs) ?? 0u64
+        ver_counts.insert(vs.clone(), vc + 1)
+        ver_sizes.insert(move vs, vsz + sz)
+    }
+
+    let type_names: Vec<str> = ["BASE", "DLC", "UPDATE"]
+    let apps_by_type_items: Vec<std.json.Value> = []
+    for tname in type_names {
+        let cnt: u64 = 0u64
+        let own_cnt: u64 = 0u64
+        for a in data.apps {
+            if gd_str_or(gd_obj_get(a, "appType"), "") == tname {
+                cnt += 1
+                if gd_bool_or(gd_obj_get(a, "owned"), false) {
+                    own_cnt += 1
+                }
+            }
+        }
+        if cnt > 0 {
+            apps_by_type_items.push(gd_obj_from_pairs([
+                ("key", gd_str(tname.clone()))
+                ("count", gd_u64(cnt))
+                ("owned", gd_u64(own_cnt))
+            ]))
+        }
+    }
+
+    let verdict_names: Vec<str> = [
+        "VALID"
+        "REPACK"
+        "MODIFIED"
+        "CORRUPT"
+        "SIGNATURE_OK"
+        "SIGNATURE_FAILED"
+        "UNVERIFIED"
+    ]
+    let verdict_items: Vec<std.json.Value> = []
+    for vname in verdict_names {
+        let vc = ver_counts.get_view(vname) ?? 0u64
+        let vsz = ver_sizes.get_view(vname) ?? 0u64
+        verdict_items.push(gd_obj_from_pairs([
+            ("status", gd_str(vname.clone()))
+            ("count", gd_u64(vc))
+            ("size", gd_u64(vsz))
+        ]))
+    }
+
+    let total_titles: u64 = 0u64
+    let owned_titles: u64 = 0u64
+    let complete_titles: u64 = 0u64
+    let up_to_date_titles: u64 = 0u64
+    for t in data.titles {
+        if gd_obj_get(t, "_catalogue") != gd_bool(false) {
+            total_titles += 1
+        }
+        let own = gd_obj_get(t, "ownership")
+        if own.is_object() && gd_bool_or(gd_obj_get(own, "haveBase"), false) {
+            owned_titles += 1
+            if gd_bool_or(gd_obj_get(own, "complete"), false) {
+                complete_titles += 1
+            }
+            if gd_bool_or(gd_obj_get(own, "upToDate"), false) {
+                up_to_date_titles += 1
+            }
+        }
+    }
+
+    let owned_apps: u64 = 0u64
+    for a in data.apps {
+        if gd_bool_or(gd_obj_get(a, "owned"), false) {
+            owned_apps += 1
+        }
+    }
+
+    gd_obj_from_pairs([
+        ("totalFiles", gd_u64(if data.can_admin { data.files.len() } else { 0u64 }))
+        ("totalSize", gd_u64(if data.can_admin { total_size } else { 0u64 }))
+        ("identifiedFiles", gd_u64(if data.can_admin { identified_files } else { 0u64 }))
+        ("unidentifiedFiles", gd_u64(if data.can_admin { unidentified_files } else { 0u64 }))
+        ("totalTitles", gd_u64(total_titles))
+        ("ownedTitles", gd_u64(owned_titles))
+        ("completeTitles", gd_u64(complete_titles))
+        ("upToDateTitles", gd_u64(up_to_date_titles))
+        ("totalApps", gd_u64(data.apps.len()))
+        ("ownedApps", gd_u64(owned_apps))
+        ("appsByType", gd_list_from_vec(move apps_by_type_items))
+        ("filesByExtension", if data.can_admin { gd_buckets_to_json(ext_counts, ext_sizes) } else { .Null })
+        ("filesByLibrary", if data.can_admin { gd_buckets_to_json(lib_counts, lib_sizes) } else { .Null })
+        ("filesByVerificationStatus", if data.can_admin { gd_list_from_vec(move verdict_items) } else { .Null })
+    ])
+}
+
+// --- Artwork projection (matches upstream `native.rs` and `media.rs`) ---
+
+priv fn gd_media_bounds(kind: str, size_lower: str) -> Option<(u64, u64)> {
+    let is_icon = kind == "icon"
+    match size_lower {
+        "thumb" => if is_icon { .Some((176u64, 176u64)) } else { .Some((320u64, 180u64)) }
+        "client" => if is_icon { .Some((256u64, 256u64)) } else { .Some((720u64, 405u64)) }
+        "screen" => if is_icon { .Some((720u64, 720u64)) } else { .Some((1280u64, 720u64)) }
+        _ => .None
+    }
+}
+
+/// Fitted dimensions matching upstream `media::fit` (round-ties-even, min 1).
+priv fn gd_media_fit(width: u64, height: u64, kind: str, size_lower: str) -> (u64, u64) {
+    if width == 0 || height == 0 {
+        return (0u64, 0u64)
+    }
+    let .Some(b) = gd_media_bounds(kind, size_lower) else {
+        return (width, height)
+    }
+    let sw = b.0.to_f64() / width.to_f64()
+    let sh = b.1.to_f64() / height.to_f64()
+    let scale = if sw < sh { sw } else { sh }
+    if scale > 1.0 { scale = 1.0 }
+    let rw = std.f64.round_ties_even(width.to_f64() * scale)
+    let rh = std.f64.round_ties_even(height.to_f64() * scale)
+    let fw = if rw < 1.0 { 1u64 } else { rw.to_u64() }
+    let fh = if rh < 1.0 { 1u64 } else { rh.to_u64() }
+    (fw, fh)
+}
+
+priv fn gd_media_remote_only(url: str) -> bool {
+    let path = url.clone()
+    if (try std.text.split_once(path, "?")) is .Ok(p) {
+        path = p.before
+    }
+    if (try std.text.split_once(path, "#")) is .Ok(p) {
+        path = p.before
+    }
+    let ext = std.text.ascii_lower_str(gd_path_extension(path))
+    match ext {
+        "png" | "gif" | "webp" | "bmp" | "ico" | "tiff" | "tif" | "avif" | "pnm" | "pbm" | "pgm" | "ppm" | "dds" | "tga" | "hdr" | "exr" | "qoi" => true
+        _ => false
+    }
+}
+
+priv fn gd_media_source(title: std.json.Value, kind: str, position: u64) -> Option<str> {
+    let raw: Option<str> = match kind {
+        "icon" => gd_obj_get(title, "iconUrl").as_str()
+        "banner" => gd_obj_get(title, "bannerUrl").as_str()
+        "screenshot" => {
+            let ss = gd_obj_get(title, "screenshots")
+            if ss.is_array() {
+                let items = gd_list_items(ss)
+                if position < items.len() {
+                    items[position].as_str()
+                } else {
+                    .None
+                }
+            } else {
+                .None
+            }
+        }
+        _ => .None
+    }
+    if raw is .Some(s) {
+        if s.is_empty() { .None } else { .Some(move s) }
+    } else {
+        .None
+    }
+}
+
+priv fn gd_media_source_hash(source: str) -> str {
+    let digest = std.crypto.sha256(std.bytes.of_str(source).view_of())
+    std.enc.hex_32(digest)
+}
+
+priv fn gd_media_image(title: std.json.Value, kind: str, position: u64, size: str, default_local: bool) -> std.json.Value {
+    let source = gd_media_source(title, kind, position)
+    let local_enabled = if gd_obj_has(title, "_localMediaEnabled") {
+        gd_bool_or(gd_obj_get(title, "_localMediaEnabled"), default_local)
+    } else {
+        default_local
+    }
+    if source is .Some(src) {
+        if (!local_enabled || gd_media_remote_only(src)) && !src.starts_with("/api/media/") {
+            return gd_obj_from_pairs([
+                ("url", gd_str(src.clone()))
+                ("size", gd_str(size.clone()))
+                ("local", gd_bool(false))
+                ("width", .Null)
+                ("height", .Null)
+            ])
+        }
+    }
+    let slot: Option<std.json.Value> = .None
+    let media_slots = gd_obj_get(title, "_media")
+    if media_slots.is_array() && source is .Some(src) {
+        for s in gd_list_items(media_slots) {
+            if gd_str_or(gd_obj_get(s, "kind"), "") == kind
+                && gd_u64_or(gd_obj_get(s, "position"), 999999u64) == position {
+                let s_src = gd_str_or(gd_obj_get(s, "source"), "")
+                let s_fname = gd_str_or(gd_obj_get(s, "filename"), "")
+                let matched = s_src == src || (src.starts_with("/api/media/") && src.ends_with("/${s_fname}"))
+                if matched {
+                    slot = .Some(s.clone())
+                    break
+                }
+            }
+        }
+    }
+    let filename: Option<str> = if slot is .Some(sl) {
+        let f = gd_str_or(gd_obj_get(sl, "filename"), "")
+        if !f.is_empty() { .Some(move f) } else if source is .Some(src) { .Some("${gd_media_source_hash(src)}.jpg") } else { .None }
+    } else if source is .Some(src) {
+        .Some("${gd_media_source_hash(src)}.jpg")
+    } else {
+        .None
+    }
+    let .Some(fname) = filename else { return .Null }
+    let size_lower = std.text.ascii_lower_str(size)
+    let dims: (u64, u64) = if slot is .Some(sl) {
+        let w = gd_u64_or(gd_obj_get(sl, "width"), 0u64)
+        let h = gd_u64_or(gd_obj_get(sl, "height"), 0u64)
+        gd_media_fit(w, h, kind, size_lower)
+    } else {
+        (0u64, 0u64)
+    }
+    let url = if source is .Some(src) && src.starts_with("/api/media/") {
+        let parts = src.split("/")
+        if parts.len() == 8 {
+            "/api/media/${parts[3]}/${parts[4]}/${parts[5]}/${size_lower}/${parts[7]}"
+        } else {
+            src
+        }
+    } else {
+        "/api/media/${gd_str_or(gd_obj_get(title, "titleId"), "")}/${kind}/${position}/${size_lower}/${fname}"
+    }
+    let w_val: std.json.Value = if dims.0 == 0 { .Null } else { gd_u64(dims.0) }
+    let h_val: std.json.Value = if dims.1 == 0 { .Null } else { gd_u64(dims.1) }
+    gd_obj_from_pairs([
+        ("url", gd_str(move url))
+        ("size", gd_str(size.clone()))
+        ("local", gd_bool(true))
+        ("width", move w_val)
+        ("height", move h_val)
+    ])
+}
+
+priv fn graph_images(data: GraphData, title: std.json.Value, field: str, size: str) -> std.json.Value {
+    let eff_size = if size.is_empty() { "CLIENT" } else { size }
+    if field == "screenshots" {
+        let ss = gd_obj_get(title, "screenshots")
+        if !ss.is_array() {
+            return .Null
+        }
+        let count = ss.len()
+        let out: Vec<std.json.Value> = []
+        for i in 0..count {
+            let img = gd_media_image(title, "screenshot", i, eff_size, data.local_media_enabled)
+            if !img.is_null() {
+                out.push(move img)
+            }
+        }
+        return gd_list_from_vec(move out)
+    }
+    gd_media_image(title, field, 0u64, eff_size, data.local_media_enabled)
+}
+
+// --- Filtering, Grouping, Sorting, and Pagination (matches upstream `graph_data.rs`) ---
+
+priv enum GdFilterOp {
+    Eq { val: std.json.Value }
+    Contains { needle_lower: str }
+    In { list: Vec<std.json.Value> }
+    NotIn { list: Vec<std.json.Value> }
+    Gte { bound: f64 }
+    Lte { bound: f64 }
+    Has { val: std.json.Value }
+    HasAny { list: Vec<std.json.Value> }
+    HasAll { list: Vec<std.json.Value> }
+    AlwaysFalse
+}
+
+priv struct GdCompiledField {
+    priv key: str
+    priv ownership: bool
+    priv ops: Vec<GdFilterOp>
+}
+
+priv fn gd_compile_filter(filter: std.json.Value) -> Vec<GdCompiledField> {
+    if !filter.is_object() {
+        return []
+    }
+    let out: Vec<GdCompiledField> = []
+    for pair in gd_obj_entries(filter) {
+        if pair.1.is_null() { continue }
+        let ownership = pair.0 == "haveBase" || pair.0 == "upToDate" || pair.0 == "complete"
+        let ops: Vec<GdFilterOp> = []
+        if pair.1.is_object() {
+            for op_pair in gd_obj_entries(pair.1) {
+                if op_pair.1.is_null() { continue }
+                let op: GdFilterOp = match op_pair.0 {
+                    "eq" => .Eq { val: op_pair.1.clone() }
+                    "contains" => {
+                        if op_pair.1.as_str() is .Some(s) {
+                            .Contains { needle_lower: std.text.lower(s) }
+                        } else {
+                            .AlwaysFalse
+                        }
+                    }
+                    "in" => {
+                        if op_pair.1.is_array() {
+                            .In { list: gd_list_items(op_pair.1) }
+                        } else {
+                            .AlwaysFalse
+                        }
+                    }
+                    "notIn" => {
+                        if op_pair.1.is_array() {
+                            .NotIn { list: gd_list_items(op_pair.1) }
+                        } else {
+                            .AlwaysFalse
+                        }
+                    }
+                    "gte" => {
+                        if gd_num_f64(op_pair.1) is .Some(b) {
+                            .Gte { bound: b }
+                        } else {
+                            .AlwaysFalse
+                        }
+                    }
+                    "lte" => {
+                        if gd_num_f64(op_pair.1) is .Some(b) {
+                            .Lte { bound: b }
+                        } else {
+                            .AlwaysFalse
+                        }
+                    }
+                    "has" => .Has { val: op_pair.1.clone() }
+                    "hasAny" => {
+                        if op_pair.1.is_array() {
+                            .HasAny { list: gd_list_items(op_pair.1) }
+                        } else {
+                            .AlwaysFalse
+                        }
+                    }
+                    "hasAll" => {
+                        if op_pair.1.is_array() {
+                            .HasAll { list: gd_list_items(op_pair.1) }
+                        } else {
+                            .AlwaysFalse
+                        }
+                    }
+                    _ => .AlwaysFalse
+                }
+                ops.push(move op)
+            }
+        } else {
+            ops.push(.Eq { val: pair.1.clone() })
+        }
+        out.push(GdCompiledField { key: pair.0.clone(), ownership, ops })
+    }
+    out
+}
+
+priv fn gd_matches_compiled(row: std.json.Value, fields: Vec<GdCompiledField>) -> bool {
+    for field in fields {
+        let actual: std.json.Value = if field.ownership {
+            let own = gd_obj_get(row, "ownership")
+            if own.is_object() && gd_obj_has(own, field.key) {
+                gd_obj_get(own, field.key)
+            } else {
+                gd_bool(false)
+            }
+        } else {
+            gd_obj_get(row, field.key)
+        }
+        for op in field.ops {
+            let ok = match op {
+                .Eq { val } => gd_val_eq(actual, val)
+                .Contains { needle_lower } => {
+                    if actual.as_str() is .Some(s) {
+                        gd_contains_ignore_case(s, needle_lower)
+                    } else {
+                        false
+                    }
+                }
+                .In { list } => list.is_empty() || gd_list_contains(list, actual)
+                .NotIn { list } => !gd_list_contains(list, actual)
+                .Gte { bound } => {
+                    if gd_num_f64(actual) is .Some(a) { a >= bound } else { false }
+                }
+                .Lte { bound } => {
+                    if gd_num_f64(actual) is .Some(a) { a <= bound } else { false }
+                }
+                .Has { val } => actual.is_array() && gd_list_contains(gd_list_items(actual), val)
+                .HasAny { list } => {
+                    if list.is_empty() {
+                        true
+                    } else if actual.is_array() {
+                        let actual_items = gd_list_items(actual)
+                        for wanted in list {
+                            if gd_list_contains(actual_items, wanted) {
+                                break true
+                            }
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                }
+                .HasAll { list } => {
+                    if !actual.is_array() {
+                        false
+                    } else {
+                        let actual_items = gd_list_items(actual)
+                        for wanted in list {
+                            if !gd_list_contains(actual_items, wanted) {
+                                break false
+                            }
+                        } else {
+                            true
+                        }
+                    }
+                }
+                .AlwaysFalse => false
+            }
+            if !ok { return false }
+        }
+    }
+    true
+}
+
+/// Matches SQLite `CAST(text AS INTEGER)` with saturation, mirroring upstream `sqlite_integer`.
+priv fn gd_sqlite_integer(raw: str) -> i64 {
+    let n = raw.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = raw.byte(i)
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 12u8 {
+            i += 1
+        } else {
+            break
+        }
+    }
+    if i >= n { return 0i64 }
+    let negative = false
+    if raw.byte(i) == 45u8 {
+        negative = true
+        i += 1
+    } else if raw.byte(i) == 43u8 {
+        i += 1
+    }
+    let acc: i64 = 0i64
+    let min_div10: i64 = -922337203685477580i64
+    let max_div10: i64 = 922337203685477580i64
+    while i < n {
+        let b = raw.byte(i)
+        if b < 48u8 || b > 57u8 { break }
+        let d: i64 = (b - 48u8).to_i64()
+        if negative {
+            if acc < min_div10 || (acc == min_div10 && d >= 8i64) {
+                acc = -9223372036854775807i64 - 1i64
+            } else {
+                acc = acc * 10i64 - d
+            }
+        } else {
+            if acc > max_div10 || (acc == max_div10 && d >= 7i64) {
+                acc = 9223372036854775807i64
+            } else {
+                acc = acc * 10i64 + d
+            }
+        }
+        i += 1
+    }
+    acc
+}
+
+priv enum GdSortKey {
+    Null
+    U64 { v: u64 }
+    I64 { v: i64 }
+    F64 { v: f64 }
+    Str { v: str }
+}
+
+priv enum GdTieKey {
+    U64 { v: u64 }
+    Str { v: str }
+}
+
+priv struct GdKeyedRow {
+    priv sort_key: GdSortKey
+    priv tie_key: GdTieKey
+    priv idx: u64
+}
+
+priv fn gd_sort_key_from_value(v: std.json.Value) -> GdSortKey {
+    if v.is_null() {
+        .Null
+    } else if v.as_u64() is .Some(n) {
+        .U64 { v: n }
+    } else if v.as_i64() is .Some(n) {
+        .I64 { v: n }
+    } else if v.as_f64() is .Some(f) {
+        .F64 { v: f }
+    } else {
+        .Str { v: std.text.lower(gd_str_or(v, "")) }
+    }
+}
+
+priv fn gd_cmp_f64(a: f64, b: f64) -> Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+priv fn gd_cmp_sort_key(a: GdSortKey, b: GdSortKey) -> Ordering {
+    match (a, b) {
+        (.U64 { v: x }, .U64 { v: y }) => std.Ord.cmp(x, y)
+        (.I64 { v: x }, .I64 { v: y }) => std.Ord.cmp(x, y)
+        (.U64 { v: x }, .I64 { v: y }) => {
+            if y < 0i64 { .Greater } else { std.Ord.cmp(x, y.to_u64()) }
+        }
+        (.I64 { v: x }, .U64 { v: y }) => {
+            if x < 0i64 { .Less } else { std.Ord.cmp(x.to_u64(), y) }
+        }
+        (.F64 { v: x }, .F64 { v: y }) => gd_cmp_f64(x, y)
+        (.U64 { v: x }, .F64 { v: y }) => gd_cmp_f64(x.to_f64(), y)
+        (.F64 { v: x }, .U64 { v: y }) => gd_cmp_f64(x, y.to_f64())
+        (.I64 { v: x }, .F64 { v: y }) => gd_cmp_f64(x.to_f64(), y)
+        (.F64 { v: x }, .I64 { v: y }) => gd_cmp_f64(x, y.to_f64())
+        (.Str { v: x }, .Str { v: y }) => std.Ord.cmp(x, y)
+        _ => .Equal
+    }
+}
+
+priv fn gd_cmp_tie_key(a: GdTieKey, b: GdTieKey) -> Ordering {
+    match (a, b) {
+        (.U64 { v: x }, .U64 { v: y }) => std.Ord.cmp(x, y)
+        (.Str { v: x }, .Str { v: y }) => std.Ord.cmp(x, y)
+        (.U64 { v: x }, .Str { v: y }) => std.Ord.cmp("${x}", y)
+        (.Str { v: x }, .U64 { v: y }) => std.Ord.cmp(x, "${y}")
+    }
+}
+
+priv fn gd_reverse_ord(o: Ordering) -> Ordering {
+    match o {
+        .Less => .Greater
+        .Greater => .Less
+        .Equal => .Equal
+    }
+}
+
+priv fn gd_cmp_keyed(a: GdKeyedRow, b: GdKeyedRow, desc: bool) -> Ordering {
+    let a_null = a.sort_key is .Null
+    let b_null = b.sort_key is .Null
+    let nc = gd_cmp_bool(a_null, b_null)
+    if !(nc is .Equal) { return nc }
+    let ord = gd_cmp_sort_key(a.sort_key, b.sort_key)
+    if desc {
+        ord = gd_reverse_ord(ord)
+    }
+    if !(ord is .Equal) { return ord }
+    let tc = gd_cmp_tie_key(a.tie_key, b.tie_key)
+    if !(tc is .Equal) { return tc }
+    std.Ord.cmp(a.idx, b.idx)
+}
+
+/// Shared filtering, grouping, ordering, and pagination engine for Title, App, and File collections.
+priv fn graph_select(
+    rows_in: Vec<std.json.Value>,
+    args: std.json.Value,
+    kind: str,
+    data: GraphData,
+    paginate: bool,
+) -> std.json.Value {
+    let grouped = kind == "App" && gd_bool_or(gd_obj_get(args, "groupByAppId"), false)
+    let raw_filter = gd_obj_get(args, "filter")
+    let row_filter = if grouped && raw_filter.is_object() {
+        gd_obj_remove(raw_filter, "owned")
+    } else {
+        raw_filter.clone()
+    }
+    let compiled_filter = gd_compile_filter(row_filter)
+    let is_title = kind == "Title"
+    let is_app = kind == "App"
+    let owned_arg = gd_obj_get(args, "owned").as_bool()
+    let filter_owned: Option<bool> = if raw_filter.is_object() { gd_obj_get(raw_filter, "owned").as_bool() } else { .None }
+    let check_owned = owned_arg.is_some() || filter_owned.is_some()
+    let require_catalogue = is_title && (owned_arg != .Some(true))
+
+    let app_types_val = gd_obj_get(args, "appType")
+    let app_types = if app_types_val.is_array() { gd_list_items(app_types_val) } else { [] }
+    let has_app_types = !app_types.is_empty()
+
+    let complete_arg = gd_obj_get(args, "complete").as_bool()
+    let up_to_date_arg = gd_obj_get(args, "upToDate").as_bool()
+    let search_lower: Option<str> = if gd_obj_get(args, "search").as_str() is .Some(s) {
+        .Some(std.text.lower(s))
+    } else {
+        .None
+    }
+    let need_title_lookup = is_app && (complete_arg.is_some() || up_to_date_arg.is_some() || search_lower.is_some())
+
+    let filtered: Vec<std.json.Value> = []
+    for row in rows_in {
+        if require_catalogue && gd_obj_get(row, "_catalogue") == gd_bool(false) {
+            continue
+        }
+        if check_owned {
+            let owned = if is_title {
+                !gd_obj_get(row, "ownership").is_null()
+            } else {
+                gd_bool_or(gd_obj_get(row, "owned"), false)
+            }
+            let own_ok = true
+            if owned_arg is .Some(w) {
+                if (!grouped || w) && w != owned { own_ok = false }
+            }
+            if filter_owned is .Some(w) {
+                if (!grouped || w) && w != owned { own_ok = false }
+            }
+            if !own_ok { continue }
+        }
+        if !compiled_filter.is_empty() && !gd_matches_compiled(row, compiled_filter) {
+            continue
+        }
+        if has_app_types {
+            if !gd_list_contains(app_types, gd_obj_get(row, "appType")) {
+                continue
+            }
+        }
+        let title_obj = if need_title_lookup {
+            graph_title_lookup(data, gd_str_or(gd_obj_get(row, "titleId"), ""))
+        } else {
+            row.clone()
+        }
+        let title_own = gd_obj_get(title_obj, "ownership")
+        if complete_arg is .Some(wanted) {
+            let is_complete = title_own.is_object() && gd_bool_or(gd_obj_get(title_own, "complete"), false)
+            if gd_str_or(gd_obj_get(row, "appType"), "") != "BASE" || is_complete != wanted {
+                continue
+            }
+        }
+        if up_to_date_arg is .Some(wanted) {
+            let have = if gd_str_or(gd_obj_get(row, "appType"), "") == "BASE" {
+                title_own.is_object() && gd_bool_or(gd_obj_get(title_own, "upToDate"), false)
+            } else {
+                let target_aid = gd_str_or(gd_obj_get(row, "appId"), "")
+                let latest: Option<u64> = .None
+                for a in data.apps {
+                    if gd_str_or(gd_obj_get(a, "appId"), "") == target_aid {
+                        let v = gd_u64_or(gd_obj_get(a, "appVersion"), 0u64)
+                        latest = if latest is .Some(cur) { .Some(std.num.max(cur, v)) } else { .Some(v) }
+                    }
+                }
+                let found_latest = false
+                if latest is .Some(lver) {
+                    for a in data.apps {
+                        if gd_str_or(gd_obj_get(a, "appId"), "") == target_aid
+                            && gd_bool_or(gd_obj_get(a, "owned"), false)
+                            && gd_u64_or(gd_obj_get(a, "appVersion"), 0u64) == lver {
+                            found_latest = true
+                            break
+                        }
+                    }
+                }
+                found_latest
+            }
+            if have != wanted { continue }
+        }
+        if search_lower is .Some(needle) {
+            let hit = false
+            if is_app {
+                let own_title = graph_title_lookup(data, gd_str_or(gd_obj_get(row, "appId"), ""))
+                if gd_obj_get(own_title, "name").as_str() is .Some(s) && gd_contains_ignore_case(s, needle) {
+                    hit = true
+                }
+            }
+            if !hit && gd_obj_get(title_obj, "name").as_str() is .Some(s) && gd_contains_ignore_case(s, needle) {
+                hit = true
+            }
+            if !hit && gd_obj_get(row, "titleId").as_str() is .Some(s) && gd_contains_ignore_case(s, needle) {
+                hit = true
+            }
+            if !hit && gd_obj_get(row, "appId").as_str() is .Some(s) && gd_contains_ignore_case(s, needle) {
+                hit = true
+            }
+            if !hit && gd_obj_get(row, "filename").as_str() is .Some(s) && gd_contains_ignore_case(s, needle) {
+                hit = true
+            }
+            if !hit { continue }
+        }
+        filtered.push(row.clone())
+    }
+
+    // Group by appId if requested.
+    let rows: Vec<std.json.Value> = if grouped {
+        let groups: Map<str, std.json.Value> = Map.new()
+        for r in move filtered {
+            let aid = gd_str_or(gd_obj_get(r, "appId"), "")
+            if groups.get_view(aid) is .Some(cur_v) {
+                let cur = cur_v.to_owned()
+                let any_owned = gd_bool_or(gd_obj_get(cur, "owned"), false) || gd_bool_or(gd_obj_get(r, "owned"), false)
+                let chosen = if gd_u64_or(gd_obj_get(r, "appVersion"), 0u64) > gd_u64_or(gd_obj_get(cur, "appVersion"), 0u64) {
+                    move r
+                } else {
+                    move cur
+                }
+                chosen = gd_obj_set(chosen, "owned", gd_bool(any_owned))
+                groups.insert(move aid, move chosen)
+            } else {
+                groups.insert(move aid, move r)
+            }
+        }
+        let gkeys: Vec<str> = Vec.with_capacity(groups.len())
+        for k in groups.keys_view() {
+            gkeys.push(k.clone())
+        }
+        gkeys.sort()
+        let out_g: Vec<std.json.Value> = []
+        for k in gkeys {
+            let .Some(gv) = groups.get_view(k) else { continue }
+            let g_row = gv.to_owned()
+            let g_owned = gd_bool_or(gd_obj_get(g_row, "owned"), false)
+            let ok = true
+            if owned_arg is .Some(w) && w != g_owned { ok = false }
+            if filter_owned is .Some(w) && w != g_owned { ok = false }
+            if ok {
+                out_g.push(move g_row)
+            }
+        }
+        move out_g
+    } else {
+        move filtered
+    }
+
+    let default_key = if kind == "Title" {
+        "titleId"
+    } else if grouped {
+        "appId"
+    } else {
+        "id"
+    }
+    let order_by = gd_obj_get(args, "orderBy")
+    let order_field = gd_str_or(gd_obj_get(order_by, "field"), "ID")
+    let key = match order_field {
+        "NAME" => if kind == "File" { "filename" } else { "name" }
+        "SIZE" => if kind == "Title" || kind == "File" { "size" } else { default_key }
+        "RELEASE_DATE" => if kind == "File" { "mtime" } else { "releaseDate" }
+        "DOWNLOAD_COUNT" => if kind == "File" { "downloadCount" } else { default_key }
+        "ADDED_AT" => if kind == "File" || kind == "App" { "addedAt" } else { default_key }
+        "VERSION" => if kind == "App" { "appVersion" } else { default_key }
+        _ => default_key
+    }
+    let desc = gd_str_or(gd_obj_get(order_by, "direction"), "ASC") == "DESC"
+
+    let keyed: Vec<GdKeyedRow> = Vec.with_capacity(rows.len())
+    for i in 0..rows.len() {
+        let r = rows[i]
+        let sort_key: GdSortKey = if kind == "App" && key == "name" {
+            let t = graph_title_lookup(data, gd_str_or(gd_obj_get(r, "titleId"), ""))
+            gd_sort_key_from_value(gd_obj_get(t, "name"))
+        } else if kind == "Title" && key == "size" {
+            let v = gd_obj_get(r, "size")
+            if v.is_null() {
+                .Null
+            } else if v.as_u64() is .Some(n) {
+                .U64 { v: n }
+            } else if v.as_i64() is .Some(n) {
+                if n >= 0i64 { .U64 { v: n.to_u64() } } else { .I64 { v: n } }
+            } else {
+                let n = gd_sqlite_integer(gd_str_or(v, ""))
+                if n >= 0i64 { .U64 { v: n.to_u64() } } else { .I64 { v: n } }
+            }
+        } else if key == "id" {
+            let v = gd_obj_get(r, "id")
+            if v.as_str() is .Some(id_str) {
+                let pn: Option<u64> = try std.num.parse_u64(id_str)
+                if pn is .Some(n) {
+                    .U64 { v: n }
+                } else {
+                    gd_sort_key_from_value(v)
+                }
+            } else {
+                gd_sort_key_from_value(v)
+            }
+        } else {
+            gd_sort_key_from_value(gd_obj_get(r, key))
+        }
+
+        let tie_val = gd_obj_get(r, default_key)
+        let tie_key: GdTieKey = if default_key == "id" {
+            if tie_val.as_str() is .Some(id_str) {
+                let pn: Option<u64> = try std.num.parse_u64(id_str)
+                if pn is .Some(n) {
+                    .U64 { v: n }
+                } else {
+                    .Str { v: move id_str }
+                }
+            } else {
+                .Str { v: tie_val.encode() }
+            }
+        } else if tie_val.as_str() is .Some(s) {
+            .Str { v: move s }
+        } else {
+            .Str { v: tie_val.encode() }
+        }
+
+        keyed.push(GdKeyedRow { sort_key, tie_key, idx: i })
+    }
+
+    keyed.sort_by { (a: GdKeyedRow, b: GdKeyedRow) -> Ordering => gd_cmp_keyed(a, b, desc) }
+
+    if !paginate {
+        let out: Vec<std.json.Value> = Vec.with_capacity(keyed.len())
+        for k in keyed {
+            out.push(rows[k.idx].clone())
+        }
+        return gd_list_from_vec(move out)
+    }
+
+    let total = keyed.len()
+    let cap: i64 = if kind == "Title" { 500i64 } else { 1000i64 }
+    let default_ps: i64 = if kind == "Title" { 50i64 } else { 100i64 }
+    let raw_ps = gd_i64_or(gd_obj_get(args, "pageSize"), default_ps)
+    let ps_i64 = std.num.clamp(raw_ps, 1i64, cap)
+    let size = ps_i64.to_u64()
+    let raw_page = gd_i64_or(gd_obj_get(args, "page"), 1i64)
+    let page = (if raw_page < 1i64 { 1i64 } else { raw_page }).to_u64()
+    let start = (page - 1u64) * size
+    let items: Vec<std.json.Value> = []
+    if start < total {
+        let end = std.num.min(start + size, total)
+        for i in start..end {
+            items.push(rows[keyed[i].idx].clone())
+        }
+    }
+    gd_obj_from_pairs([
+        ("total", gd_u64(total))
+        ("items", gd_list_from_vec(move items))
+    ])
+}

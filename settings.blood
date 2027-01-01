@@ -38,6 +38,8 @@ priv struct LibraryPath { priv path: str }
 
 @derive(std.Json)
 priv struct Overrides {
+    priv locale: Option<TitleSettings> = .None
+    priv media: Option<bool> = .None
     priv name: Option<str> = .None
     priv host: Option<str> = .None
     priv motd: Option<str> = .None
@@ -53,15 +55,28 @@ priv struct Overrides {
     priv management: Option<LibraryManagementSettings> = .None
 }
 
+priv fn initial_metadata() -> TitleDb { titledb_empty("US", "en") }
+
 priv struct Administration {
     priv cfg: Config
     priv edits: Overrides
+    priv native: NativeLinks = NativeLinks {}
+    priv db: TitleDb = initial_metadata()
+    priv fetch_media: bool = false
+    priv artwork: Vec<MediaMissTarget> = []
+    priv importing: bool = false
+    priv progress: Vec<str> = []
     priv tasks: TaskLog
     priv tasks_changed: bool = false
     priv subscribers: Vec<(http.ConnId, str)> = []
 }
 
 priv fn apply_settings(mut cfg: Config, edits: Overrides) {
+    if edits.locale is .Some(loc) {
+        cfg.titledb_region = loc.area.clone()
+        cfg.titledb_language = loc.language.clone()
+    }
+    if edits.media is .Some(enabled) { cfg.local_media_enabled = enabled }
     if edits.name is .Some(v) { cfg.shop_name = v.clone() }
     if edits.host is .Some(v) { cfg.shop_host = v.clone() }
     if edits.motd is .Some(v) { cfg.motd = v.clone() }
@@ -89,7 +104,14 @@ priv fn administration(move cfg: Config) -> Administration needs { std.sys.Fs, s
     if read_env_bool("OWNFOIL_DISCOVERY")? is .Some(v) { cfg.discovery_enabled = v }
     if read_env_bool_pair("OWNFOIL_PUBLIC", "AEROFOIL_PUBLIC")? is .Some(v) { cfg.public_shop = v }
     let tasks = load_tasks(cfg.data_dir)?
-    Administration { cfg, edits, tasks }
+    cfg.auto_refresh = read_env_bool("OWNFOIL_AUTO_REFRESH")? ?? false
+    let db = load_titledb(cfg)?
+    link_artifacts(mut db)
+    let fetch_media = read_env_bool("OWNFOIL_FETCH_MEDIA")? ?? false
+    let native = if std.sys.Fs.exists(cfg.db_path)? {
+        read_native_links(cfg.db_path) ?? NativeLinks {}
+    } else { NativeLinks {} }
+    Administration { cfg, edits, tasks, db, fetch_media, native }
 }
 
 priv fn watcher_json(cfg: Config) -> str {
@@ -108,7 +130,7 @@ priv fn settings_json(cfg: Config) -> str needs { std.sys.Fs } {
     let library = "{\"paths\":$paths,\"watcher\":$watcher,\"management\":${cfg.management_json}}"
     let keys = inspect_keys_file(cfg.keys_path)
     let titles = "{\"valid_keys\":${std.json.encode(keys.valid_keys)},\"missing_keys\":${std.json.encode(keys.missing_keys)},\"corrupt_keys\":${std.json.encode(keys.corrupt_keys)},\"region\":${std.json.encode(cfg.titledb_region)},\"language\":${std.json.encode(cfg.titledb_language)}}"
-    "{\"library\":$library,\"shop\":$shop,\"titles\":$titles,\"server\":{\"uid\":$uid},\"services\":{\"discovery\":{\"enabled\":${cfg.discovery_enabled}}}}"
+    "{\"library\":$library,\"shop\":$shop,\"titles\":$titles,\"local_media\":{\"enabled\":${cfg.local_media_enabled}},\"server\":{\"uid\":$uid},\"services\":{\"discovery\":{\"enabled\":${cfg.discovery_enabled}}}}"
 }
 
 priv fn settings_error(path: str, message: str) -> http.Response {
@@ -137,6 +159,19 @@ priv fn patch_shop(mut edits: Overrides, patch: ShopPatch) {
 priv fn save_settings(mut admin: Administration, req: http.Request) -> http.Response needs { std.sys.Fs } {
     let edits = admin.edits.clone()
     match req.route_id {
+        70 => {
+            let loc = req.json<TitleSettings>() ?? return settings_error("titles", "Expected region and language")
+            if !titledb_valid_region_or_language(loc.area) || !titledb_valid_region_or_language(loc.language) {
+                return settings_error("titles", "Invalid region or language")
+            }
+            if admin.importing { return http.Response.empty(409) }
+            edits.locale = .Some(move loc)
+        }
+        71 => {
+            let patch = req.json<ClientPatch>() ?? return settings_error("local_media", "Expected enabled")
+            if patch.enabled.is_none() { return settings_error("local_media", "Expected enabled") }
+            edits.media = patch.enabled
+        }
         42 => {
             let patch = req.json<ShopPatch>() ?? return settings_error("shop", "Invalid shop settings")
             patch_shop(mut edits, patch)
@@ -188,6 +223,12 @@ priv fn admin_request(mut admin: Administration, a: Accounts, req: http.Request)
     let mime = req.header("content-type") ?? ""
     if mime.split(";")[0].trim() != "application/json" { return http.Response.empty(415) }
     if req.body_bytes().len() > 65536 { return http.Response.empty(413) }
+    if req.route_id == 55 && admin.importing {
+        let id = parse_strict_u64(req.param(0) ?? "") ?? return http.Response.empty(400)
+        for t in admin.tasks.tasks {
+            if t.id == id && t.status == "running" && t.name == "titledb_refresh" { return http.Response.empty(409) }
+        }
+    }
     if req.route_id == 54 || req.route_id == 55 { return task_request(mut admin, req) }
     save_settings(mut admin, req)
 }

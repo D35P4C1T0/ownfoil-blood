@@ -20,10 +20,355 @@ test "malformed job history fails before rewriting any row" {
             TaskLog { next_id: 1, tasks: [ScanJob { id: 1 }] }
             TaskLog { next_id: 2, tasks: [ScanJob { id: 1, status: "unknown" }] }
             TaskLog { next_id: 2, tasks: [ScanJob { id: 1, status: "running" }, ScanJob { id: 1 }] }
+            TaskLog { next_id: 2, tasks: [ScanJob { id: 1, name: "bogus_kind" }] }
+            TaskLog { next_id: 2, tasks: [ScanJob { id: 1, completion_pct: 101 }] }
         ] {
             save_tasks("/jobs", bad)?
             assert (try load_tasks("/jobs")).is_err()
             assert read_state("/jobs/blood-tasks.json")? == std.json.encode(bad)
         }
     }
+}
+
+test "queue_refresh persists titledb_refresh alongside scans, dedupes active jobs, and promotes scheduled refresh" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/jobs")?
+        let cfg = Config { data_dir: "/jobs", roots: ["/lib"] }
+        let log = TaskLog { next_id: 2, tasks: [ScanJob { id: 1, name: "scan_library", status: "queued" }] }
+        let after_first = queue_refresh(cfg, log)?
+        assert after_first.next_id == 3
+        assert after_first.tasks.len() == 2
+        assert after_first.tasks[1].id == 2
+        assert after_first.tasks[1].name == "titledb_refresh"
+        assert after_first.tasks[1].status == "queued"
+        assert after_first.tasks[1].run_after.is_none()
+
+        // Persisted durably across reload.
+        let reloaded = load_tasks("/jobs")?
+        assert reloaded.tasks.len() == 2
+        assert reloaded.tasks[1].name == "titledb_refresh"
+
+        // Deduplicates against an already queued immediate refresh.
+        let deduped = queue_refresh(cfg, reloaded)?
+        assert deduped.tasks.len() == 2
+        assert deduped.next_id == 3
+
+        // Deduplicates against a running refresh.
+        let running = deduped.clone()
+        running.tasks[1].status = "running"
+        running.tasks[1].worker_id = .Some(1)
+        let still_running = queue_refresh(cfg, running)?
+        assert still_running.tasks.len() == 2
+        assert still_running.tasks[1].status == "running"
+
+        // Promotes a future-scheduled refresh to immediate execution.
+        let scheduled = TaskLog {
+            next_id: 5
+            tasks: [ScanJob {
+                id: 4
+                name: "titledb_refresh"
+                status: "queued"
+                run_after: .Some(99_999)
+                trigger: "scheduled"
+            }]
+        }
+        save_tasks("/jobs", scheduled)?
+        let promoted = queue_refresh(cfg, scheduled)?
+        assert promoted.tasks.len() == 1
+        assert promoted.tasks[0].id == 4
+        assert promoted.tasks[0].run_after.is_none()
+        assert promoted.tasks[0].trigger == "manual"
+        let persisted = load_tasks("/jobs")?
+        assert persisted.tasks[0].run_after.is_none()
+    }
+}
+
+test "running titledb_refresh is marked interrupted on restart and updates refresh history" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/jobs")?
+        let log = TaskLog {
+            next_id: 2
+            tasks: [ScanJob {
+                id: 1
+                name: "titledb_refresh"
+                status: "running"
+                started_at: .Some(5000)
+                worker_id: .Some(1)
+            }]
+        }
+        save_tasks("/jobs", log)?
+        let restored = load_tasks("/jobs")?
+        assert restored.tasks[0].status == "interrupted"
+        assert restored.tasks[0].worker_id.is_none()
+        assert restored.last_refresh_at == .Some(5000)
+        assert !restored.last_refresh_ok
+        assert restored.last_refresh_failed_at == .Some(5000)
+    }
+}
+
+test "claim_job leaves titledb_refresh untouched while claim_next_job executes both kinds" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/jobs")?
+        let cfg = Config { data_dir: "/jobs", roots: ["/lib"] }
+        let log = TaskLog {
+            next_id: 4
+            tasks: [
+                ScanJob { id: 1, name: "titledb_refresh", status: "queued", run_after: .Some(2000) }
+                ScanJob { id: 2, name: "titledb_refresh", status: "queued" }
+                ScanJob { id: 3, name: "scan_library", status: "queued" }
+            ]
+        }
+        let admin = Administration { cfg, edits: Overrides {}, tasks: move log }
+        // Legacy claim_job only claims immediate scan_library jobs.
+        assert claim_job(mut admin) == .Some(3)
+        assert admin.tasks.tasks[2].status == "running"
+        assert admin.tasks.tasks[2].worker_id == .Some(1)
+        assert admin.tasks.tasks[1].status == "queued"
+
+        // claim_next_job skips future run_after (id=1) at now=1000 and claims immediate titledb_refresh (id=2).
+        assert has_runnable_job(admin.tasks, 1000)
+        let .Some(claimed) = claim_next_job(mut admin, 1000) else { assert false }
+        assert claimed.id == 2
+        assert claimed.name == "titledb_refresh"
+        assert claimed.started_at == .Some(1000)
+        assert !is_job_cancelled(admin.tasks, 2)
+
+        // Monotonic progress updates.
+        update_job_progress(mut admin, 2, 40)
+        assert admin.tasks.tasks[1].completion_pct == 40
+        update_job_progress(mut admin, 2, 20)
+        assert admin.tasks.tasks[1].completion_pct == 40
+        update_job_progress(mut admin, 2, 150)
+        assert admin.tasks.tasks[1].completion_pct == 100
+
+        // Complete titledb_refresh and check recorded refresh outcome.
+        provide { std.sys.Stdio.Null } {
+            complete_job(mut admin, 2, true, .None, 1050)
+        }
+        assert admin.tasks.tasks[1].status == "completed"
+        assert admin.tasks.tasks[1].completed_at == .Some(1050)
+        assert admin.tasks.tasks[1].worker_id.is_none()
+        assert admin.tasks.last_refresh_at == .Some(1050)
+        assert admin.tasks.last_refresh_ok
+
+        // Scheduled id=1 is not runnable at 1999, becomes runnable at 2000.
+        assert !has_runnable_job(admin.tasks, 1999)
+        assert has_runnable_job(admin.tasks, 2000)
+        let .Some(claimed_sched) = claim_next_job(mut admin, 2000) else { assert false }
+        assert claimed_sched.id == 1
+        provide { std.sys.Stdio.Null } {
+            complete_job(mut admin, 1, false, .Some("network offline"), 2010)
+        }
+        assert admin.tasks.tasks[0].status == "failed"
+        assert admin.tasks.tasks[0].error_message == .Some("network offline")
+        assert admin.tasks.last_refresh_failed_at == .Some(2010)
+        assert !admin.tasks.last_refresh_ok
+
+        let (after_dismiss, removed) = dismiss_failed_tasks(admin.cfg, admin.tasks, .Some(1))?
+        assert removed == 1
+        assert after_dismiss.tasks.len() == 2
+        let (after_empty, removed2) = dismiss_failed_tasks(admin.cfg, after_dismiss, .None)?
+        assert removed2 == 0
+        assert after_empty.tasks.len() == 2
+    }
+}
+
+test "legacy SQLite task history migration preserves ownfoil.db bytes and is idempotent" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/legacy")?
+        let db_path = "/legacy/ownfoil.db"
+        {
+            let db = bsqlite.Database.open_rw(db_path)?
+            defer db.close()
+            let _ = db.exec(
+                "CREATE TABLE tasks (id INTEGER PRIMARY KEY, parent_id INTEGER, task_name TEXT, status TEXT, completion_pct INTEGER, input_json TEXT, output_json TEXT, exit_code INTEGER, error_message TEXT, run_after TEXT, created_at TEXT, started_at TEXT, completed_at TEXT, worker_id INTEGER, cancel_requested INTEGER)"
+            )?
+            let _ = db.exec(
+                "INSERT INTO tasks VALUES (1, NULL, 'update_titledb', 'completed', 100, '{}', '{}', 0, NULL, NULL, '2026-09-15T08:00:00Z', '2026-09-15T08:00:01Z', '2026-09-15T08:05:00Z', 1, 0)"
+            )?
+            let _ = db.exec(
+                "INSERT INTO tasks VALUES (2, NULL, 'scan_libraries', 'pending', 0, '{}', NULL, NULL, NULL, NULL, '2026-09-15 09:00:00', NULL, NULL, NULL, 0)"
+            )?
+            let _ = db.exec(
+                "INSERT INTO tasks VALUES (3, NULL, 'verify_file', 'pending', 0, '{}', NULL, NULL, NULL, '2026-09-16 10:00:00', '2026-09-15 10:00:00', NULL, NULL, NULL, 0)"
+            )?
+            let _ = db.exec(
+                "INSERT INTO tasks VALUES (4, NULL, 'scan_library', 'running', 50, '{}', NULL, NULL, NULL, NULL, '2026-09-15T11:00:00Z', '2026-09-15T11:00:05Z', NULL, 2, 0)"
+            )?
+            let _ = db.exec(
+                "INSERT INTO tasks VALUES (5, NULL, 'update_titledb', 'failed', 20, '{}', NULL, 1, 'upstream 503', NULL, '2026-09-15T12:00:00Z', '2026-09-15T12:00:01Z', '2026-09-15T12:00:10Z', 1, 0)"
+            )?
+            let _ = db.exec(
+                "INSERT INTO tasks VALUES (6, NULL, 'scan_library', 'pending', 0, '{}', NULL, NULL, NULL, NULL, '2026-09-15T13:00:00Z', NULL, NULL, NULL, 1)"
+            )?
+        }
+
+        let original_bytes = std.sys.Fs.read(db_path)?
+        let migrated = load_tasks("/legacy")?
+        // SQLite file must remain byte-identical.
+        assert std.sys.Fs.read(db_path)? == original_bytes
+        assert migrated.legacy_migrated
+        assert migrated.next_id == 7
+        assert migrated.tasks.len() == 6
+
+        assert migrated.tasks[0].id == 1
+        assert migrated.tasks[0].name == "titledb_refresh"
+        assert migrated.tasks[0].status == "completed"
+        assert migrated.tasks[0].completion_pct == 100
+        assert migrated.tasks[0].completed_at == parse_timestamp_epoch("2026-09-15T08:05:00Z")
+
+        assert migrated.tasks[1].id == 2
+        assert migrated.tasks[1].name == "scan_library"
+        assert migrated.tasks[1].status == "queued"
+
+        assert migrated.tasks[2].id == 3
+        assert migrated.tasks[2].name == "verify_file"
+        assert migrated.tasks[2].status == "interrupted"
+        assert migrated.tasks[2].run_after == parse_timestamp_epoch("2026-09-16T10:00:00Z")
+
+        assert migrated.tasks[3].id == 4
+        assert migrated.tasks[3].name == "scan_library"
+        assert migrated.tasks[3].status == "interrupted"
+        assert migrated.tasks[3].worker_id.is_none()
+
+        assert migrated.tasks[4].id == 5
+        assert migrated.tasks[4].name == "titledb_refresh"
+        assert migrated.tasks[4].status == "failed"
+        assert migrated.tasks[4].error_message == .Some("upstream 503")
+        assert migrated.last_refresh_failed_at == parse_timestamp_epoch("2026-09-15T12:00:10Z")
+        assert !migrated.last_refresh_ok
+
+        assert migrated.tasks[5].id == 6
+        assert migrated.tasks[5].status == "cancelled"
+
+        // Second load is idempotent and preserves migrated records without duplicating.
+        let reloaded = load_tasks("/legacy")?
+        assert reloaded == migrated
+        assert std.sys.Fs.read(db_path)? == original_bytes
+    }
+}
+
+test "legacy SQLite without tasks table loads empty log without writing blood-tasks.json" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/notasks")?
+        {
+            let db = bsqlite.Database.open_rw("/notasks/ownfoil.db")?
+            defer db.close()
+            let _ = db.exec("CREATE TABLE users (id INTEGER PRIMARY KEY, user TEXT)")?
+        }
+
+        let log = load_tasks("/notasks")?
+        assert log.tasks.is_empty()
+        assert log.next_id == 1
+        assert !std.sys.Fs.exists("/notasks/blood-tasks.json")?
+    }
+}
+
+test "legacy SQLite with more than 100 tasks retains newest 100 and keeps refresh timestamp" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/many")?
+        {
+            let db = bsqlite.Database.open_rw("/many/ownfoil.db")?
+            defer db.close()
+            let _ = db.exec("CREATE TABLE tasks (id INTEGER PRIMARY KEY, task_name TEXT, status TEXT, completed_at TEXT)")?
+            let _ = db.exec("INSERT INTO tasks VALUES (1, 'update_titledb', 'completed', '1700000000')")?
+            for i in 2u64..=111u64 {
+                let _ = db.exec("INSERT INTO tasks VALUES ($i, 'scan_library', 'completed', '1700000100')")?
+            }
+        }
+
+        let log = load_tasks("/many")?
+        assert log.tasks.len() == 100
+        assert log.tasks[0].id == 12
+        assert log.tasks[99].id == 111
+        assert log.next_id == 112
+        assert log.last_refresh_at == .Some(1700000000)
+        assert log.last_refresh_ok
+    }
+}
+
+test "task_snapshot encodes tasks and workers compatible with parse_realtime_snapshot" {
+    let log = TaskLog {
+        next_id: 3
+        tasks: [
+            ScanJob { id: 1, name: "scan_library", status: "completed", completion_pct: 100 }
+            ScanJob { id: 2, name: "titledb_refresh", status: "running", completion_pct: 55, worker_id: .Some(1) }
+        ]
+    }
+    let raw = task_snapshot(log)
+    let snap = parse_realtime_snapshot(raw)
+    assert snap.tasks.len() == 2
+    assert snap.workers.len() == 1
+    assert snap.tasks[1].id_key == "2"
+    assert snap.tasks[1].json.contains("\"displayName\":\"Refresh TitleDB\"")
+    assert snap.tasks[1].json.contains("\"completionPct\":55")
+    assert snap.workers[0].id_key == "1"
+    assert snap.workers[0].json.contains("\"taskId\":2")
+}
+
+test "queue_refresh evicts oldest terminal task at cap 100 and refuses when all 100 are active" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/cap")?
+        let cfg = Config { data_dir: "/cap", roots: ["/lib"] }
+        let terminal_full: Vec<ScanJob> = []
+        for i in 1u64..=100u64 {
+            terminal_full.push(ScanJob { id: i, name: "scan_library", status: "completed", completion_pct: 100 })
+        }
+        let log1 = TaskLog { next_id: 101, tasks: move terminal_full }
+        let after = queue_refresh_at(cfg, log1, 12345, "scheduled")?
+        assert after.tasks.len() == 100
+        assert after.tasks[0].id == 2
+        assert after.tasks[99].id == 101
+        assert after.tasks[99].name == "titledb_refresh"
+        assert after.tasks[99].created_at == .Some(12345)
+        assert after.tasks[99].trigger == "scheduled"
+
+        let active_full: Vec<ScanJob> = []
+        for i in 1u64..=100u64 {
+            active_full.push(ScanJob { id: i, name: "scan_library", status: "queued" })
+        }
+        let log2 = TaskLog { next_id: 101, tasks: move active_full }
+        assert (try queue_refresh(cfg, log2)).is_err()
+    }
+}
+
+test "minimal legacy schema merges into existing milestone-3 blood-tasks.json and corrupt db fails closed" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/merge")?
+        // Write a Milestone 3 format blood-tasks.json (only id/name/status, no legacy_migrated).
+        std.sys.write_text(
+            "/merge/blood-tasks.json",
+            "{\"next_id\":3,\"tasks\":[{\"id\":1,\"name\":\"scan_library\",\"status\":\"completed\"},{\"id\":2,\"name\":\"scan_library\",\"status\":\"queued\"}]}"
+        )?
+        {
+            let db = bsqlite.Database.open_rw("/merge/ownfoil.db")?
+            defer db.close()
+            let _ = db.exec("CREATE TABLE tasks (id INTEGER PRIMARY KEY, task_name TEXT, status TEXT)")?
+            let _ = db.exec("INSERT INTO tasks VALUES (10, 'update_titledb', 'completed')")?
+        }
+        let merged = load_tasks("/merge")?
+        assert merged.legacy_migrated
+        assert merged.tasks.len() == 3
+        assert merged.tasks[0].id == 1
+        assert merged.tasks[1].id == 2
+        assert merged.tasks[2].id == 3
+        assert merged.tasks[2].name == "titledb_refresh"
+        assert merged.tasks[2].status == "completed"
+        assert merged.tasks[2].completion_pct == 100
+        assert merged.tasks[2].legacy_id == .Some(10)
+        assert merged.next_id == 4
+
+        // Corrupt SQLite database fails closed when legacy_migrated is false.
+        std.sys.Fs.make_dir_all("/corrupt")?
+        std.sys.write_text("/corrupt/ownfoil.db", "not a sqlite database")?
+        assert (try load_tasks("/corrupt")).is_err()
+    }
+}
+
+test "legacy task inputs only expose the scan library path" {
+    let source = r#"{"library_path":"library","password":"private"}"#
+    assert legacy_library_input("scan_library", source) == .Some(r#"{"library_path":"library"}"#)
+    assert legacy_library_input("scan_libraries", "{}") == .Some("{}")
+    assert legacy_library_input("scan_library", "[]").is_none()
+    assert legacy_library_input("download_media", source).is_none()
 }
