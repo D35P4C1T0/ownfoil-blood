@@ -1,0 +1,343 @@
+/// Tests for `delivery_containment.blood`: Linux `std.os.DirFd` handle-relative containment,
+/// intermediate symlink replacement race resistance, in-root relative/absolute/chained symlinks,
+/// dangling escape rejection without existence oracle, symlink cycles, non-regular targets,
+/// `MemFs` fallback parity, zero FD leaks, and `http.Exchange` streaming integration.
+namespace ownfoil
+
+priv layer ConfinedStreamExchange(
+    games: Vec<Game>,
+    transfers: std.sync.Mutex<Vec<Transfer>>,
+): http.Exchange needs { std.sys.Fs, std.os.Libc } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/api/get_game/{id}", 1)?
+        b.add(.Get, "/api/download/*path", 2)?
+        b.add(.Get, "/download/*path", 3)?
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        begin_transfer(transfers, meta.request_id, open_download_confined(games, req))
+    }
+
+    fn pull(_meta: http.RequestMeta, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
+        transfers.with { mut active => pull_transfer(mut active, flight.raw(), mut out) }
+    }
+
+    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
+        transfers.with { mut active => end_transfer(mut active, meta.request_id) }
+    }
+}
+
+test "delivery: MemFs fallback preserves all containment, error, and range invariants" {
+    provide { std.os.Libc, std.sys.MemFs() } {
+        std.sys.Fs.make_dir_all("/games/real")?
+        std.sys.Fs.make_dir_all("/outside")?
+        dl_write("/games/real/ok.nsp", "MEMFS-INSIDE")?
+        dl_write("/outside/private.txt", "SECRET")?
+        dl_write("/file_root", "NOT-A-DIR")?
+        std.sys.Fs.symlink("/outside/private.txt", "/games/escape.nsp")?
+        std.sys.Fs.symlink("/outside", "/games/out_dir")?
+        std.sys.Fs.symlink("/games/real/ok.nsp", "/games/alias.nsp")?
+        std.sys.Fs.symlink("/games", "/games/self_root")?
+        std.sys.Fs.symlink("/outside/missing.txt", "/games/dangling_out.nsp")?
+        std.sys.Fs.symlink("/games/missing.nsp", "/games/dangling_in.nsp")?
+        std.sys.Fs.symlink("/games/loop_b", "/games/loop_a")?
+        std.sys.Fs.symlink("/games/loop_a", "/games/loop_b")?
+
+        let games: Vec<Game> = [
+            dl_game(1u64, "/games", "real/ok.nsp", "ok.nsp", 12u64),
+            dl_game(2u64, "/games", "escape.nsp", "escape.nsp", 6u64),
+            dl_game(3u64, "/games", "out_dir/private.txt", "private.txt", 6u64),
+            dl_game(4u64, "/games", "alias.nsp", "alias.nsp", 12u64),
+            dl_game(5u64, "/games", "self_root", "self_root", 0u64),
+            dl_game(6u64, "/games", "dangling_out.nsp", "dangling_out.nsp", 0u64),
+            dl_game(7u64, "/games", "dangling_in.nsp", "dangling_in.nsp", 0u64),
+            dl_game(8u64, "/games", "loop_a", "loop_a", 0u64),
+            dl_game(9u64, "/missing_root", "ok.nsp", "ok.nsp", 12u64),
+            dl_game(10u64, "/file_root", "ok.nsp", "ok.nsp", 12u64),
+            dl_game(11u64, "", "ok.nsp", "ok.nsp", 12u64),
+        ]
+
+        let ok = download_confined(games, dl_get("/api/get_game/1"))
+        assert ok.status == 200u16
+        assert dl_body_str(ok) == "MEMFS-INSIDE"
+
+        let rng = download_confined(games, dl_get("/download/real/ok.nsp", "Range: bytes=6-11\r\n"))
+        assert rng.status == 206u16
+        assert rng.header("Content-Range") == .Some("bytes 6-11/12")
+        assert dl_body_str(rng) == "INSIDE"
+
+        let alias = download_confined(games, dl_get("/api/get_game/4"))
+        assert alias.status == 200u16
+        assert dl_body_str(alias) == "MEMFS-INSIDE"
+
+        assert_json_error(download_confined(games, dl_get("/api/get_game/2")), 400u16, "invalid path")
+        assert_json_error(download_confined(games, dl_get("/api/get_game/3")), 400u16, "invalid path")
+        assert_json_error(download_confined(games, dl_get("/api/get_game/6")), 400u16, "invalid path")
+        assert_json_error(download_confined(games, dl_get("/api/get_game/11")), 400u16, "invalid path")
+        assert_json_error(download_confined(games, dl_get("/api/get_game/5")), 404u16, "not found")
+        assert_json_error(download_confined(games, dl_get("/api/get_game/7")), 404u16, "not found")
+        assert_json_error(download_confined(games, dl_get("/api/get_game/8")), 404u16, "not found")
+        assert_json_error(download_confined(games, dl_get("/api/get_game/10")), 404u16, "not found")
+        assert_json_error(download_confined(games, dl_get("/api/get_game/9")), 500u16, "internal server error")
+    }
+}
+
+test "delivery: Linux DirFd containment handles nested dirs, in-root symlinks, escapes, cycles, and no FD leaks" {
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let td = std.r#test.TempDir.new_in("/tmp", "ownfoil-dirfd-")?
+        defer { std.r#test.TempDir.close(move td) ?? () }
+        let base: str = td.path()
+        let root: str = "${base}/games"
+        let root_sibling: str = "${base}/games_evil"
+        let outside: str = "${base}/outside"
+        std.sys.Fs.make_dir_all("${root}/sub/deep")?
+        std.sys.Fs.make_dir_all("${root}/real")?
+        std.sys.Fs.make_dir_all(root_sibling)?
+        std.sys.Fs.make_dir_all(outside)?
+
+        dl_write("${root}/real/ok.nsp", "REAL-OK-DATA")?
+        dl_write("${root}/sub/deep/nested.nsp", "NESTED-DATA")?
+        dl_write("${root_sibling}/sneaky.nsp", "SIBLING-SECRET")?
+        dl_write("${outside}/secret.txt", "OUTSIDE-SECRET")?
+        dl_write("${base}/file_root", "NOT-A-DIR")?
+
+        // In-root symlinks: absolute, relative, directory alias, chained, and root-via-self.
+        std.sys.Fs.symlink("${root}/real/ok.nsp", "${root}/abs_ok.nsp")?
+        std.sys.Fs.symlink("../real/ok.nsp", "${root}/sub/rel_ok.nsp")?
+        std.sys.Fs.symlink("real", "${root}/dir_alias")?
+        std.sys.Fs.symlink("${root}/real", "${root}/abs_dir_alias")?
+        std.sys.Fs.symlink("abs_ok.nsp", "${root}/chain_ok.nsp")?
+        std.sys.Fs.symlink(root, "${root}/self_root")?
+
+        // Escaping symlinks: leaf, intermediate dir, prefix-sibling, relative dotdot, abs dotdot, dangling.
+        std.sys.Fs.symlink("${outside}/secret.txt", "${root}/esc_leaf.nsp")?
+        std.sys.Fs.symlink(outside, "${root}/esc_dir")?
+        std.sys.Fs.symlink("${root_sibling}/sneaky.nsp", "${root}/esc_sibling.nsp")?
+        std.sys.Fs.symlink("../../outside/secret.txt", "${root}/sub/esc_rel.nsp")?
+        std.sys.Fs.symlink("${root}/../outside/secret.txt", "${root}/esc_abs_dotdot.nsp")?
+        std.sys.Fs.symlink("${outside}/missing.txt", "${root}/dangling_out.nsp")?
+        std.sys.Fs.symlink("../../outside/missing.txt", "${root}/sub/dangling_rel_out.nsp")?
+        std.sys.Fs.symlink("${outside}/missing_dir", "${root}/dangling_out_dir")?
+
+        // In-root non-file / dangling / cycle targets -> 404.
+        std.sys.Fs.symlink("${root}/missing.nsp", "${root}/dangling_in.nsp")?
+        std.sys.Fs.symlink("../missing.nsp", "${root}/sub/dangling_rel_in.nsp")?
+        std.sys.Fs.symlink("${root}/real/ok.nsp/", "${root}/trailing_slash_file.nsp")?
+        std.sys.Fs.symlink("real", "${root}/leaf_dir_link")?
+        std.sys.Fs.symlink("loop_b", "${root}/loop_a")?
+        std.sys.Fs.symlink("loop_a", "${root}/loop_b")?
+
+        let games: Vec<Game> = [
+            dl_game(1u64, root, "sub/deep/nested.nsp", "nested.nsp", 11u64),
+            dl_game(2u64, root, "abs_ok.nsp", "abs_ok.nsp", 12u64),
+            dl_game(3u64, root, "sub/rel_ok.nsp", "rel_ok.nsp", 12u64),
+            dl_game(4u64, root, "dir_alias/ok.nsp", "ok.nsp", 12u64),
+            dl_game(5u64, root, "abs_dir_alias/ok.nsp", "ok.nsp", 12u64),
+            dl_game(6u64, root, "chain_ok.nsp", "chain_ok.nsp", 12u64),
+            dl_game(7u64, root, "self_root/real/ok.nsp", "ok.nsp", 12u64),
+            dl_game(8u64, root, "esc_leaf.nsp", "esc_leaf.nsp", 14u64),
+            dl_game(9u64, root, "esc_dir/secret.txt", "secret.txt", 14u64),
+            dl_game(10u64, root, "esc_sibling.nsp", "esc_sibling.nsp", 14u64),
+            dl_game(11u64, root, "sub/esc_rel.nsp", "esc_rel.nsp", 14u64),
+            dl_game(12u64, root, "esc_abs_dotdot.nsp", "esc_abs_dotdot.nsp", 14u64),
+            dl_game(13u64, root, "dangling_out.nsp", "dangling_out.nsp", 0u64),
+            dl_game(14u64, root, "sub/dangling_rel_out.nsp", "dangling_rel_out.nsp", 0u64),
+            dl_game(15u64, root, "dangling_out_dir/a.nsp", "a.nsp", 0u64),
+            dl_game(16u64, root, "self_root", "self_root", 0u64),
+            dl_game(17u64, root, "real", "real", 0u64),
+            dl_game(18u64, root, "dangling_in.nsp", "dangling_in.nsp", 0u64),
+            dl_game(19u64, root, "sub/dangling_rel_in.nsp", "dangling_rel_in.nsp", 0u64),
+            dl_game(20u64, root, "trailing_slash_file.nsp", "trailing_slash_file.nsp", 0u64),
+            dl_game(21u64, root, "loop_a", "loop_a", 0u64),
+            dl_game(22u64, "${base}/missing_root", "ok.nsp", "ok.nsp", 12u64),
+            dl_game(23u64, "${base}/file_root", "ok.nsp", "ok.nsp", 12u64),
+            dl_game(24u64, "", "ok.nsp", "ok.nsp", 12u64),
+            dl_game(25u64, root, "real/ok.nsp/child.nsp", "child.nsp", 0u64),
+            dl_game(26u64, root, "leaf_dir_link", "leaf_dir_link", 0u64),
+        ]
+
+        let fd_before: Option<u64> = try {
+            .Some(std.sys.Fs.list("/proc/self/fd")?.len())
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+
+        // Valid nested and in-root symlinked files succeed.
+        assert dl_body_str(download_confined(games, dl_get("/api/get_game/1"))) == "NESTED-DATA"
+        assert dl_body_str(download_confined(games, dl_get("/api/get_game/2"))) == "REAL-OK-DATA"
+        assert dl_body_str(download_confined(games, dl_get("/api/get_game/3"))) == "REAL-OK-DATA"
+        assert dl_body_str(download_confined(games, dl_get("/api/get_game/4"))) == "REAL-OK-DATA"
+        assert dl_body_str(download_confined(games, dl_get("/api/get_game/5"))) == "REAL-OK-DATA"
+        assert dl_body_str(download_confined(games, dl_get("/api/get_game/6"))) == "REAL-OK-DATA"
+        assert dl_body_str(download_confined(games, dl_get("/api/get_game/7"))) == "REAL-OK-DATA"
+
+        // All escapes (existing, sibling-prefix, relative, abs dotdot, dangling) -> 400 JSON.
+        for esc_id in 8u64..=15u64 {
+            assert_json_error(download_confined(games, dl_get("/api/get_game/${esc_id}")), 400u16, "invalid path")
+            assert_head_json_error(download_confined(games, dl_head("/api/get_game/${esc_id}")), 400u16, "invalid path")
+        }
+        assert_json_error(download_confined(games, dl_get("/api/get_game/24")), 400u16, "invalid path")
+
+        // Directory targets, dangling in-root symlinks, trailing-slash file symlink, cycles,
+        // file-as-root, non-directory intermediate, and leaf symlink-to-dir -> 404 JSON.
+        for nf_id in 16u64..=21u64 {
+            assert_json_error(download_confined(games, dl_get("/api/get_game/${nf_id}")), 404u16, "not found")
+        }
+        assert_json_error(download_confined(games, dl_get("/api/get_game/23")), 404u16, "not found")
+        assert_json_error(download_confined(games, dl_get("/api/get_game/25")), 404u16, "not found")
+        assert_json_error(download_confined(games, dl_get("/api/get_game/26")), 404u16, "not found")
+
+        // Missing root -> 500 JSON.
+        assert_json_error(download_confined(games, dl_get("/api/get_game/22")), 500u16, "internal server error")
+
+        // Repeat traversal cycles to verify no leaked DirFd or file descriptors.
+        for _ in 0u64..32u64 {
+            assert dl_body_str(download_confined(games, dl_get("/api/get_game/1"))) == "NESTED-DATA"
+            assert_json_error(download_confined(games, dl_get("/api/get_game/9")), 400u16, "invalid path")
+        }
+        if fd_before is .Some(before) {
+            let after: u64 = std.sys.Fs.list("/proc/self/fd")?.len()
+            assert after <= before
+        }
+    }
+}
+
+test "delivery: concurrent intermediate directory symlink replacement never leaks outside-root file" {
+    provide { std.os.Libc, std.sys.SystemFs, std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.new_in("/tmp", "ownfoil-race-")?
+        defer { std.r#test.TempDir.close(move td) ?? () }
+        let base: str = td.path()
+        let root: str = "${base}/games"
+        let outside: str = "${base}/outside"
+        std.sys.Fs.make_dir_all("${root}/sub/inner")?
+        std.sys.Fs.make_dir_all("${root}/alt_dir/inner")?
+        std.sys.Fs.make_dir_all("${outside}/inner")?
+        dl_write("${root}/sub/inner/game.nsp", "INSIDE-SAFE-PAYLOAD")?
+        dl_write("${root}/alt_dir/inner/game.nsp", "INSIDE-SAFE-PAYLOAD")?
+        dl_write("${outside}/inner/game.nsp", "OUTSIDE-SECRET-LEAK")?
+        std.sys.Fs.symlink(outside, "${root}/evil_link")?
+
+        let games: Vec<Game> = [
+            dl_game(1u64, root, "sub/inner/game.nsp", "game.nsp", 19u64),
+        ]
+
+        let stop = std.sync.Mutex.new(false)
+        defer { let _ = stop.into_inner() }
+        let root_flip: str = root.clone()
+        let saw_ok: u64 = 0u64
+        let saw_rejected: u64 = 0u64
+
+        scope {
+            // Concurrently flip `root/sub` between the real in-root directory and `evil_link -> outside`.
+            let flipper = fork {
+                let is_evil: bool = false
+                for _ in 0u64..400u64 {
+                    if (stop.with { done => done }) { break }
+                    if !is_evil {
+                        if (try std.sys.Fs.rename("${root_flip}/sub", "${root_flip}/sub_real")) is .Ok {
+                            if (try std.sys.Fs.rename("${root_flip}/evil_link", "${root_flip}/sub")) is .Ok {
+                                is_evil = true
+                            } else {
+                                let _ = try std.sys.Fs.rename("${root_flip}/sub_real", "${root_flip}/sub")
+                            }
+                        }
+                    } else {
+                        if (try std.sys.Fs.rename("${root_flip}/sub", "${root_flip}/evil_link")) is .Ok {
+                            if (try std.sys.Fs.rename("${root_flip}/sub_real", "${root_flip}/sub")) is .Ok {
+                                is_evil = false
+                            } else {
+                                let _ = try std.sys.Fs.rename("${root_flip}/evil_link", "${root_flip}/sub")
+                            }
+                        }
+                    }
+                }
+                if is_evil {
+                    let _ = try std.sys.Fs.rename("${root_flip}/sub", "${root_flip}/evil_link")
+                    let _ = try std.sys.Fs.rename("${root_flip}/sub_real", "${root_flip}/sub")
+                }
+            }
+            defer std.tasks.Task.join_ok(move flipper)
+            defer stop.with { mut done => done = true }
+
+            for _ in 0u64..300u64 {
+                let res: http.Response = download_confined(games, dl_get("/api/get_game/1"))
+                if res.status == 200u16 {
+                    assert dl_body_str(res) == "INSIDE-SAFE-PAYLOAD"
+                    saw_ok += 1u64
+                } else {
+                    assert res.status == 400u16 || res.status == 404u16
+                    saw_rejected += 1u64
+                }
+            }
+        }
+
+        // Verify the final state still serves the in-root file and never leaked outside data.
+        let final_res: http.Response = download_confined(games, dl_get("/api/get_game/1"))
+        assert final_res.status == 200u16
+        assert dl_body_str(final_res) == "INSIDE-SAFE-PAYLOAD"
+        assert saw_ok + saw_rejected == 300u64
+    }
+}
+
+priv fn run_confined_exchange_checks(
+    games: Vec<Game>,
+    transfers: std.sync.Mutex<Vec<Transfer>>,
+    large: Vec<u8>,
+) needs { std.sys.Fs, std.os.Libc } fails { http.RouteConflict, std.Malformed } {
+    provide { ConfinedStreamExchange(games, transfers) } {
+        let server = http.TestServer.new()?
+
+        let full: http.TestRes = server.get("/api/get_game/1")
+        assert full.status == 200u16
+        assert full.closed
+        assert st_bytes_eq(full.body.view_of(), large.view_of())
+        assert st_active_count(transfers) == 0u64
+
+        let rng: http.TestRes = server.call(
+            http.TestReq.get("/download/nested/large.nsp").header("Range", "bytes=1000-140999"),
+        )
+        assert rng.status == 206u16
+        let want_cr: str = "bytes 1000-140999/${large.len()}"
+        assert rng.header("Content-Range") == .Some(want_cr)
+        assert st_bytes_eq(rng.body.view_of(), large.slice(1_000u64, 141_000u64).view_of())
+        assert st_active_count(transfers) == 0u64
+
+        let head_res: http.TestRes = server.call(http.TestReq.head("/api/get_game/1"))
+        assert head_res.status == 200u16
+        let want_cl: str = "${large.len()}"
+        assert head_res.header("Content-Length") == .Some(want_cl)
+        assert head_res.body.len() == 0u64
+
+        let esc: http.TestRes = server.get("/api/get_game/2")
+        assert esc.status == 400u16
+        assert esc.header("Content-Type") == .Some("application/json")
+        assert esc.body_text()? == "{\"error\":\"invalid path\"}"
+        assert st_active_count(transfers) == 0u64
+    }
+}
+
+test "delivery: confined downloads stream end-to-end through http.Exchange and streaming.blood" {
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let td = std.r#test.TempDir.new_in("/tmp", "ownfoil-exch-")?
+        defer { std.r#test.TempDir.close(move td) ?? () }
+        let base: str = td.path()
+        let root: str = "${base}/games"
+        let outside: str = "${base}/outside"
+        std.sys.Fs.make_dir_all("${root}/nested")?
+        std.sys.Fs.make_dir_all(outside)?
+
+        let large: Vec<u8> = st_pattern(196_608u64 + 77u64, 19u64) // > 64 KiB -> Outcome.Pull
+        std.sys.Fs.write("${root}/nested/large.nsp", large)?
+        dl_write("${outside}/secret.nsp", "OUTSIDE")?
+        std.sys.Fs.symlink(outside, "${root}/esc_dir")?
+
+        let games: Vec<Game> = [
+            dl_game(1u64, root, "nested/large.nsp", "large.nsp", large.len()),
+            dl_game(2u64, root, "esc_dir/secret.nsp", "secret.nsp", 7u64),
+        ]
+        let transfers = std.sync.Mutex.new(Vec.new_linear<Transfer>())
+        defer close_transfers(move transfers)
+
+        run_confined_exchange_checks(games, transfers, large)?
+    }
+}

@@ -2,7 +2,29 @@
 
 Milestone 6 track B report for Ownfoil in Blood at commit `6a0fd3f` (`6a0fd3f256c45f7860add910ea608764d8057dd2`).
 
-## Build, Host, and Harness
+## Follow-up after ef95b42
+
+The measurements below this section describe the milestone 6 baseline. The follow-up indexes logical app versions, reuses title and file indexes for nested selections and limits file and app projection for direct title lookups and single-root grouped owned BASE pages ordered by ID or NAME. Each request still scans identities and reads TitleDB records. Cross-title bundles, inconsistent IDs, additional filters and multi-root documents use full projection. The implementation retains no projection cache between requests.
+
+On the same host and seed, the initial 100,000-file page passed in 142.6 ms with server RSS 98,576 KiB. The indexed version before scoping took 2,919.3 ms. All 13 response hash prefixes matched across those builds. The 1,000-file hashes for the five GraphQL operations match milestone 6. These are exploratory timings from two warm trials per operation with concurrent work on the host.
+
+| Operation | 1,000 files median ms | 100,000 files median ms | 100,000 files p95 ms |
+|---|---:|---:|---:|
+| Owned BASE page of 40 | 4.50 | 149.15 | 155.98 |
+| Conditional 304 | 4.65 | 141.82 | 141.93 |
+| Search | 2.84 | 141.48 | 141.84 |
+| Title detail | 2.77 | 132.36 | 133.08 |
+| Dashboard | 31.75 | 3455.03 | 3621.65 |
+
+A second 100,000-file run on the integrated binary (`108583eb8fea2a1a`) returned the initial page in 161.3 ms and the warm page in 137.61 ms median. All 13 response hash prefixes and sizes matched the indexed build. Peak memory reached 1,104 MiB during the large dashboard. Conditional requests still execute the query. Use the following command with either file count to repeat the run.
+
+```sh
+python3 tests/bench_responses.py ./ownfoil --files 100000 --trials 2 --heavy-trials 2 --startup-timeout 180 --request-timeout 60 --graphql-probe-timeout 15
+```
+
+The 120-file paging fixture matched the milestone 6 snapshot with and without TitleDB. It covers ordering, role checks, invalidation and bundle preferences. It also exercises 28 Sphaira 2.5 and 17 native fixture cases with normalized IDs and download metadata. SQL-only timestamps and display versions still need coverage.
+
+## Milestone 6 build, host and harness
 
 - **Binary**: `./ownfoil` (`blood build`, stripped x86-64 ELF PIE, `9,434,120` bytes, SHA-256 `b9865f138d9971eb5fdd4754b308fc01a8aef964c17b95718bdd3b5b6bff844a`)
 - **Compiler**: `blood 0.0.28 (#de7e0ab5, store vintage #b6a0044a)`
@@ -93,7 +115,7 @@ Upstream `ownfoil-rs` validates GraphQL and Sphaira parity against three SQL-see
 | `graphql_parity.json` | 126 | 1 title (`0100000000AAAAA0`), 5 apps (3 owned with files + **2 unowned** update/DLC rows with `filename: null`), 2 TitleDB metadata records, 2 tasks (completed parent + running child with `parent_id`). | Replayed against a **3-file live migrated DB** (2 base + 1 update, all owned; no unowned DB rows, no DLC, no child tasks). |
 | `sphaira_250_parity.json` | 68 | 2 titles, 7 apps, 7 files across **2 library roots** (`/parity/games`, `/parity/secondary`), 1 **multi-content bundle** (`AlphaBundle.xci`, `nb_content=2`), `display_version`, `organized`, `added_at`, `identification_type="cnmt"`, per-file `download_token`, 3 TitleDB records, artwork fit/priority rules (`custom > titledb > extract`). | Live replay runs all 68 query documents on the 3-file single-root DB; does **not** exercise multi-root files, multi-content XCI `nb_content=2` DB joins, custom `display_version`, `organized` flags, or `added_at` sorting parity. |
 | `sphaira_native.json` | 17 | Real Sphaira client queries (`all/new/updates/dlc/search` × `NAME/ADDED_AT/RELEASE_DATE`, `TITLE_QUERY`, `UPDATES_QUERY`). | All 17 live comparisons matched on the 3-file DB; `ADDED_AT` and `RELEASE_DATE` ordering are lightly exercised with 3 synthetic files and disabled TitleDB. |
-| `sphaira_parity_tests::scaling_state` | bench | SQLite-backed `100` and `10,000` titles; verifies `GraphData::app_page` hydrates only the returned page (`_hydratedCounts = {titles: 40, apps: 40, files: 0}`). | **No Blood equivalent**: Blood lacks SQL-backed page-scoped GraphQL hydration (`graph_sql.rs`) and builds the entire `GraphData` in memory on every request. |
+| `sphaira_parity_tests::scaling_state` | bench | SQLite-backed `100` and `10,000` titles; verifies `GraphData::app_page` hydrates only the returned page (`_hydratedCounts = {titles: 40, apps: 40, files: 0}`). | **No Blood equivalent**: Blood lacks SQL-backed page-scoped GraphQL hydration (`graph_sql.rs`) and uses in-memory title families for scoped pages in the follow-up. |
 
 ## Ordering and Policy Gaps (Blood vs Pinned `ownfoil-rs 0.4.2`)
 
@@ -109,12 +131,12 @@ Upstream `ownfoil-rs` validates GraphQL and Sphaira parity against three SQL-see
    - Blood caches `/api/catalog` and `/api/titles` up to `8 MiB` and emits `Cache-Control: private, no-store` on plain JSON responses (`main.blood:303`).
    - Upstream Rust does not cache `/api/catalog`, caches `/api/titles` without an `8 MiB` cap, and omits `Cache-Control: private, no-store` on those JSON endpoints.
 5. **GraphQL execution, conditional `304`, and rate-limiting policy**:
-   - Blood has **no rate limiter** on `/api/graphql`, Basic authentication, or general shop endpoints, whereas upstream Rust enforces a `20 req/s` (`50` burst) rate limit on `/api/graphql` (worked around in `tests/graph_differential.py:80`).
+   - The follow-up limits failed Basic authentication for scrypt accounts. Blood still lacks general rate limits on `/api/graphql` and shop endpoints, whereas upstream Rust enforces a `20 req/s` (`50` burst) rate limit on `/api/graphql` (worked around in `tests/graph_differential.py:80`).
    - Blood checks `If-None-Match` after full `graph_data_build` + query execution (`graphql.blood:1320`), so `304 Not Modified` saves bandwidth only, not server CPU/memory.
    - Blood guards GraphQL input with `GQL_MAX_DEPTH = 15`, `GQL_MAX_COMPLEXITY = 50,000`, request body `<= 262,144` bytes, `titles.pageSize` clamped to `[1, 500]` (default `50`), `apps`/`files.pageSize` clamped to `[1, 1000]` (default `100`), and `tasks.limit` clamped to `[1, 500]`.
 6. **Protocol and metadata differences**:
    - `OPTIONS /` advertises `version: "0.1.0"` (Blood) vs `"0.4.2"` (Rust).
-   - Hauth bindings are persisted as SHA-256 digests in per-host `data/blood-*.hauth` files rather than legacy YAML entries.
+   - Per-host `data/blood-*.hauth` digest files take precedence over legacy YAML bindings.
    - `GET /api/graphql` (bare) serves GraphiQL referencing external `unpkg.com` CDN assets.
    - Downloads larger than `64 KiB` use HTTP/1.1 chunked transfer encoding in Blood (`HEAD` reports `Content-Length`), whereas Rust sends a known `Content-Length` on `GET`.
 

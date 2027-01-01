@@ -114,6 +114,8 @@ if __name__ == "__main__":
         for folder in ("config", "data", "library"):
             (work / folder).mkdir()
         (work / "library" / NAME).write_bytes(DATA)
+        (work / "library").chmod(0o755)
+        (work / "library" / NAME).chmod(0o644)
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
             port = sock.getsockname()[1]

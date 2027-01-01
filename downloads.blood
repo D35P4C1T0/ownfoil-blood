@@ -5,13 +5,21 @@
 /// conditional-header handling, and JSON error payloads with upstream `ownfoil-rs`
 /// (`serve_files.rs`, `http/handlers.rs`, `http/error.rs`).
 ///
-/// **Trusted-root security precondition:** Each `Game.root` must be a trusted directory tree
-/// whose intermediate directories cannot be concurrently swapped for symbolic links, junctions,
-/// or reparse points by untrusted writers while serving. Because `std.sys.Fs` in Blood `0.0.28`
-/// does not yet expose handle-relative directory traversal (`openat` with `O_NOFOLLOW` and
-/// `O_DIRECTORY`), opening validates canonical containment with `Fs.resolve` + `is_under_in`,
-/// then opens the resolved leaf with `OpenHow.ReadNonBlockNoFollow` and verifies `FileKind.File`
-/// plus `Stat.file_id()` parity (retrying once on benign atomic file replacement).
+/// **Containment model:** When `std.os.Libc` is available on Linux with `std.sys.SystemFs`,
+/// [[open_download_confined]] / [[open_game_confined]] / [[open_trusted_regular_file_confined]]
+/// (in `delivery_containment.blood`) traverse every intermediate directory relative to a pinned
+/// root `std.os.DirFd` using `openat` (`O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`) and open the leaf
+/// with `O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC`, eliminating intermediate-directory
+/// symlink-replacement TOCTOU while confining in-root symlinks and falling back to the
+/// `std.sys.Fs`-only path verifier on virtual filesystems (`MemFs`) and non-Linux targets.
+///
+/// **Fallback (`std.sys.Fs`-only) precondition:** [[open_download]] / [[open_game]] /
+/// [[open_trusted_regular_file]] require each `Game.root` to be a trusted directory tree whose
+/// intermediate directories cannot be concurrently swapped for symbolic links, junctions, or
+/// reparse points by untrusted writers while serving; opening validates canonical containment with
+/// `Fs.resolve` + `is_under_in`, opens the resolved leaf with `OpenHow.ReadNonBlockNoFollow`, and
+/// verifies `FileKind.File` plus `Stat.file_id()` parity (retrying once on benign atomic file
+/// replacement).
 namespace ownfoil
 
 /// Default memory ceiling for buffered `GET` downloads returned via [[download]] (16 MiB).
@@ -572,53 +580,45 @@ priv fn download_file_into_response(
     build_download_response(head, http.Body.Bytes(std.bytes.Bytes.into_vec(move buf)))
 }
 
-/// Resolves and opens a cataloged game download for `req` (`/api/get_game/{id}`,
-/// `/download/{path}`, or `/api/download/{path}`), returning a linear [[http.StaticReply]]
-/// without buffering the file payload.
-///
-/// Use [[DownloadStream.from_file]] (with [[file_head_to_response_head]] and [[http.Outcome.Pull]])
-/// or [[http.StaticReply.write_head]] + `std.sys.Net.sendfile` to stream large files with bounded
-/// memory, or [[download]] / [[download_with_limit]] for bounded buffered [[http.Response]] replies.
-pub fn open_download(games: Vec<Game>, req: http.Request) -> http.StaticReply needs { std.sys.Fs } {
+priv enum DownloadLookup {
+    Found(u64),
+    Early(http.Response),
+}
+
+priv fn lookup_download_game(games: [Game], req: http.Request) -> DownloadLookup {
     let target: DownloadTarget = parse_download_target(req)
     let is_head: bool = match req.method() {
         .Get => false,
         .Head => true,
         _ => {
             if target is .NotFound {
-                return .Reply(api_error_reply(404u16, "not found", false))
+                return .Early(api_error_reply(404u16, "not found", false))
             }
-            return .Reply(method_not_allowed_reply())
+            return .Early(method_not_allowed_reply())
         },
     }
 
-    let game_idx: u64 = match target {
-        .ById(id) => match find_game_by_id(games.view_of(), id) {
-            .Some(idx) => idx,
-            .None => return .Reply(api_error_reply(404u16, "not found", is_head)),
+    match target {
+        .ById(id) => match find_game_by_id(games, id) {
+            .Some(idx) => .Found(idx),
+            .None => .Early(api_error_reply(404u16, "not found", is_head)),
         },
-        .ByPath(rel) => match find_game_by_path(games.view_of(), rel) {
-            .Some(idx) => idx,
-            .None => return .Reply(api_error_reply(404u16, "not found", is_head)),
+        .ByPath(rel) => match find_game_by_path(games, rel) {
+            .Some(idx) => .Found(idx),
+            .None => .Early(api_error_reply(404u16, "not found", is_head)),
         },
-        .InvalidPath => return .Reply(api_error_reply(400u16, "invalid path", is_head)),
-        .NotFound => return .Reply(api_error_reply(404u16, "not found", is_head)),
+        .InvalidPath => .Early(api_error_reply(400u16, "invalid path", is_head)),
+        .NotFound => .Early(api_error_reply(404u16, "not found", is_head)),
     }
-
-    open_game(games[game_idx], req)
 }
 
-priv fn open_game(game: Game, req: http.Request) -> http.StaticReply needs { std.sys.Fs } {
-    let is_head: bool = match req.method() {
-        .Get => false,
-        .Head => true,
-        _ => return .Reply(method_not_allowed_reply()),
-    }
-    let .Some(segs) = normalize_catalog_path(game.relative_path) else {
-        return .Reply(api_error_reply(400u16, "invalid path", is_head))
-    }
-
-    let (file, stat): (std.os.Fd, std.sys.Stat) = match open_trusted_regular_file(game.root, segs.view_of()) {
+priv fn open_game_finish(
+    segs: [str],
+    is_head: bool,
+    req: http.Request,
+    move opened: OpenFileResult,
+) -> http.StaticReply needs { std.sys.Fs } {
+    let (file, stat): (std.os.Fd, std.sys.Stat) = match move opened {
         .Opened { file, stat } => (move file, stat),
         .InvalidPath => return .Reply(api_error_reply(400u16, "invalid path", is_head)),
         .NotFound => return .Reply(api_error_reply(404u16, "not found", is_head)),
@@ -671,6 +671,32 @@ priv fn open_game(game: Game, req: http.Request) -> http.StaticReply needs { std
     }
 
     .File { head, file, offset, len }
+}
+
+/// Resolves and opens a cataloged game download for `req` (`/api/get_game/{id}`,
+/// `/download/{path}`, or `/api/download/{path}`), returning a linear [[http.StaticReply]]
+/// without buffering the file payload.
+///
+/// Use [[DownloadStream.from_file]] (with [[file_head_to_response_head]] and [[http.Outcome.Pull]])
+/// or [[http.StaticReply.write_head]] + `std.sys.Net.sendfile` to stream large files with bounded
+/// memory, or [[download]] / [[download_with_limit]] for bounded buffered [[http.Response]] replies.
+pub fn open_download(games: Vec<Game>, req: http.Request) -> http.StaticReply needs { std.sys.Fs } {
+    match lookup_download_game(games.view_of(), req) {
+        .Found(game_idx) => open_game(games[game_idx], req),
+        .Early(res) => .Reply(move res),
+    }
+}
+
+priv fn open_game(game: Game, req: http.Request) -> http.StaticReply needs { std.sys.Fs } {
+    let is_head: bool = match req.method() {
+        .Get => false,
+        .Head => true,
+        _ => return .Reply(method_not_allowed_reply()),
+    }
+    let .Some(segs) = normalize_catalog_path(game.relative_path) else {
+        return .Reply(api_error_reply(400u16, "invalid path", is_head))
+    }
+    open_game_finish(segs.view_of(), is_head, req, open_trusted_regular_file(game.root, segs.view_of()))
 }
 
 /// Handles `/api/get_game/{id}`, `/download/{path}`, and `/api/download/{path}` with a caller-set

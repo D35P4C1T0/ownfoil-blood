@@ -199,6 +199,8 @@ priv struct Accounts {
     priv request_limiter: RateLimiter = rate_limiter_new(RATE_LIMIT_REQ_BURST, RATE_LIMIT_REQ_TENTHS_PER_SEC, RATE_LIMIT_MAX_KEYS),
     priv auth_fail_limiter: RateLimiter = rate_limiter_new(RATE_LIMIT_LOGIN_FAIL_BURST, RATE_LIMIT_LOGIN_FAIL_TENTHS_PER_SEC, RATE_LIMIT_MAX_KEYS),
     priv auth_global_fail_limiter: RateLimiter = rate_limiter_new(RATE_LIMIT_GLOBAL_FAIL_BURST, RATE_LIMIT_GLOBAL_FAIL_TENTHS_PER_SEC, 16),
+    priv basic_fail_limiter: RateLimiter = rate_limiter_new(BASIC_FAIL_BURST, BASIC_FAIL_TENTHS_PER_SEC, BASIC_FAIL_MAX_KEYS),
+    priv basic_auth_cache: BasicAuthCache = basic_auth_cache_new(),
 }
 
 priv fn lstat_opt(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -492,10 +494,23 @@ priv fn request_user(cfg: Config, a: Accounts, req: http.Request) -> Option<Auth
     if cfg.auth_invalid { return .None }
     if session_user(cfg, a, req) is .Some(u) { return .Some(u) }
     let auth = req.header("authorization") ?? ""
-    if a.local.is_empty() { return authenticate_basic(cfg.users, auth) }
     let .Some(pair) = extract_basic_auth(auth) else { return .None }
-    let .Some(u) = user_by_name(cfg, a, pair.0) else { return .None }
-    if !verify_user_password(u, pair.1) { return .None }
+    let username = pair.0
+    let password = pair.1
+    if !is_valid_username(username) || password.is_empty() || password.len() > MAX_AUTH_HEADER_BYTES || has_nul_byte(password) {
+        return .None
+    }
+    let .Some(u) = user_by_name(cfg, a, username) else { return .None }
+    if is_scrypt_auth_user(u) {
+        let now = std.sys.Clock.now()
+        if basic_cache_matches_verified(a.basic_auth_cache, u, password, now) {
+            return .Some(u)
+        }
+        if basic_cache_matches_failed(a.basic_auth_cache, u, password, now) {
+            return .None
+        }
+    }
+    if !verify_user_password(u, password) { return .None }
     .Some(u)
 }
 
@@ -1019,6 +1034,7 @@ priv fn delete_user(cfg: Config, mut a: Accounts, req: http.Request) -> http.Res
     }
     write_local_users(a.path, users) ?? return http.Response.empty(500)
     a.sessions = a.sessions.filter { s => s.username != target.user }
+    basic_throttle_evict_user(mut a, target.user)
     a.local = move users
     json(r#"{"success":true}"#)
 }

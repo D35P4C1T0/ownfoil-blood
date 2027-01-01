@@ -52,6 +52,8 @@ pub struct Config {
     pub keys_path: str = "./config/keys.txt"
     pub titledb_enabled: bool = true
     pub local_media_enabled: bool = true
+    pub legacy_tinfoil_hauth: Vec<LegacyHostHauth> = []
+    pub legacy_cyberfoil_hauth: Vec<LegacyHostHauth> = []
     pub auto_refresh: bool = false
     pub titledb_region: str = "US"
     pub titledb_language: str = "en"
@@ -273,6 +275,9 @@ pub fn config() -> Config needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoEr
         db_path
         keys_path
         titledb_enabled
+        local_media_enabled: yaml_settings.local_media_enabled
+        legacy_tinfoil_hauth: yaml_settings.tinfoil_hauth
+        legacy_cyberfoil_hauth: yaml_settings.cyberfoil_hauth
         titledb_region
         titledb_language
         titledb_refresh_interval
@@ -1247,9 +1252,14 @@ priv struct YamlSettings {
     library_paths: Vec<str> = []
     titles_region: Option<str> = .None
     titles_language: Option<str> = .None
+    local_media_enabled: bool = true
     shop_public: Option<bool> = .None
     shop_motd: Option<str> = .None
     shop_encrypt: Option<bool> = .None
+    tinfoil_hauth: Vec<LegacyHostHauth> = []
+    tinfoil_hauth_set: bool = false
+    cyberfoil_hauth: Vec<LegacyHostHauth> = []
+    legacy_shop_hauth: Vec<LegacyHostHauth> = []
 }
 
 priv fn read_yaml_settings_file(path: str) -> YamlSettings needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -1282,6 +1292,12 @@ priv fn parse_yaml_settings(path: str, raw: str) -> YamlSettings fails { std.sys
                 let _ = indents.pop() catch { NotFound { .. } => break }
                 let _ = keys.pop() catch { NotFound { .. } => break }
             }
+            if yaml_hauth_path_label(keys) is .Some(hlabel) {
+                fail std.sys.IoError { kind: .Invalid, path: hlabel }
+            }
+            if keys.len() == 1 && keys[0] == "local_media" {
+                fail std.sys.IoError { kind: .Invalid, path: "local_media" }
+            }
             if yaml_path_is2(keys, "library", "paths") {
                 let item = trimmed[1..trimmed.len()].trim()
                 if item.starts_with("path:") {
@@ -1304,20 +1320,31 @@ priv fn parse_yaml_settings(path: str, raw: str) -> YamlSettings fails { std.sys
             let _ = keys.pop() catch { NotFound { .. } => break }
         }
 
-        let pair = try {
-            std.text.split_once(trimmed, ":")?
-        } catch {
-            NotFound { .. } => {
-                if indent == 0 {
-                    fail std.sys.IoError { kind: .Invalid, path: path.clone() }
-                }
-                continue
+        let .Some(pair) = split_yaml_mapping_entry(trimmed) else {
+            if yaml_hauth_path_label(keys) is .Some(hlabel) {
+                fail std.sys.IoError { kind: .Invalid, path: hlabel }
             }
+            if keys.len() == 1 && keys[0] == "local_media" {
+                fail std.sys.IoError { kind: .Invalid, path: "local_media" }
+            }
+            if indent == 0 {
+                fail std.sys.IoError { kind: .Invalid, path: path.clone() }
+            }
+            continue
         }
-        let key = pair.before.trim()
-        let val = pair.after.trim()
+        let key = pair.0
+        let val = pair.1
 
         if val.is_empty() {
+            if keys.len() == 1 && keys[0] == "local_media" && key == "enabled" {
+                fail std.sys.IoError { kind: .Invalid, path: "local_media.enabled" }
+            }
+            if yaml_hauth_path_label(keys) is .Some(hlabel) {
+                fail std.sys.IoError { kind: .Invalid, path: hlabel }
+            }
+            if keys.len() == 3 && keys[0] == "shop" && keys[1] == "clients" && keys[2] == "tinfoil" && key == "hauth" {
+                out.tinfoil_hauth_set = true
+            }
             indents.push(indent)
             keys.push(move key)
             continue
@@ -1346,7 +1373,11 @@ priv fn parse_yaml_settings(path: str, raw: str) -> YamlSettings fails { std.sys
             continue
         }
 
-        if keys.len() == 1 {
+        if keys.is_empty() {
+            if key == "local_media" {
+                out.local_media_enabled = parse_yaml_local_media_inline("local_media", val, out.local_media_enabled)?
+            }
+        } else if keys.len() == 1 {
             let top = keys[0].clone()
             if top == "library" && key == "paths" && val.starts_with("[") && val.ends_with("]") {
                 let inner = val[1..val.len() - 1].trim()
@@ -1358,6 +1389,8 @@ priv fn parse_yaml_settings(path: str, raw: str) -> YamlSettings fails { std.sys
                         }
                     }
                 }
+            } else if top == "local_media" && key == "enabled" {
+                out.local_media_enabled = parse_bool_value("local_media.enabled", parse_yaml_scalar("local_media.enabled", val)?)?
             } else if top == "server" && key == "uid" {
                 out.server_uid = parse_yaml_scalar(path, val)?
             } else if top == "shop" && key == "name" {
@@ -1375,6 +1408,8 @@ priv fn parse_yaml_settings(path: str, raw: str) -> YamlSettings fails { std.sys
             } else if top == "shop" && key == "encrypt" && out.shop_encrypt.is_none() {
                 // Legacy flat shop.encrypt migration (matches upstream migrate_legacy_shop).
                 out.shop_encrypt = .Some(parse_bool_value("shop.encrypt", parse_yaml_scalar(path, val)?)?)
+            } else if top == "shop" && key == "hauth" {
+                parse_yaml_hauth_inline(mut out.legacy_shop_hauth, "shop.hauth", val)?
             }
         } else if keys.len() == 2 {
             if yaml_path_is2(keys, "library", "watcher") && key == "enabled" {
@@ -1388,6 +1423,10 @@ priv fn parse_yaml_settings(path: str, raw: str) -> YamlSettings fails { std.sys
                 if !p.is_empty() {
                     out.library_paths.push(move p)
                 }
+            } else if yaml_path_is2(keys, "shop", "hauth") {
+                let host = parse_yaml_scalar("shop.hauth", key)?
+                let secret = parse_yaml_scalar("shop.hauth", val)?
+                legacy_hauth_upsert(mut out.legacy_shop_hauth, host, secret, "shop.hauth")?
             }
         } else if keys.len() == 3 {
             if keys[0] == "shop" && keys[1] == "clients" && key == "enabled" {
@@ -1401,7 +1440,27 @@ priv fn parse_yaml_settings(path: str, raw: str) -> YamlSettings fails { std.sys
             if keys[0] == "shop" && keys[1] == "clients" && keys[2] == "tinfoil" && key == "encrypt" {
                 out.shop_encrypt = .Some(parse_bool_value("shop.clients.tinfoil.encrypt", parse_yaml_scalar(path, val)?)?)
             }
+            if keys[0] == "shop" && keys[1] == "clients" && keys[2] == "tinfoil" && key == "hauth" {
+                out.tinfoil_hauth_set = true
+                parse_yaml_hauth_inline(mut out.tinfoil_hauth, "shop.clients.tinfoil.hauth", val)?
+            }
+            if keys[0] == "shop" && keys[1] == "clients" && keys[2] == "cyberfoil" && key == "hauth" {
+                parse_yaml_hauth_inline(mut out.cyberfoil_hauth, "shop.clients.cyberfoil.hauth", val)?
+            }
+        } else if keys.len() == 4 {
+            if keys[0] == "shop" && keys[1] == "clients" && keys[2] == "tinfoil" && keys[3] == "hauth" {
+                let host = parse_yaml_scalar("shop.clients.tinfoil.hauth", key)?
+                let secret = parse_yaml_scalar("shop.clients.tinfoil.hauth", val)?
+                legacy_hauth_upsert(mut out.tinfoil_hauth, host, secret, "shop.clients.tinfoil.hauth")?
+            } else if keys[0] == "shop" && keys[1] == "clients" && keys[2] == "cyberfoil" && keys[3] == "hauth" {
+                let host = parse_yaml_scalar("shop.clients.cyberfoil.hauth", key)?
+                let secret = parse_yaml_scalar("shop.clients.cyberfoil.hauth", val)?
+                legacy_hauth_upsert(mut out.cyberfoil_hauth, host, secret, "shop.clients.cyberfoil.hauth")?
+            }
         }
+    }
+    if !out.tinfoil_hauth_set && !out.legacy_shop_hauth.is_empty() {
+        out.tinfoil_hauth = out.legacy_shop_hauth.clone()
     }
     out
 }

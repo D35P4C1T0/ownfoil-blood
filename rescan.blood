@@ -135,10 +135,14 @@ priv fn organize_library(admin: std.sync.Mutex<Administration>, state: std.sync.
 }
 
 priv layer ScanHandler(admin: std.sync.Mutex<Administration>, state: std.sync.Mutex<Library>, writer: std.sync.Mutex<()>, access: std.sync.Mutex<Accounts>):
-    http.WorkerHandler needs { std.sys.Fs, std.sys.Clock } {
+    http.WorkerHandler needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         let cfg = admin.with { a => a.cfg.clone() }
-        let denied = access.with { a => require_access(cfg, a, req, .Admin) }
+        let denied = access.with { mut a =>
+            let limited = throttle_basic(mut a, cfg, req)
+            if limited.is_some() { return move limited }
+            require_access(cfg, a, req, .Admin)
+        }
         if denied is .Some(reply) { return .Reply(move reply) }
         if !same_origin(req) || (req.header("content-type") ?? "").split(";")[0].trim() != "application/json" {
             return .Reply(http.Response.empty(403))

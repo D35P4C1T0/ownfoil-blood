@@ -1,0 +1,529 @@
+/// Linux handle-relative (`std.os.DirFd`) download containment with `std.sys.Fs` fallback.
+///
+/// Defeats concurrent intermediate-directory symlink replacement (TOCTOU) on Linux `SystemFs` by:
+/// 1. Pinning the canonical root directory as a `std.os.DirFd` (after verifying `std.sys.Fs.native_fd`
+///    confirms a real host OS filesystem rather than a virtual `MemFs`/`SimFs` layer).
+/// 2. Walking every intermediate directory relative to the pinned parent handle with
+///    `DirFd.open_dir_at_nofollow` (`openat` with `O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`)
+///    and keeping a stack of pinned `DirFd` handles so `..` pops the stack instead of calling
+///    `openat("..")` on a potentially relocated directory.
+/// 3. Inspecting any encountered symlink (`ELOOP`) with `BorrowedDirFd.readlinkat`, confining
+///    absolute targets to `root_real` (at a segment boundary) and relative targets to the pinned
+///    stack depth (rejecting any escape above `root_dir`, including dangling escapes, with
+///    `InvalidPath` / HTTP 400 and cycles > 40 hops with `NotFound` / HTTP 404).
+/// 4. Opening the final leaf relative to its pinned parent handle with
+///    `O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC`, then verifying `FileKind.File` via
+///    `std.sys.Fs.stat_fd`.
+///
+/// On non-Linux targets or virtual `std.sys.Fs` layers (`MemFs`), falls back transparently to
+/// [[open_trusted_regular_file]].
+namespace ownfoil
+
+priv const DIRFD_MAX_SYMLINK_HOPS: u64 = 40u64
+priv const DIRFD_MAX_DIR_DEPTH: u64 = 256u64
+priv const DIRFD_MAX_PENDING_SEGMENTS: u64 = 4_096u64
+priv const DIRFD_MAX_RACE_RETRIES: u64 = 4u64
+priv const DIRFD_READLINK_INIT_CAP: u64 = 4_096u64
+priv const DIRFD_READLINK_MAX_CAP: u64 = 65_536u64
+
+priv enum ReadLinkResult {
+    Target(str),
+    NotLink,
+    Missing,
+    TooLong,
+    InvalidTarget,
+    IoFailure,
+}
+
+priv enum RootPinResult {
+    Pinned { root_dir: std.os.DirFd, root_real: str },
+    Fallback,
+    InvalidPath,
+    NotFound,
+    InternalError,
+}
+
+priv fn close_dir_stack(move dirs: Vec<std.os.DirFd>) needs { std.os.Libc } {
+    dirs.drain_with { move d => std.os.DirFd.close_quiet(move d) }
+}
+
+priv fn pop_dir_stack(mut dirs: Vec<std.os.DirFd>) -> bool needs { std.os.Libc } {
+    try {
+        let d: std.os.DirFd = dirs.pop_linear()?
+        std.os.DirFd.close_quiet(move d)
+        true
+    } catch {
+        std.NotFound { .. } => false,
+    }
+}
+
+priv fn clear_dir_stack(mut dirs: Vec<std.os.DirFd>) needs { std.os.Libc } {
+    while pop_dir_stack(mut dirs) {}
+}
+
+priv enum DirStepResult {
+    Entered(std.os.DirFd),
+    Symlink(str),
+    RetryRace,
+    InvalidPath,
+    NotFound,
+    InternalError,
+}
+
+priv enum LeafStepResult {
+    Opened { file: std.os.Fd, stat: std.sys.Stat },
+    Symlink(str),
+    RetryRace,
+    InvalidPath,
+    NotFound,
+    InternalError,
+}
+
+priv fn step_intermediate_dir(
+    cur: std.os.BorrowedDirFd,
+    seg: str,
+) -> DirStepResult needs { std.os.Libc } {
+    let child_res: std.Result<std.os.DirFd, std.os.Errno> = try {
+        .Ok(cur.open_dir_at_nofollow(seg)?)
+    } catch {
+        err => .Err(err),
+    }
+    match move child_res {
+        .Ok(child_dir) => .Entered(move child_dir),
+        .Err(std.os.Errno { code }) => {
+            if code == std.os.ELOOP || code == std.os.ENOTDIR {
+                match readlinkat_full(cur, seg) {
+                    .Target(target) => .Symlink(move target),
+                    .NotLink => if code == std.os.ELOOP { .RetryRace } else { .NotFound },
+                    .Missing | .TooLong => .NotFound,
+                    .InvalidTarget => .InvalidPath,
+                    .IoFailure => .InternalError,
+                }
+            } else if code == std.os.ENOENT || code == std.os.ENAMETOOLONG {
+                .NotFound
+            } else {
+                .InternalError
+            }
+        },
+    }
+}
+
+priv fn step_leaf_file(
+    cur: std.os.BorrowedDirFd,
+    seg: str,
+    leaf_flags: i32,
+) -> LeafStepResult needs { std.sys.Fs, std.os.Libc } {
+    let file_res: std.Result<std.os.Fd, std.os.Errno> = try {
+        .Ok(cur.open_at_bytes(std.bytes.of_str(seg), leaf_flags, 0u32)?)
+    } catch {
+        err => .Err(err),
+    }
+    match move file_res {
+        .Ok(file) => {
+            let fd_st: std.sys.Stat = try {
+                std.sys.Fs.stat_fd(file)?
+            } catch {
+                std.sys.IoError { .. } => {
+                    std.sys.Fs.close_quiet(move file)
+                    return .InternalError
+                },
+            }
+            if !(fd_st.kind is .File) {
+                std.sys.Fs.close_quiet(move file)
+                return .NotFound
+            }
+            .Opened { file, stat: fd_st }
+        },
+        .Err(std.os.Errno { code }) => {
+            if code == std.os.ELOOP {
+                match readlinkat_full(cur, seg) {
+                    .Target(target) => .Symlink(move target),
+                    .NotLink => .RetryRace,
+                    .Missing | .TooLong => .NotFound,
+                    .InvalidTarget => .InvalidPath,
+                    .IoFailure => .InternalError,
+                }
+            } else if code == std.os.ENOENT || code == std.os.EISDIR || code == std.os.ENOTDIR || code == std.os.ENAMETOOLONG {
+                .NotFound
+            } else {
+                .InternalError
+            }
+        },
+    }
+}
+
+/// Reads the symlink target of `name` relative to `dir`, growing the buffer if truncated.
+priv fn readlinkat_full(dir: std.os.BorrowedDirFd, name: str) -> ReadLinkResult needs { std.os.Libc } {
+    let cap: u64 = DIRFD_READLINK_INIT_CAP
+    while cap <= DIRFD_READLINK_MAX_CAP {
+        let buf: Vec<u8> = Vec.filled(cap, 0u8)
+        let res: std.Result<u64, std.os.Errno> = try {
+            .Ok(dir.readlinkat(name, mut buf.slice_mut(0u64, cap))?)
+        } catch {
+            err => .Err(err),
+        }
+        match res {
+            .Ok(n) => {
+                if n == 0u64 {
+                    return .Missing
+                }
+                if n < cap {
+                    let slice: [u8] = buf.view_of()[0u64..n]
+                    for i in 0u64..n {
+                        if slice[i] == 0u8 {
+                            return .InvalidTarget
+                        }
+                    }
+                    let text: str = try {
+                        std.text.from_utf8_slice(slice)?
+                    } catch {
+                        std.Malformed { .. } => return .InvalidTarget,
+                    }
+                    return .Target(move text)
+                }
+                cap *= 2u64
+            },
+            .Err(std.os.Errno { code }) => {
+                if code == std.os.EINVAL {
+                    return .NotLink
+                }
+                if code == std.os.ENOENT || code == std.os.ENOTDIR {
+                    return .Missing
+                }
+                if code == std.os.ENAMETOOLONG {
+                    return .TooLong
+                }
+                return .IoFailure
+            },
+        }
+    }
+    .TooLong
+}
+
+/// Strips canonical POSIX `root_real` from an absolute symlink `target` at a segment boundary.
+/// Returns `.None` if `target` escapes outside `root_real`.
+priv fn strip_posix_root_prefix(target: str, root_real: str) -> Option<str> {
+    let tb: [u8] = target
+    if tb.len() == 0u64 || tb[0u64] != '/' {
+        return .None
+    }
+    if root_real == "/" {
+        return .Some(target[1u64..target.len()].clone())
+    }
+    if target == root_real {
+        return .Some("")
+    }
+    let rlen: u64 = root_real.len()
+    if target.len() > rlen && target.starts_with(root_real) && tb[rlen] == '/' {
+        return .Some(target[rlen + 1u64..target.len()].clone())
+    }
+    .None
+}
+
+/// Splits a POSIX path suffix into raw segments (omitting empty and `.`, preserving `..`)
+/// and pushes them onto the reversed `pending` stack so the earliest segment pops first.
+/// Returns `false` if the pending queue cap would be exceeded.
+priv fn push_posix_segments_reversed(path: str, mut pending: Vec<str>) -> bool {
+    let b: [u8] = path
+    let n: u64 = b.len()
+    let parsed: Vec<str> = []
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && b[i] == '/' {
+            i += 1u64
+        }
+        let start: u64 = i
+        while i < n && b[i] != '/' {
+            i += 1u64
+        }
+        if i > start {
+            let seg: str = path[start..i].clone()
+            if seg != "." {
+                parsed.push(move seg)
+            }
+        }
+    }
+    if pending.len() + parsed.len() > DIRFD_MAX_PENDING_SEGMENTS {
+        return false
+    }
+    let idx: u64 = parsed.len()
+    while idx > 0u64 {
+        idx -= 1u64
+        pending.push(parsed[idx].clone())
+    }
+    true
+}
+
+/// Pins canonical `root_str` as a Linux `std.os.DirFd` if `std.sys.Fs` is backed by `SystemFs`
+/// (verified via `std.sys.Fs.native_fd`), or returns `.Fallback` for virtual filesystems / non-Linux.
+priv fn pin_linux_root_dir(root_str: str) -> RootPinResult needs { std.sys.Fs, std.os.Libc } {
+    let root_os: std.path.OsPath = std.path.OsPath.from_str(root_str)
+    if root_os.is_empty() || root_os.has_nul() {
+        return .InvalidPath
+    }
+    if !std.os.linux() {
+        return .Fallback
+    }
+    let root_real: str = try {
+        std.sys.Fs.resolve(root_str)?
+    } catch {
+        std.sys.IoError { .. } => return .InternalError,
+    }
+    let root_st: std.sys.Stat = try {
+        std.sys.Fs.stat_os(std.path.OsPath.from_str(root_real))?
+    } catch {
+        std.sys.IoError { .. } => return .InternalError,
+    }
+    if !(root_st.kind is .Dir) {
+        return .NotFound
+    }
+
+    let probe: std.Result<std.os.Fd, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.open_os(std.path.OsPath.from_str(root_real), std.sys.OpenHow.ReadNonBlockNoFollow)?)
+    } catch {
+        err => .Err(err),
+    }
+    let root_fd: std.os.Fd = match move probe {
+        .Ok(fd) => fd,
+        .Err(err) => {
+            // Virtual MemFs refuses opening directories with IsDir; Linux O_RDONLY succeeds on dirs.
+            if err.kind is .IsDir {
+                return .Fallback
+            }
+            if err.kind is .NotFound | .NotDir {
+                return .NotFound
+            }
+            let post_st: Option<std.sys.Stat> = try {
+                .Some(std.sys.Fs.stat_os(std.path.OsPath.from_str(root_real))?)
+            } catch {
+                std.sys.IoError { .. } => .None,
+            }
+            if post_st is .Some(st) && (st.kind is .Symlink) {
+                return .InvalidPath
+            }
+            return .InternalError
+        },
+    }
+    if std.sys.Fs.native_fd(root_fd).is_none() {
+        std.sys.Fs.close_quiet(move root_fd)
+        return .Fallback
+    }
+    let fd_st: std.sys.Stat = try {
+        std.sys.Fs.stat_fd(root_fd)?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Fs.close_quiet(move root_fd)
+            return .InternalError
+        },
+    }
+    if !(fd_st.kind is .Dir) {
+        std.sys.Fs.close_quiet(move root_fd)
+        return .NotFound
+    }
+    let root_dir: std.os.DirFd = std.os.DirFd.from_raw(std.os.into_raw(move root_fd))
+    .Pinned { root_dir, root_real }
+}
+
+/// Applies one symlink expansion (`target`) to the pinned `dirs` stack and reversed `pending` queue.
+/// Returns `Option.None` on success, or `Option.Some(OpenFileResult)` on escape/cycle/limit error.
+priv fn expand_confined_symlink(
+    target: str,
+    root_real: str,
+    mut dirs: Vec<std.os.DirFd>,
+    mut pending: Vec<str>,
+    mut symlink_hops: u64,
+    mut must_be_dir: bool,
+) -> Option<OpenFileResult> needs { std.os.Libc } {
+    symlink_hops += 1u64
+    if symlink_hops > DIRFD_MAX_SYMLINK_HOPS {
+        return .Some(.NotFound)
+    }
+    let tb: [u8] = target
+    if tb.len() == 0u64 {
+        return .Some(.NotFound)
+    }
+    let trailing_slash: bool = tb[tb.len() - 1u64] == '/'
+    if trailing_slash && pending.is_empty() {
+        must_be_dir = true
+    }
+    if tb[0u64] == '/' {
+        let .Some(rel_suffix) = strip_posix_root_prefix(target, root_real) else {
+            return .Some(.InvalidPath)
+        }
+        clear_dir_stack(mut dirs)
+        if !push_posix_segments_reversed(rel_suffix, mut pending) {
+            return .Some(.NotFound)
+        }
+        return .None
+    }
+    if !push_posix_segments_reversed(target, mut pending) {
+        return .Some(.NotFound)
+    }
+    .None
+}
+
+/// Resolves and opens `segs` strictly beneath `root_str` using Linux `std.os.DirFd`
+/// handle-relative traversal when running on Linux `SystemFs`, defeating concurrent
+/// intermediate-directory symlink replacement while preserving all HTTP error invariants and
+/// falling back to [[open_trusted_regular_file]] on virtual filesystems (`MemFs`) and non-Linux.
+priv fn open_trusted_regular_file_confined(
+    root_str: str,
+    segs: [str],
+) -> OpenFileResult needs { std.sys.Fs, std.os.Libc } {
+    if segs.len() == 0u64 {
+        return .InvalidPath
+    }
+    let (root_dir, root_real): (std.os.DirFd, str) = match pin_linux_root_dir(root_str) {
+        .Pinned { root_dir, root_real } => (move root_dir, root_real),
+        .Fallback => return open_trusted_regular_file(root_str, segs),
+        .InvalidPath => return .InvalidPath,
+        .NotFound => return .NotFound,
+        .InternalError => return .InternalError,
+    }
+    defer std.os.DirFd.close_quiet(move root_dir)
+
+    let dirs: Vec<std.os.DirFd> = Vec.new_linear<std.os.DirFd>()
+    defer close_dir_stack(move dirs)
+
+    let pending: Vec<str> = Vec.with_capacity(segs.len())
+    let init_idx: u64 = segs.len()
+    while init_idx > 0u64 {
+        init_idx -= 1u64
+        pending.push(segs[init_idx].clone())
+    }
+
+    let symlink_hops: u64 = 0u64
+    let race_retries: u64 = 0u64
+    let must_be_dir: bool = false
+    let leaf_flags: i32 = std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.o_nofollow() | std.os.O_CLOEXEC
+
+    while !pending.is_empty() {
+        let seg: str = try {
+            pending.pop()?
+        } catch {
+            std.NotFound { .. } => break,
+        }
+        if seg.len() == 0u64 || seg == "." {
+            continue
+        }
+        if seg == ".." {
+            if !pop_dir_stack(mut dirs) {
+                return .InvalidPath
+            }
+            continue
+        }
+        let is_intermediate: bool = !pending.is_empty() || must_be_dir
+        if is_intermediate {
+            let depth: u64 = dirs.len_linear()
+            if depth >= DIRFD_MAX_DIR_DEPTH {
+                return .NotFound
+            }
+            let step: DirStepResult = if depth == 0u64 {
+                step_intermediate_dir(root_dir.borrow_dir(), seg)
+            } else {
+                step_intermediate_dir(dirs.view_linear()[depth - 1u64].borrow_dir(), seg)
+            }
+            match move step {
+                .Entered(child_dir) => dirs.push_linear(move child_dir),
+                .Symlink(target) => {
+                    if expand_confined_symlink(
+                        target,
+                        root_real,
+                        mut dirs,
+                        mut pending,
+                        mut symlink_hops,
+                        mut must_be_dir,
+                    ) is .Some(err_res) {
+                        return move err_res
+                    }
+                },
+                .RetryRace => {
+                    race_retries += 1u64
+                    if race_retries > DIRFD_MAX_RACE_RETRIES {
+                        return .NotFound
+                    }
+                    pending.push(move seg)
+                },
+                .InvalidPath => return .InvalidPath,
+                .NotFound => return .NotFound,
+                .InternalError => return .InternalError,
+            }
+        } else {
+            let depth: u64 = dirs.len_linear()
+            let step: LeafStepResult = if depth == 0u64 {
+                step_leaf_file(root_dir.borrow_dir(), seg, leaf_flags)
+            } else {
+                step_leaf_file(dirs.view_linear()[depth - 1u64].borrow_dir(), seg, leaf_flags)
+            }
+            match move step {
+                .Opened { file, stat } => return .Opened { file, stat },
+                .Symlink(target) => {
+                    if expand_confined_symlink(
+                        target,
+                        root_real,
+                        mut dirs,
+                        mut pending,
+                        mut symlink_hops,
+                        mut must_be_dir,
+                    ) is .Some(err_res) {
+                        return move err_res
+                    }
+                },
+                .RetryRace => {
+                    race_retries += 1u64
+                    if race_retries > DIRFD_MAX_RACE_RETRIES {
+                        return .NotFound
+                    }
+                    pending.push(move seg)
+                },
+                .InvalidPath => return .InvalidPath,
+                .NotFound => return .NotFound,
+                .InternalError => return .InternalError,
+            }
+        }
+    }
+
+    // Traversal finished at root or a directory without reaching a regular file.
+    .NotFound
+}
+
+/// Hardened counterpart to [[open_game]] using [[open_trusted_regular_file_confined]].
+priv fn open_game_confined(game: Game, req: http.Request) -> http.StaticReply needs { std.sys.Fs, std.os.Libc } {
+    let is_head: bool = match req.method() {
+        .Get => false,
+        .Head => true,
+        _ => return .Reply(method_not_allowed_reply()),
+    }
+    let .Some(segs) = normalize_catalog_path(game.relative_path) else {
+        return .Reply(api_error_reply(400u16, "invalid path", is_head))
+    }
+    open_game_finish(segs.view_of(), is_head, req, open_trusted_regular_file_confined(game.root, segs.view_of()))
+}
+
+/// Hardened counterpart to [[open_download]] using [[open_game_confined]].
+priv fn open_download_confined(games: Vec<Game>, req: http.Request) -> http.StaticReply needs { std.sys.Fs, std.os.Libc } {
+    match lookup_download_game(games.view_of(), req) {
+        .Found(game_idx) => open_game_confined(games[game_idx], req),
+        .Early(res) => .Reply(move res),
+    }
+}
+
+/// Hardened counterpart to [[download_with_limit]] using [[open_download_confined]].
+priv fn download_with_limit_confined(
+    games: Vec<Game>,
+    req: http.Request,
+    max_buffered_bytes: u64,
+) -> http.Response needs { std.sys.Fs, std.os.Libc } {
+    let reply: http.StaticReply = open_download_confined(games, req)
+    match move reply {
+        .Reply(res) => res,
+        .File { head, file, offset, len } => {
+            download_file_into_response(head, move file, offset, len, max_buffered_bytes)
+        },
+    }
+}
+
+/// Hardened counterpart to [[download]] using [[download_with_limit_confined]].
+priv fn download_confined(games: Vec<Game>, req: http.Request) -> http.Response needs { std.sys.Fs, std.os.Libc } {
+    download_with_limit_confined(games, req, DOWNLOAD_MAX_BUFFERED_BYTES)
+}

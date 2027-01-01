@@ -48,6 +48,8 @@ DUMMY_SECRETS = (
     "aabbccddeeff00112233",
     "ffeeddccbbaa99887766",
     "legacy-cert-secret",
+    "legacy-tf-hauth-secret",
+    "legacy-cf-hauth-secret",
 )
 
 OFFLINE_ENV = {
@@ -161,10 +163,13 @@ def create_legacy_fixture(root):
         "    tinfoil:\n"
         "      enabled: true\n"
         "      encrypt: true\n"
-        "      hauth: legacy-yaml-hauth-ignored\n"
+        "      hauth:\n"
+        "        legacy.local: legacy-tf-hauth-secret\n"
         "      clientCertKey: legacy-cert-secret\n"
         "    cyberfoil:\n"
         "      enabled: true\n"
+        "      hauth:\n"
+        "        legacy.local: legacy-cf-hauth-secret\n"
         "    sphaira:\n"
         "      enabled: true\n"
         "titles:\n"
@@ -414,11 +419,12 @@ def rehearse_basic_auth_load(restored_root, binary):
         p95_ms = latencies[int(len(latencies) * 0.95) - 1]
         rps = len(valid_results) / elapsed_s
 
-        # Invalid Basic auth burst: verify fail-closed 401 and confirm unthrottled gap (no 429).
+        # Concurrent failures share a per-user bucket independent of form login.
         with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
             bad_results = list(pool.map(one_get, [bad_hdr] * 12))
         bad_statuses = [status for status, _, _ in bad_results]
-        assert bad_statuses == [401] * 12, bad_statuses
+        assert sorted(bad_statuses) == [401] * 5 + [429] * 7, bad_statuses
+        req("/api/catalog", status=200, headers=shopper_hdr)
 
         # Contrast: browser form /login enforces 5-failure rate limit -> 6th returns 429 + Retry-After.
         form_hdr = {"Content-Type": "application/x-www-form-urlencoded"}
@@ -436,7 +442,7 @@ def rehearse_basic_auth_load(restored_root, binary):
             "rps": round(rps, 1),
             "median_ms": round(median_ms, 2),
             "p95_ms": round(p95_ms, 2),
-            "invalid_basic_statuses": "12x401 (unthrottled)",
+            "invalid_basic_statuses": "5x401, 7x429",
             "form_login_6th_status": f"429 (Retry-After={limit_hdrs['Retry-After']})",
         }
 
@@ -473,8 +479,25 @@ def run(work, binary=BINARY):
         assert settings0["shop"]["motd"] == "Legacy MOTD"
         assert settings0["shop"]["clients"]["tinfoil"]["encrypt"] is True
         assert settings0["services"]["discovery"]["enabled"] is False
-        # Caveat proof: YAML `local_media.enabled: false` is NOT migrated by Blood (defaults to true).
-        assert settings0["local_media"]["enabled"] is True, settings0["local_media"]
+        # YAML `local_media.enabled: false` is now honored from settings.yaml until overridden in Blood.
+        assert settings0["local_media"]["enabled"] is False, settings0["local_media"]
+
+        # Legacy per-client YAML host Hauth enforcement on legacy.local before switching shop.host.
+        cf_base = {"User-Agent": "cyberfoil", "Theme": "dark", "Uid": "u1", "Version": "18.0", "Revision": "1", "Language": "en", "Uauth": "1"}
+        tf_base = {"Theme": "1", "Uid": "1", "Version": "1", "Revision": "1", "Language": "1", "Uauth": "1"}
+        cf_legacy_wrong = json.loads(req("/", headers={**legacy_admin, **cf_base, "Host": "legacy.local", "Hauth": "legacy-tf-hauth-secret"})[0])
+        assert "Incorrect Hauth" in cf_legacy_wrong.get("error", ""), cf_legacy_wrong
+        assert_no_secrets(json.dumps(cf_legacy_wrong))
+        cf_legacy_ok = json.loads(req(
+            "/",
+            headers={**legacy_reader, **cf_base, "Host": "legacy.local", "Hauth": "legacy-cf-hauth-secret", "X-Forwarded-Proto": "https"},
+        )[0])
+        assert cf_legacy_ok.get("referrer") == "https://legacy.local", cf_legacy_ok
+        assert not (live / "data" / f"blood-cyberfoil-{sha256_bytes(b'legacy.local')}.hauth").exists()
+        tf_legacy_wrong = json.loads(req("/", headers={**legacy_admin, **tf_base, "Host": "legacy.local", "Hauth": "legacy-cf-hauth-secret"})[0])
+        assert "Incorrect Hauth" in tf_legacy_wrong.get("error", ""), tf_legacy_wrong
+        tf_legacy_wire, tf_legacy_hdrs = req("/", headers={**legacy_reader, **tf_base, "Host": "legacy.local", "Hauth": "legacy-tf-hauth-secret"})
+        assert tf_legacy_hdrs["Content-Type"] == "application/octet-stream" and tf_legacy_wire[:8] == b"TINFOIL\xfd"
 
         # Legacy SQLite tasks migrated with expected status transitions; queued legacy scan completes.
         wait_for(lambda: any(
@@ -525,7 +548,8 @@ def run(work, binary=BINARY):
         )[0]["success"] is True
         assert post_json(req, "/api/settings/library/paths", {"path": "extra"}, local_admin)[0]["success"] is True
         assert post_json(req, "/api/settings/library/watcher", {"enabled": False, "polling_interval": 25}, local_admin)[0]["success"] is True
-        assert post_json(req, "/api/settings/local_media", {"enabled": False}, local_admin)[0]["success"] is True
+        # Override YAML local_media.enabled: false to true in blood-settings.json to prove Blood override precedence.
+        assert post_json(req, "/api/settings/local_media", {"enabled": True}, local_admin)[0]["success"] is True
         assert post_json(req, "/api/settings/titles", {"region": "EU", "language": "fr"}, local_admin)[0]["success"] is True
         assert post_json(
             req,
@@ -549,8 +573,7 @@ def run(work, binary=BINARY):
         )[0]["success"] is True
         assert json.loads(req(f"/api/titledb/{TITLE_A}", headers=shopper)[0])["name"] == "Alpha Custom Override"
 
-        # Legacy host & Hauth binding (YAML hauth is NOT migrated; Blood binds per-host/per-client SHA-256).
-        cf_base = {"User-Agent": "cyberfoil", "Theme": "dark", "Uid": "u1", "Version": "18.0", "Revision": "1", "Language": "en", "Uauth": "1"}
+        # Host-scoped Blood Hauth binding on new host shop.local (legacy.local YAML Hauth does not carry over).
         # Wrong host rejected.
         wrong_host = json.loads(req("/", headers={**local_admin, **cf_base, "Host": "wrong.local", "Hauth": "dummy-hauth-1"})[0])
         assert "Incorrect URL referrer detected" in wrong_host.get("error", ""), wrong_host
@@ -575,7 +598,6 @@ def run(work, binary=BINARY):
         assert ok_shopper.get("referrer") == "http://shop.local", ok_shopper
 
         # Separate per-client Tinfoil Hauth binding (encrypted envelope).
-        tf_base = {"Theme": "1", "Uid": "1", "Version": "1", "Revision": "1", "Language": "1", "Uauth": "1"}
         wire, hdrs = req("/", headers={**local_admin, **tf_base, "Host": "shop.local", "Hauth": "dummy-tf-hauth"})
         assert hdrs["Content-Type"] == "application/octet-stream" and wire[:8] == b"TINFOIL\xfd"
         hauth_tf_path = live / "data" / f"blood-tinfoil-{sha256_bytes(b'shop.local')}.hauth"
@@ -813,10 +835,16 @@ def run(work, binary=BINARY):
             shutil.copy2(src_p, dst_p)
     check_legacy_untouched(legacy_only, legacy_hashes)
     with serve(legacy_only, binary=binary, roots=(), bootstrap=True, interval=3600, extra_env=OFFLINE_ENV) as req:
-        # Blood-only local user is gone; legacy SQLite user and YAML shop name are back.
+        # Blood-only local user is gone; legacy SQLite user, YAML shop name, local_media=false, and legacy Hauth are back.
         req("/api/catalog", status=401, headers=local_admin)
         req("/api/catalog", status=200, headers=legacy_reader)
-        assert json.loads(req("/api/settings", headers=legacy_admin)[0])["shop"]["name"] == "Legacy Shop"
+        legacy_settings = json.loads(req("/api/settings", headers=legacy_admin)[0])
+        assert legacy_settings["shop"]["name"] == "Legacy Shop"
+        assert legacy_settings["local_media"]["enabled"] is False
+        cf_rb_wrong = json.loads(req("/", headers={**legacy_reader, **cf_base, "Host": "legacy.local", "Hauth": "wrong-hauth"})[0])
+        assert "Incorrect Hauth" in cf_rb_wrong.get("error", ""), cf_rb_wrong
+        cf_rb_ok = json.loads(req("/", headers={**legacy_reader, **cf_base, "Host": "legacy.local", "Hauth": "legacy-cf-hauth-secret"})[0])
+        assert cf_rb_ok.get("referrer") == "http://legacy.local", cf_rb_ok
 
     # ------------------------------------------------------------------
     # Phase 4: UID fallback, organizer conflict caveat, Basic auth load.

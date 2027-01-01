@@ -669,6 +669,9 @@ priv fn gd_cmp_file_rank(a: std.json.Value, b: std.json.Value, prefer_multiconte
 priv struct GraphData {
     priv titles: Vec<std.json.Value>
     priv title_index: Map<str, u64>
+    priv scoped_total: Option<u64>
+    priv apps_by_title: Map<str, Vec<u64>>
+    priv files_by_id: Map<str, u64>
     priv apps: Vec<std.json.Value>
     priv files: Vec<std.json.Value>
     priv libraries: Vec<std.json.Value>
@@ -714,12 +717,16 @@ priv fn gd_extract_record_versions(rec: std.json.Value) -> Vec<(u64, Option<str>
     out
 }
 
-priv fn gd_add_known_app(mut apps: Vec<std.json.Value>, title: str, app_id: str, version: u64, kind: str, rd: Option<str>) {
-    for a in apps {
-        if gd_str_or(gd_obj_get(a, "appId"), "") == app_id && gd_u64_or(gd_obj_get(a, "appVersion"), 0u64) == version {
-            return
+priv fn gd_add_known_app(mut positions: Map<str, u64>, mut apps: Vec<std.json.Value>, title: str, app_id: str, version: u64, kind: str, rd: Option<str>) {
+    // Native database IDs can differ from the logical app/version key.
+    let key = "${app_id}:${version}"
+    if positions.get_view(key) is .Some(idx) {
+        if rd is .Some(date) && gd_obj_get(apps[idx], "releaseDate").is_null() {
+            apps[idx] = gd_obj_set(apps[idx], "releaseDate", gd_str(date.clone()))
         }
+        return
     }
+    positions.insert(move key, apps.len())
     let rd_val: std.json.Value = if rd is .Some(s) { gd_str(s.clone()) } else { .Null }
     apps.push(gd_obj_from_pairs([
         ("id", gd_str("${app_id}:${version}"))
@@ -744,6 +751,7 @@ priv fn graph_data_build(
     can_admin: bool,
     can_shop: bool,
     native: NativeLinks = NativeLinks {},
+    scope_args: std.json.Value = .Null,
 ) -> GraphData needs { std.sys.Fs } {
     // Parse optional settings from cfg.management_json and Config.
     let prefer_multicontent = false
@@ -863,12 +871,16 @@ priv fn graph_data_build(
     }
 
     // Build files and owned apps from games.
-    let files: Vec<std.json.Value> = Vec.with_capacity(games.len())
+    let scope = graph_scope(scope_args, games, titles, title_index)
+    let count = if scope is .Some(page) { page.offsets.len() } else { games.len() }
+    let files: Vec<std.json.Value> = Vec.with_capacity(count)
     let apps: Vec<std.json.Value> = []
     let links: Map<str, Vec<str>> = Map.new()
+    let positions: Map<str, u64> = Map.new()
     let app_seen: Set<str> = Set.new()
 
-    for i in 0..games.len() {
+    for offset in 0..count {
+        let i = if scope is .Some(page) { page.offsets[offset] } else { offset }
         let g = games[i]
         let file_id = stable_file_id(i, g)
         let identities = gd_game_identities(g)
@@ -888,6 +900,7 @@ priv fn graph_data_build(
             links.push_entry(id.clone(), "${file_id}")
             if !app_seen.contains(id) {
                 let _ = app_seen.insert(id.clone())
+                positions.insert(move key, apps.len())
                 apps.push(gd_obj_from_pairs([
                     ("id", gd_str(move id))
                     ("titleId", gd_str(move base_id))
@@ -920,7 +933,7 @@ priv fn graph_data_build(
     for id in tracked {
         if !gd_is_hex_16(id) { continue }
         let upper = std.text.ascii_upper_str(id)
-        gd_add_known_app(mut apps, upper, upper, 0u64, "BASE", .None)
+        gd_add_known_app(mut positions, mut apps, upper, upper, 0u64, "BASE", .None)
         if !title_index.contains(upper) {
             let idx = titles.len()
             titles.push(gd_obj_from_pairs([
@@ -939,16 +952,7 @@ priv fn graph_data_build(
                 let prefix: view str = upper[0..13]
                 let update_id = "${prefix}800"
                 for kv in known_vs {
-                    gd_add_known_app(mut apps, upper, update_id, kv.0, "UPDATE", kv.1)
-                    if kv.1 is .Some(rd) {
-                        for j in 0..apps.len() {
-                            if gd_str_or(gd_obj_get(apps[j], "appId"), "") == update_id
-                                && gd_u64_or(gd_obj_get(apps[j], "appVersion"), 0u64) == kv.0
-                                && gd_obj_get(apps[j], "releaseDate").is_null() {
-                                apps[j] = gd_obj_set(apps[j], "releaseDate", gd_str(rd.clone()))
-                            }
-                        }
-                    }
+                    gd_add_known_app(mut positions, mut apps, upper, update_id, kv.0, "UPDATE", kv.1)
                 }
             }
             // Also check explicit availableDlc on record.
@@ -958,7 +962,7 @@ priv fn graph_data_build(
                     let did = std.text.ascii_upper_str(gd_str_or(gd_obj_get(ditem, "appId"), ""))
                     if !did.is_empty() {
                         let dver = gd_u64_or(gd_obj_get(ditem, "version"), 0u64)
-                        gd_add_known_app(mut apps, upper, did, dver, "DLC", .None)
+                        gd_add_known_app(mut positions, mut apps, upper, did, dver, "DLC", .None)
                     }
                 }
             }
@@ -1123,6 +1127,9 @@ priv fn graph_data_build(
     GraphData {
         titles
         title_index
+        scoped_total: if scope is .Some(page) { page.total } else { .None }
+        apps_by_title
+        files_by_id
         apps
         files
         libraries
@@ -2105,17 +2112,9 @@ priv fn graph_select(
     }
 
     let total = keyed.len()
-    let cap: i64 = if kind == "Title" { 500i64 } else { 1000i64 }
-    let default_ps: i64 = if kind == "Title" { 50i64 } else { 100i64 }
-    let raw_ps = gd_i64_or(gd_obj_get(args, "pageSize"), default_ps)
-    let ps_i64 = std.num.clamp(raw_ps, 1i64, cap)
-    let size = ps_i64.to_u64()
-    let raw_page = gd_i64_or(gd_obj_get(args, "page"), 1i64)
-    let page = (if raw_page < 1i64 { 1i64 } else { raw_page }).to_u64()
-    let start = (page - 1u64) * size
+    let (start, end) = gd_page_bounds(args, kind, total)
     let items: Vec<std.json.Value> = []
     if start < total {
-        let end = std.num.min(start + size, total)
         for i in start..end {
             items.push(rows[keyed[i].idx].clone())
         }
@@ -2124,4 +2123,16 @@ priv fn graph_select(
         ("total", gd_u64(total))
         ("items", gd_list_from_vec(move items))
     ])
+}
+
+priv fn gd_page_bounds(args: std.json.Value, kind: str, total: u64) -> (u64, u64) {
+    let cap: i64 = if kind == "Title" { 500i64 } else { 1000i64 }
+    let default_ps: i64 = if kind == "Title" { 50i64 } else { 100i64 }
+    let raw_ps = gd_i64_or(gd_obj_get(args, "pageSize"), default_ps)
+    let ps_i64 = std.num.clamp(raw_ps, 1i64, cap)
+    let size = ps_i64.to_u64()
+    let raw_page = gd_i64_or(gd_obj_get(args, "page"), 1i64)
+    let page = (if raw_page < 1i64 { 1i64 } else { raw_page }).to_u64()
+    let start = (page - 1u64) * size
+    (std.num.min(start, total), std.num.min(start + size, total))
 }

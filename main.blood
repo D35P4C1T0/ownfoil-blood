@@ -62,7 +62,7 @@ priv fn run_server(admin: std.sync.Mutex<Administration>, state: std.sync.Mutex<
     }
 }
 
-priv layer Server(admin: std.sync.Mutex<Administration>, state: std.sync.Mutex<Library>, move uid: str, transfers: std.sync.Mutex<Vec<Transfer>>, accounts_state: std.sync.Mutex<Accounts>, ws: WsHub): http.Exchange needs { http.SseHub, std.sys.Net, OpenSsl, std.sys.Fs, std.sys.Random, std.sys.Clock } {
+priv layer Server(admin: std.sync.Mutex<Administration>, state: std.sync.Mutex<Library>, move uid: str, transfers: std.sync.Mutex<Vec<Transfer>>, accounts_state: std.sync.Mutex<Accounts>, ws: WsHub): http.Exchange needs { std.os.Libc, http.SseHub, std.sys.Net, OpenSsl, std.sys.Fs, std.sys.Random, std.sys.Clock } {
 
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/health", 1)?
@@ -139,6 +139,12 @@ priv layer Server(admin: std.sync.Mutex<Administration>, state: std.sync.Mutex<L
     }
 
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if req.header("authorization").is_some() {
+            let limited = admin.with { runtime =>
+                accounts_state.with { mut a => throttle_basic(mut a, runtime.cfg, req) }
+            }
+            if limited is .Some(reply) { return .Reply(move reply) }
+        }
         if req.route_id == 58 || req.route_id == 59 || req.route_id == 60 {
             let (user, token) = admin.with { a =>
                 accounts_state.with { accounts =>
@@ -184,7 +190,7 @@ priv layer Server(admin: std.sync.Mutex<Administration>, state: std.sync.Mutex<L
                         if cfg.tinfoil_only_mode { return .Reply(http.Response.empty(403)) }
                         if !cfg.sphaira_enabled { return .Reply(disabled_client(.Sphaira)) }
                         if native_target(library.catalog.files, req) is .Some(i) {
-                            return begin_transfer(transfers, meta.request_id, open_game(library.catalog.files[i], req))
+                            return begin_transfer(transfers, meta.request_id, open_game_confined(library.catalog.files[i], req))
                         }
                     }
                     match req.route_id {
@@ -196,10 +202,10 @@ priv layer Server(admin: std.sync.Mutex<Administration>, state: std.sync.Mutex<L
                                     let .Some(i) = find_game_by_id(library.catalog.files.view_of(), id) else { return .Reply(http.Response.empty(404)) }
                                     let file: view Game = library.catalog.files[i]
                                     if native_token(runtime.native, file) != .Some(token.clone()) { return .Reply(http.Response.empty(404)) }
-                                    return begin_transfer(transfers, meta.request_id, open_game(file, req))
+                                    return begin_transfer(transfers, meta.request_id, open_game_confined(file, req))
                                 }
                             }
-                            begin_transfer(transfers, meta.request_id, open_download(library.catalog.files, req))
+                            begin_transfer(transfers, meta.request_id, open_download_confined(library.catalog.files, req))
                         }
                         _ => .Reply(respond(cfg, mut a, mut library, req, uid, runtime.db))
                     }

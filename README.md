@@ -35,6 +35,8 @@ OWNFOIL_INSECURE_ADMIN_COOKIE=true OWNFOIL_DISCOVERY=false \
 
 Open [the login page](http://127.0.0.1:8465/login) and immediately create the first administrator. Keep the cookie override confined to loopback HTTP. Keep the server private and use HTTPS with secure cookies before allowing remote access. The first visitor can claim an uninitialized instance. Protect the entire working directory and keep it outside the library.
 
+Failed Basic authentication for scrypt accounts is rate limited per user. After five failures, observe the `Retry-After` header. Keep proxy limits in place for public routes and other credentials. [Backup and migration](docs/backup.md) covers legacy per-client host bindings, local media settings and override precedence.
+
 ## Docker Compose
 
 The Dockerfile packages an existing Linux amd64 binary. Build it first or extract the archive above. Compose binds only to host loopback, disables discovery and mounts the library read-only. UID 10001 in the container needs directory traversal and file read access. Use a dedicated test library. The default read-only mount prevents organization, deletion and conversions.

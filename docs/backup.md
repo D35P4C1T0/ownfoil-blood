@@ -12,7 +12,7 @@ Keep backups and state directories (`data/`, `config/`) **outside** configured l
 |---|---|---|---|
 | `data/blood-files.json` | Blood | Standard | Version 2 file index (`id`, root, relative path, inode/mtime metadata, `next_id`). **Required** to preserve stable file IDs across restarts and restores. Earlier milestone 1 builds cannot read schema version 2. |
 | `data/blood-users.json` | Blood | **Secret** (`0600`) | Local accounts created via `/api/user/signup` (PHC scrypt `ln=15, r=8, p=1`, never plaintext). **Required**. Startup tightens group/other bits back to `0600` and fails closed on symlinks or corrupt JSON. |
-| `data/blood-settings.json` | Blood | Standard | Persisted `/admin/settings` overrides (shop, clients, roots, watcher, management, TitleDB locale, `local_media`). **Required**. Never serializes `clientCertKey` or key contents. |
+| `data/blood-settings.json` | Blood | Standard | Persisted `/admin/settings` overrides (shop, clients, roots, watcher, management, TitleDB locale, `local_media`). **Required**. Takes precedence over `config/settings.yaml`; never serializes `hauth`, `clientCertKey`, or key contents. |
 | `data/blood-tasks.json` | Blood | Standard | Durable job log (max 100 entries), legacy migration marker, and TitleDB refresh status. **Required** to retain task history and resume queued scans. |
 | `data/blood-titledb.json` | Blood | Standard | Offline cached TitleDB base dataset imported from `titledb.json`/`.zst`/`.zip`. **Recommended** (regenerable offline if source feed is backed up). |
 | `data/blood-titledb-overrides.json` | Blood | Standard | Administrator title metadata overrides (`/api/titledb/{id}` or GraphQL `setTitleOverride`). **Required** if overrides are used. |
@@ -82,10 +82,8 @@ Blood opens `config/settings.yaml` and `data/ownfoil.db` read-only and leaves bo
 - **Bootstrap caveat with legacy SQLite**: First-admin browser bootstrap (`/login` → `/api/user/signup`) is enabled **only** when no auth file/env users exist, `blood-users.json` is empty, **and `data/ownfoil.db` does not exist**. When migrating from SQLite, sign in using a migrated SQLite admin account (or temporarily supply `USER_ADMIN_NAME`/`USER_ADMIN_PASSWORD`) to manage local users.
 - **External vs local users**: SQLite, `auth.toml`, and env users remain managed at their source (IDs `>= 2^32`) and cannot be deleted via `/api/user`. Last-admin protection prevents deleting the sole remaining admin account.
 - **Sessions**: Browser sessions are in-memory (default TTL 24h, `OWNFOIL_SESSION_TTL_SECONDS` 1..31536000) and are invalidated on server restart or user deletion.
-- **Observed Basic Auth load & throttling gap** (measured in `tests/backup.py` on loopback with 4 concurrent workers, 40 valid requests across scrypt accounts):
-  - **40 valid Basic Auth GET `/api/catalog` requests**: completed in ~3.9 s (~10.3 req/s, median ~398 ms, p95 ~478 ms) because each Basic Auth request runs scrypt synchronously without credential caching.
-  - **12 invalid Basic Auth requests**: all 12 returned `401` with **no `429` throttling** — confirming that Basic Authentication and general routes are currently unthrottled (unlike browser form `POST /login`, where 5 consecutive failures trigger `429 Too Many Requests` with `Retry-After`).
-  - **Mitigation**: Keep `ownfoil` bound to loopback behind a TLS-terminating reverse proxy with rate limiting on Basic Auth routes, or prefer browser sessions for interactive admin work.
+
+Basic authentication for scrypt accounts allows a burst of five failures per user and replenishes one attempt every two seconds. Excess failures return HTTP 429 with `Retry-After`. The form login limiter is separate. The server keeps keyed tags in memory for up to five minutes for verified credentials and five seconds for recent failures. A previously verified password can still work during throttling. After restart or cache expiry, a legitimate user may have to wait for a refill. Use TLS and rate limiting at the reverse proxy for additional protection, including accounts configured with plaintext passwords.
 
 ## 5. Settings Precedence and Remaining Migration Caveats
 
@@ -94,21 +92,25 @@ Startup merges settings in order:
 2. `data/blood-settings.json` (administrator edits saved via `/api/settings/*`). Note: explicit `OWNFOIL_PUBLIC` and `OWNFOIL_DISCOVERY` env vars override `blood-settings.json` at runtime **without mutating** `blood-settings.json`.
 3. `data/settings.toml` → `config.toml` → `config/settings.yaml` → defaults.
 
-**Known YAML / legacy migration gaps** (verified in `tests/backup.py`):
-- `local_media.enabled` in `config/settings.yaml` is **not** parsed by Blood's YAML reader (defaults to `true` until toggled via `POST /api/settings/local_media` and saved to `blood-settings.json`).
-- `shop.clients.tinfoil.hauth` in `config/settings.yaml` is **not** migrated; see Section 6.
+**Supported YAML compatibility and remaining migration gaps** (verified in `tests/backup.py`):
+- `local_media.enabled` in `config/settings.yaml` (block or inline `{enabled: ...}` mapping, default `true`, fail-closed on invalid values) is parsed by Blood's YAML reader. Persisted edits saved via `POST /api/settings/local_media` in `data/blood-settings.json` override the YAML value without modifying `settings.yaml`.
+- Per-client legacy host `hauth` maps in `config/settings.yaml` (`shop.clients.tinfoil.hauth`, `shop.clients.cyberfoil.hauth`, and legacy flat `shop.hauth` mapped to `tinfoil` when `shop.clients.tinfoil.hauth` is absent) are loaded as per-host SHA-256 hex digests; see Section 6.
 - `shop.clients.tinfoil.clientCertKey` and unknown YAML sections (e.g. `unknown.*`) are ignored by Blood and never written to `blood-settings.json` (original `settings.yaml` remains untouched).
 - SQLite `media_assets` table migration is not implemented.
 - Native download tokens imported from SQLite resolve only when the live file ID, root, relative path, and size still match; newly scanned Blood files use `/api/get_game/{id}`.
 
-## 6. Legacy Host (`shop.host`) and `Hauth` Binding Caveats
+## 6. Legacy Host (`shop.host`) and `Hauth` Binding Behavior
 
 When `shop.host` is non-empty (stripped of any `http://` or `https://` scheme prefix on save):
 - Tinfoil and CyberFoil requests must send an exact matching `Host` header; mismatches return `"Incorrect URL referrer detected: <host>."`.
-- Blood stores `Hauth` bindings separately per client and host as `data/blood-<tinfoil|cyberfoil>-<sha256(host)>.hauth`, containing only the 64-char hex SHA-256 digest of the `Hauth` header value.
-- **First-bind rule**: Only an **administrator authenticating with HTTP Basic auth** (no session cookie) sending a non-empty `Hauth` header creates the `.hauth` file. Non-admin shoppers do not bind a new host, but once bound, all clients must present the matching `Hauth` or receive `"Incorrect Hauth for URL `<host>`."`.
-- **Legacy migration caveat**: Existing `Hauth` bindings stored in legacy `settings.yaml` are **not** imported into `data/blood-*.hauth`. After migrating from `ownfoil-rs` with `shop.host` configured, connect once per client type (`tinfoil`, `cyberfoil`) as an admin using Basic auth so Blood records the digest, and include `data/blood-*.hauth` in all backups.
-- To intentionally reset a compromised or changed client `Hauth`, stop `ownfoil`, remove the corresponding `data/blood-<client>-<sha256(host)>.hauth` file, restart, and re-bind with an admin Basic auth request.
+- Bindings are strictly scoped per client (`tinfoil` vs `cyberfoil`) and exact `Host` value; a binding for one client or host never authorizes another client or host.
+- **Verification precedence**:
+  1. **Persisted Blood override (`data/blood-<tinfoil|cyberfoil>-<sha256(host)>.hauth`)**: if present, Blood verifies the incoming `Hauth` SHA-256 digest in constant time (`ct_eq`) against the stored 64-char hex digest. Symlinks, non-regular files, or unreadable `.hauth` files fail closed (`500`) rather than falling back to YAML.
+  2. **Legacy YAML `hauth` (`config/settings.yaml`)**: if no Blood `.hauth` file exists for `(client, host)`, Blood checks the in-memory SHA-256 digest loaded from `shop.clients.<client>.hauth[host]` (or flat `shop.hauth[host]` for `tinfoil` when `shop.clients.tinfoil.hauth` is absent). Plaintext YAML `hauth` values are hashed on load, never retained in `Config`, never serialized to `/api/settings` or `blood-settings.json`, and verified read-only without creating a `.hauth` file.
+  3. **First-bind rule (unbound host)**: only when neither a Blood `.hauth` file nor a legacy YAML entry exists for `(client, host)` does an **administrator authenticating with HTTP Basic auth** (no session cookie) sending a non-empty `Hauth` header create `data/blood-<client>-<sha256(host)>.hauth`. Non-admin shoppers do not bind a new host, but once bound (via Blood or legacy YAML), all clients — including admins — must present the matching `Hauth` or receive `"Incorrect Hauth for URL `<host>`."`.
+- **Rotation and reset**:
+  - To override a legacy YAML `Hauth` in Blood without editing `settings.yaml`, write the new 64-char lowercase SHA-256 hex digest to `data/blood-<client>-<sha256(host)>.hauth` (or change `shop.host` and re-bind via admin Basic auth).
+  - To reset a Blood-only `Hauth`, stop `ownfoil`, remove `data/blood-<client>-<sha256(host)>.hauth`, restart, and re-bind with an admin Basic auth request (note: if a legacy YAML entry still exists for that host, removing the Blood file reverts to the YAML digest).
 
 ## 7. Interrupted Jobs, Crash Artifacts, and Journal Recovery
 
@@ -134,7 +136,7 @@ python3 tests/backup.py
 ```
 
 The script verifies:
-1. Legacy SQLite + YAML import (leaving both byte-identical) and empirical checks of unmigrated YAML fields (`local_media`, `hauth`, `clientCertKey`).
+1. Legacy SQLite + YAML import (leaving both byte-identical), YAML `local_media.enabled` + per-client host `hauth` enforcement, Blood override precedence, and `clientCertKey` secret redaction.
 2. Local account creation (`0600`), role isolation, settings persistence, `OWNFOIL_PUBLIC` env precedence, and offline TitleDB refresh + overrides.
 3. `shop.host` enforcement and per-client `blood-<client>-<sha256(host)>.hauth` binding.
 4. Dummy key upload (`v1`), rotation (`v2`), normalized duplicate suppression, `0600`/`0700` permissions, and secret redaction across responses and state files.

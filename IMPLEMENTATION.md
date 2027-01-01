@@ -41,6 +41,7 @@ blood lint
 blood build
 python3 tests/smoke.py
 python3 tests/accounts.py
+python3 tests/throttle.py
 python3 tests/administration.py
 python3 tests/browser.py
 python3 tests/management.py
@@ -73,6 +74,7 @@ git -C .local/ownfoil-rs checkout --detach fadb733d1b6723d75b562579c9a7ce44d05ad
 python3 tests/differential.py --save .local/compare
 python3 tests/admin_differential.py
 python3 tests/upgrade.py
+python3 tests/graph_pages.py
 python3 tests/graph_differential.py --save .local/graph
 python3 tests/formats.py --rust
 ```
@@ -85,7 +87,7 @@ For a local trial, create a private working directory and a library folder. Run 
 - Changes to organization settings alone never move or delete files. Review the move preview and use **Apply saved settings** to run the organizer. The Blood extension POST /api/library/organize/apply requires a JSON body with confirm set to true. If deletion is enabled, confirm_delete must also be true. Cleanup excludes malformed archive tables, multi-content bundles and identified files whose member metadata conflicts with the filename. Opaque files still rely on filename identification. An intact table provides no assurance of payload integrity. Keep deletion off unless the replacements are verified. Journal recovery preserves both files and stops for inspection if both source and destination exist.
 - Use /admin/tasks for queued scans. POST /api/tasks/scan, GET /api/tasks and POST /api/tasks/{id}/cancel are Blood extensions. The existing POST /api/library/scan remains synchronous. The log retains at most 100 jobs. Running jobs are marked interrupted on restart and queued jobs resume. Cancellation checks the directory walk and prevents publication. A completed scan cannot be cancelled. Linux uses inotify plus periodic reconciliation. Polling provides a fallback.
 - WebSocket routes /ws/realtime and /api/ws deliver task snapshots and changes. The tasks page also polls. The SSE endpoint /api/settings/titledb/progress accepts subscriptions and currently relays task updates. Refresh jobs publish progress lines there. GET /api/activity provides statistics, tasks and worker status for administrators. WebSocket upgrades were tested on HTTP/1.1 loopback. Native TLS upgrades are unsupported by the current Blood HTTP exchange. Recheck reverse proxy behavior before deployment.
-- Session TTL defaults to 24 hours. OWNFOIL_SESSION_TTL_SECONDS accepts 1 through 31536000. Rate limits guard form login, signup and user administration. Basic authentication and general routes still need throttling. The HTTP exchange does not expose a trusted peer IP. No forwarded client IP is trusted. The keys upload accepts a single .txt or .keys payload up to 1 MiB within a 2 MiB request, writes only the configured destination with mode 0600 and reports key status. Adding or changing valid keys queues a full rescan. Repeating the same effective entries leaves the queue unchanged. Format workers operate on plaintext fixtures without consulting keys.
+- Session TTL defaults to 24 hours. OWNFOIL_SESSION_TTL_SECONDS accepts 1 through 31536000. Rate limits guard form login, signup and user administration. Failed Basic authentication for scrypt accounts is limited per user. General routes still need throttling. The HTTP exchange does not expose a trusted peer IP. No forwarded client IP is trusted. The keys upload accepts a single .txt or .keys payload up to 1 MiB within a 2 MiB request, writes only the configured destination with mode 0600 and reports key status. Adding or changing valid keys queues a full rescan. Repeating the same effective entries leaves the queue unchanged. Format workers operate on plaintext fixtures without consulting keys.
 
 ### Enrichment and native queries
 
@@ -94,7 +96,7 @@ For a local trial, create a private working directory and a library folder. Run 
 - Refresh searches the data directory for `titledb.json`, `titledb.json.zst`, `titledb.zip` and finally `titledb/titles.US.en.json` with the configured locale substituted. ZIP entries must be named `titles.US.en.json` or `US.en.json` at archive root. The input and decoded title limits for refresh are 128 MiB. Without local input, the worker invokes `/usr/bin/curl` for the operator-configured HTTPS source. A release base ending in `/releases/download/titledb` gets the regional Zstandard filename appended. Use trusted configuration and restrict outbound network access. Automatic checks require `OWNFOIL_AUTO_REFRESH=true` and use the configured TitleDB interval. Keep this off for offline installations.
 - Native artwork requests use `/api/media/{title}/{kind}/{position}/{size}/{hash}`. Administrators can inspect `/api/settings/local_media/usage`. Local JPEG ingestion has a 16 MiB input limit and evicts to a 512 MiB or 65,536-file cache budget. Set `OWNFOIL_FETCH_MEDIA=true` to queue missing native artwork from the allowed Nintendo and Nintendo Life HTTPS origins. The first request can receive a redirect or a miss while the worker fills the cache. Other formats remain remote. Live upstream downloads and SQLite media asset migration remain unverified.
 - GET and POST `/api/graphql` handle query documents. Bare GET serves GraphiQL, which requires external browser assets. Mutations require administrator access and same-origin POST. The live handler supports whole-library and selected-root scans, file jobs, TitleDB refresh, task cancellation, failed-task dismissal and title overrides. Pass a configured root to `scanLibrary(path: ...)` to leave the other roots alone.
-- With a nonempty shop host, use the exact Host header for Tinfoil and CyberFoil. An administrator using Basic authentication can bind the client's first nonempty Hauth. Blood stores SHA-256 digests in per-host, per-client `blood-*.hauth` files. Include them in backups. Legacy YAML Hauth bindings need separate migration.
+- With a nonempty shop host, use the exact Host header for Tinfoil and CyberFoil. An administrator using Basic authentication can bind the client's first nonempty Hauth. Blood stores SHA-256 digests in per-host, per-client `blood-*.hauth` files. Include them in backups. Existing per-client YAML bindings apply when there is no Blood override. Flat shop.hauth applies to Tinfoil only.
 
 ### Milestone 4 validation scope
 
@@ -156,3 +158,22 @@ Baseline 6a0fd3f uses the same pinned upstream revision and Blood 0.0.28. A owns
 - See [scans](docs/scans.md), [responses](docs/responses.md) and [delivery](docs/delivery.md) for fixture counts, resource use and reproduction steps. The 100k-file paginated GraphQL probe timed out after 15 seconds. Prioritize scoped data loading and repeat the query suite before approving large-library deployments. Keep the version 2 index pending profiling.
 - The [Linux package](README.md) is for local evaluation. Docker Compose configuration validation and non-root Bubblewrap startup, restart and downloads passed. The Docker socket denied access. Build the image and run `python3 tests/container.py --docker` on a Docker-enabled runner before release. Test physical clients, interactive browsers, TLS proxying and other target platforms separately.
 - Outstanding parity work includes large and encrypted formats, authentication throttling, host and media migration, token generation, transfer counters, large GET lengths, legacy settings and upstream SQL-mock coverage. No public release was published.
+
+### Compatibility follow-up after ef95b42
+
+The lead owns GraphQL performance, request dispatch, container validation and regression. A owns YAML host and media migration, B owns independent pagination tests, C owns file delivery and D owns Basic authentication throttling. Use the same frozen toolchain and upstream revision as milestone 6.
+
+### Compatibility follow-up results
+
+- The repeated scan for each known app was replaced by a logical app ID and version index. Nested title and file selections reuse snapshot indexes. Grouped owned BASE pages ordered by name or ID and direct title lookups can project just the matching title families. Other queries retain full projection. The 100,000-file page that timed out at 15 seconds returned in 143 ms. See [measurements and remaining costs](docs/responses.md).
+- Read-only legacy YAML migration now covers local media and Tinfoil and CyberFoil host bindings. Blood overrides take precedence. See [backup and recovery](docs/backup.md) for rate limiting, credential cache expiry and rotation.
+- The Linux server walks download paths relative to pinned directories, including native links. Keep the root and ancestors trusted. Large GET responses remain chunked because Blood 0.0.28 frames HTTP Pull streams that way.
+- Frozen check and build passed, as did all 226 tests. Lint still exits 1 with 16 unwired public helpers. The Docker and Bubblewrap tests use a private synthetic library and verify startup, administrator setup, a range, a full download and restart.
+
+The 28 regression programs include the paging comparison and Basic authentication checks. All 211 GraphQL and native queries, 38 public responses and 29 admin checks matched the reference. The transfer suite checked 4,294,967,467 bytes, parallel ranges, disconnects and intermediate symlink replacement. The 14-file backup rehearsal exercised rollback and confirmed that a burst of 12 invalid requests for one scrypt account produced five 401 and seven 429 responses.
+
+### Next compatibility work
+
+1. Reduce dashboard memory and time, especially with regional TitleDB feeds. Cover remaining SQL-mock timestamps, display versions, task relationships and verification metadata. Measure concurrency before introducing more caching.
+2. Add native download tokens for fresh files, transfer counters, and known-length large GET support when a compatible streaming path is available. Cover GraphQL rate limiting and plaintext account protection.
+3. Review remaining legacy settings and artwork migration, format limits, live refresh, TLS proxying, browser flows, physical clients and platform coverage. Keep the release evaluation-only pending these checks.

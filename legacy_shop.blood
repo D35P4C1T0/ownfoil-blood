@@ -1,0 +1,311 @@
+namespace ownfoil
+
+// Upstream-compatible legacy shop YAML parsing helpers (local_media.enabled and per-client host Hauth)
+// and secure per-client host/Hauth verification.
+//
+// Security invariants:
+// - Legacy YAML Hauth values are hashed immediately with SHA-256 on load; Config never holds plaintext Hauth secrets.
+// - Neither Config legacy Hauth digests nor raw secrets are serialized to /api/settings or blood-settings.json.
+// - Host scoping is strictly enforced per (client, host): Tinfoil and CyberFoil bindings never cross clients or hosts.
+// - Persisted Blood overrides (data/blood-<client>-<sha256(host)>.hauth) take precedence over legacy YAML Hauth.
+// - Symlinks, non-regular files, oversized files, and filesystem errors on Blood .hauth files fail closed (500).
+// - All digest comparisons use constant-time std.crypto.ct_eq on 64-byte hex SHA-256 digests.
+
+/// A single host-scoped legacy Hauth SHA-256 digest parsed from upstream `settings.yaml`.
+///
+/// Only the 64-character lowercase hex SHA-256 digest is stored — never the plaintext Hauth value.
+@derive(Eq)
+pub struct LegacyHostHauth {
+    pub host: str
+    pub digest_hex: str
+}
+
+/// Computes the lowercase 64-char hex SHA-256 digest of a Hauth value using existing stdlib crypto.
+pub fn legacy_hauth_digest_hex(secret: str) -> str {
+    std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(secret).view_of()))
+}
+
+priv fn legacy_hauth_upsert(
+    mut entries: Vec<LegacyHostHauth>,
+    host: str,
+    secret: str,
+    label: str,
+) fails { std.sys.IoError } {
+    if host.trim().is_empty() || secret.is_empty() || has_nul_byte(host) || has_nul_byte(secret) {
+        fail std.sys.IoError { kind: .Invalid, path: label.clone() }
+    }
+    let digest_hex = legacy_hauth_digest_hex(secret)
+    let i: u64 = 0u64
+    while i < entries.len() {
+        if entries[i].host == host {
+            entries[i].digest_hex = move digest_hex
+            return
+        }
+        i += 1u64
+    }
+    entries.push(LegacyHostHauth { host: host.clone(), digest_hex })
+}
+
+priv fn legacy_hauth_lookup(cfg: Config, client: ClientKind, host: str) -> Option<str> {
+    let entries = match client {
+        .Tinfoil => cfg.legacy_tinfoil_hauth
+        .CyberFoil => cfg.legacy_cyberfoil_hauth
+        _ => return .None
+    }
+    for entry in entries {
+        if entry.host == host {
+            return .Some(entry.digest_hex.clone())
+        }
+    }
+    .None
+}
+
+priv fn legacy_hauth_digest_matches(expected_hex: str, actual_hex: str) -> bool {
+    if expected_hex.len() != 64u64 || actual_hex.len() != 64u64 {
+        return false
+    }
+    std.crypto.ct_eq(
+        std.bytes.of_str(expected_hex).view_of(),
+        std.bytes.of_str(actual_hex).view_of(),
+    )
+}
+
+priv fn legacy_hauth_file_path(data_dir: str, client: ClientKind, host: str) -> Option<str> {
+    let label = match client {
+        .Tinfoil => "tinfoil"
+        .CyberFoil => "cyberfoil"
+        _ => return .None
+    }
+    let file = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(host).view_of()))
+    .Some(std.path.join(data_dir, "blood-$label-$file.hauth"))
+}
+
+priv enum HostHauthOutcome {
+    Allowed(Option<str>)
+    Reject(http.Response)
+}
+
+/// Verifies `Host` and per-client `Hauth` for Tinfoil and CyberFoil requests when `cfg.shop_host` is configured.
+///
+/// Precedence for `(client, host)`:
+/// 1. Persisted Blood override file `data/blood-<client>-<sha256(host)>.hauth` (symlinks/errors fail closed with 500).
+/// 2. Legacy YAML Hauth digest for `(client, host)` from `settings.yaml` (read-only; never written back).
+/// 3. Unbound: admin HTTP Basic auth (no session cookie) with non-empty `Hauth` persists a new Blood `.hauth` file.
+priv fn verify_client_host_hauth(
+    cfg: Config,
+    client: ClientKind,
+    req: http.Request,
+    accounts_state: Accounts,
+) -> HostHauthOutcome needs { std.sys.Fs, std.sys.Clock } {
+    if cfg.shop_host.is_empty() || (client != .CyberFoil && client != .Tinfoil) {
+        return .Allowed(.None)
+    }
+    let host = req.header("host") ?? ""
+    if host != cfg.shop_host {
+        return .Reject(client_error_response(client, "Incorrect URL referrer detected: $host."))
+    }
+    let .Some(hauth_path) = legacy_hauth_file_path(cfg.data_dir, client, host) else {
+        return .Reject(http.Response.empty(500))
+    }
+    let key = req.header("hauth") ?? ""
+    let actual_hex = legacy_hauth_digest_hex(key)
+    let scheme = if std.text.eq_ignore_ascii_case(req.header("x-forwarded-proto") ?? "", "https") {
+        "https"
+    } else {
+        "http"
+    }
+
+    let stat_res: Result<std.sys.Stat, std.sys.IoError> = try { std.sys.Fs.lstat(hauth_path)? }
+    match stat_res {
+        .Ok(st) => {
+            if st.kind != .File {
+                return .Reject(http.Response.empty(500))
+            }
+            let saved = std.sys.Fs.read_regular_bounded_nofollow(hauth_path, 64) ??
+                return .Reject(http.Response.empty(500))
+            if !std.crypto.ct_eq(saved.view_of(), std.bytes.of_str(actual_hex).view_of()) {
+                return .Reject(client_error_response(client, "Incorrect Hauth for URL `$host`."))
+            }
+            .Allowed(.Some("${scheme}://${host}"))
+        }
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => {
+            if legacy_hauth_lookup(cfg, client, host) is .Some(expected_hex) {
+                if !legacy_hauth_digest_matches(expected_hex, actual_hex) {
+                    return .Reject(client_error_response(client, "Incorrect Hauth for URL `$host`."))
+                }
+                return .Allowed(.Some("${scheme}://${host}"))
+            }
+            if !key.is_empty() && req.header("authorization").is_some() && session_cookie(req).is_empty() && allowed(cfg, accounts_state, req, .Admin) {
+                std.sys.Fs.make_dir_all(cfg.data_dir) ??
+                    return .Reject(client_error_response(client, "Failed to persist Hauth."))
+                std.sys.Fs.write_atomic(hauth_path, actual_hex) ??
+                    return .Reject(client_error_response(client, "Failed to persist Hauth."))
+                return .Allowed(.Some("${scheme}://${host}"))
+            }
+            .Allowed(.None)
+        }
+        .Err(_) => .Reject(http.Response.empty(500))
+    }
+}
+
+// --- YAML helpers for local_media and per-client hauth maps ---
+
+/// Splits a YAML mapping line into `(raw_key, raw_val)` while respecting quoted keys and `host:port` keys.
+priv fn split_yaml_mapping_entry(line: str) -> Option<(str, str)> {
+    let in_double = false
+    let in_single = false
+    let escaped = false
+    let i: u64 = 0u64
+    while i < line.len() {
+        let b = line.byte(i)
+        if in_double {
+            if escaped {
+                escaped = false
+            } else if b == '\\' {
+                escaped = true
+            } else if b == '"' {
+                in_double = false
+            }
+        } else if in_single {
+            if b == '\'' {
+                if i + 1u64 < line.len() && line.byte(i + 1u64) == '\'' {
+                    i += 2u64
+                    continue
+                }
+                in_single = false
+            }
+        } else {
+            if b == '"' {
+                in_double = true
+            } else if b == '\'' {
+                in_single = true
+            } else if b == ':' {
+                let at_end = i + 1u64 == line.len()
+                let next_ws = !at_end && (line.byte(i + 1u64) == ' ' || line.byte(i + 1u64) == '\t')
+                let after_quote = i > 0u64 && (line.byte(i - 1u64) == '"' || line.byte(i - 1u64) == '\'')
+                if at_end || next_ws || after_quote {
+                    let k = line[0..i].trim()
+                    let v = if at_end { "" } else { line[i + 1u64..line.len()].trim() }
+                    return .Some((k, v))
+                }
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Parses a flat YAML flow mapping `{k1: v1, k2: v2}` into unquoted `(key, value)` pairs.
+priv fn parse_yaml_flow_map(label: str, raw: str) -> Vec<(str, str)> fails { std.sys.IoError } {
+    let s = raw.trim()
+    if s.len() < 2u64 || !s.starts_with("{") || !s.ends_with("}") {
+        fail std.sys.IoError { kind: .Invalid, path: label.clone() }
+    }
+    let inner = s[1u64..s.len() - 1u64].trim()
+    let out: Vec<(str, str)> = []
+    if inner.is_empty() {
+        return out
+    }
+
+    let in_double = false
+    let in_single = false
+    let escaped = false
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= inner.len() {
+        let at_end = i == inner.len()
+        let is_sep = false
+        if !at_end {
+            let b = inner.byte(i)
+            if in_double {
+                if escaped {
+                    escaped = false
+                } else if b == '\\' {
+                    escaped = true
+                } else if b == '"' {
+                    in_double = false
+                }
+            } else if in_single {
+                if b == '\'' {
+                    if i + 1u64 < inner.len() && inner.byte(i + 1u64) == '\'' {
+                        i += 2u64
+                        continue
+                    }
+                    in_single = false
+                }
+            } else {
+                if b == '"' {
+                    in_double = true
+                } else if b == '\'' {
+                    in_single = true
+                } else if b == '{' || b == '}' || b == '[' || b == ']' {
+                    fail std.sys.IoError { kind: .Invalid, path: label.clone() }
+                } else if b == ',' {
+                    is_sep = true
+                }
+            }
+        }
+        if at_end || is_sep {
+            if at_end && (in_double || in_single || escaped) {
+                fail std.sys.IoError { kind: .Invalid, path: label.clone() }
+            }
+            let part = inner[start..i].trim()
+            if part.is_empty() {
+                // Allow a single trailing comma before `}`, reject leading/empty segments.
+                if !(at_end && !out.is_empty()) {
+                    fail std.sys.IoError { kind: .Invalid, path: label.clone() }
+                }
+            } else {
+                let .Some(pair) = split_yaml_mapping_entry(part) else {
+                    fail std.sys.IoError { kind: .Invalid, path: label.clone() }
+                }
+                if pair.0.is_empty() || pair.1.is_empty() {
+                    fail std.sys.IoError { kind: .Invalid, path: label.clone() }
+                }
+                let k = parse_yaml_scalar(label, pair.0)?
+                let v = parse_yaml_scalar(label, pair.1)?
+                out.push((move k, move v))
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn parse_yaml_local_media_inline(label: str, raw: str, current: bool) -> bool fails { std.sys.IoError } {
+    let entries = parse_yaml_flow_map(label, raw)?
+    let enabled = current
+    for entry in entries {
+        if entry.0 == "enabled" {
+            enabled = parse_bool_value("local_media.enabled", entry.1)?
+        }
+    }
+    enabled
+}
+
+priv fn parse_yaml_hauth_inline(
+    mut entries: Vec<LegacyHostHauth>,
+    label: str,
+    raw: str,
+) fails { std.sys.IoError } {
+    let pairs = parse_yaml_flow_map(label, raw)?
+    for pair in pairs {
+        legacy_hauth_upsert(mut entries, pair.0, pair.1, label)?
+    }
+}
+
+priv fn yaml_hauth_path_label(keys: Vec<str>) -> Option<str> {
+    if keys.len() == 2u64 && keys[0] == "shop" && keys[1] == "hauth" {
+        return .Some("shop.hauth")
+    }
+    if keys.len() == 4u64 && keys[0] == "shop" && keys[1] == "clients" && keys[3] == "hauth" {
+        if keys[2] == "tinfoil" {
+            return .Some("shop.clients.tinfoil.hauth")
+        }
+        if keys[2] == "cyberfoil" {
+            return .Some("shop.clients.cyberfoil.hauth")
+        }
+    }
+    .None
+}

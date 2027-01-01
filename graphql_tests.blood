@@ -549,3 +549,30 @@ test "graphql depth limit, block strings, unicode search, filters, and fallback 
         assert gd_str_or(gd_obj_get(gd_obj_get(gql_test_json(raw_res), "data"), "__typename"), "") == "Query"
     }
 }
+
+test "graphql scoped pages retain title families and original file offsets" {
+    provide { std.sys.MemFs } {
+        let cfg = gql_fixture_cfg()
+        let games = gql_fixture_games()
+        games[3].id = 0u64
+        let records = gql_fixture_records()
+        let args = std.json.Value.parse(r#"{"owned":true,"groupByAppId":true,"appType":["BASE"],"pageSize":1,"orderBy":{"field":"NAME"}}"#) ?? .Null
+        let first = graph_data_build(cfg, games, records, "", true, true, NativeLinks {}, args)
+        assert first.scoped_total == .Some(2u64)
+        assert first.files.len() == 3u64
+        let next = gd_obj_set(args, "page", gd_u64(2u64))
+        let second = graph_data_build(cfg, games, records, "", true, true, NativeLinks {}, next)
+        assert second.scoped_total == .Some(2u64)
+        assert second.files.len() == 1u64
+        assert gd_obj_get(second.files[0], "id") == gd_str("4")
+
+        // A shared file may expose another title through a nested backlink.
+        games[0].contents = [
+            ArchiveApp { title_id: "0100000000010000", kind: "base", version: 0u64 }
+            ArchiveApp { title_id: "0100000000020000", kind: "base", version: 0u64 }
+        ]
+        let shared = graph_data_build(cfg, games, records, "", true, true, NativeLinks {}, next)
+        assert shared.scoped_total.is_none()
+        assert shared.files.len() == games.len()
+    }
+}

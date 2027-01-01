@@ -780,7 +780,12 @@ priv fn gql_resolve_field(
         }
         return match field {
             "titles" => graph_select(ctx.data.titles, args, "Title", ctx.data, true)
-            "apps" => graph_select(ctx.data.apps, args, "App", ctx.data, true)
+            "apps" => if ctx.data.scoped_total is .Some(total) {
+                let items = graph_select(ctx.data.apps, args, "App", ctx.data, false)
+                gd_obj_from_pairs([("total", gd_u64(total)), ("items", move items)])
+            } else {
+                graph_select(ctx.data.apps, args, "App", ctx.data, true)
+            }
             "files" => graph_select(
                 if ctx.data.can_admin { ctx.data.files } else { [] },
                 args,
@@ -874,9 +879,9 @@ priv fn gql_resolve_field(
     if owner == "Title" && field == "apps" {
         let parent_tid = gd_str_or(gd_obj_get(parent, "titleId"), "")
         let matched: Vec<std.json.Value> = []
-        for a in ctx.data.apps {
-            if gd_str_or(gd_obj_get(a, "titleId"), "") == parent_tid {
-                matched.push(a.clone())
+        if ctx.data.apps_by_title.get_view(parent_tid) is .Some(indices) {
+            for idx in indices.to_owned() {
+                matched.push(ctx.data.apps[idx].clone())
             }
         }
         let selected = graph_select(matched, args, "App", ctx.data, false)
@@ -945,9 +950,9 @@ priv fn gql_resolve_field(
         }
         let fids = gd_list_items(gd_obj_get(parent, "_fileIds"))
         let matched: Vec<std.json.Value> = []
-        for f in ctx.data.files {
-            if gd_list_contains(fids, gd_obj_get(f, "id")) {
-                matched.push(gd_mark(f, "_backlink"))
+        for fid in fids {
+            if ctx.data.files_by_id.get_view(gd_str_or(fid, "")) is .Some(idx) {
+                matched.push(gd_mark(ctx.data.files[idx], "_backlink"))
             }
         }
         return graph_select(matched, args, "File", ctx.data, false)
@@ -1192,7 +1197,19 @@ priv fn graphql_execute(
         return (is_mutation, gql_encode_result(.Null, [move e]))
     }
 
-    let data = graph_data_build(cfg, games, records, activity_json, can_admin, can_shop, native)
+    let scope_args: std.json.Value = .Null
+    if can_shop && !is_mutation && op.selections.len() == 1 {
+        if op.selections[0] is .Field { field } {
+            if field.name == "apps" || field.name == "title" {
+                if gql_schema_get_field(schema, root_type, field.name) is .Some(def) {
+                    if (try gql_coerce_field_args(schema, def, field.args, vars, declared_vars, field.loc)) is .Ok(args) {
+                        scope_args = move args
+                    }
+                }
+            }
+        }
+    }
+    let data = graph_data_build(cfg, games, records, activity_json, can_admin, can_shop, native, scope_args)
     let ctx = GqlExecCtx {
         schema: move schema
         data: move data

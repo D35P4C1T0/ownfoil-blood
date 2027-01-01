@@ -1,0 +1,299 @@
+namespace ownfoil
+
+// Tests for upstream YAML local_media.enabled and per-client legacy host Hauth handling.
+
+test "legacy_shop: YAML local_media.enabled parses block, inline, defaults, and rejects invalid values" {
+    // Block mapping false + inline flow mapping true/false + empty flow mapping default.
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/app/config")?
+        std.sys.Fs.write_atomic(
+            "/app/config/settings.yaml",
+            std.bytes.of_str("local_media:\n  enabled: false\n").view_of(),
+        )?
+        let cfg = config()?
+        assert !cfg.local_media_enabled
+
+        std.sys.Fs.write_atomic(
+            "/app/config/settings.yaml",
+            std.bytes.of_str("local_media: {enabled: false}\n").view_of(),
+        )?
+        assert !config()?.local_media_enabled
+
+        std.sys.Fs.write_atomic(
+            "/app/config/settings.yaml",
+            std.bytes.of_str("local_media: { enabled: true }\n").view_of(),
+        )?
+        assert config()?.local_media_enabled
+
+        std.sys.Fs.write_atomic(
+            "/app/config/settings.yaml",
+            std.bytes.of_str("local_media: {}\n").view_of(),
+        )?
+        assert config()?.local_media_enabled
+    }
+
+    // Invalid values fail closed.
+    for bad in [
+        "local_media:\n  enabled: bogus\n",
+        "local_media: {enabled: bogus}\n",
+        "local_media: bogus\n",
+        "local_media:\n  enabled:\n",
+        "local_media:\n  - false\n",
+    ] {
+        let failed = try {
+            let _ = parse_yaml_settings("fixture", bad)?
+            false
+        } catch {
+            std.sys.IoError { kind: .Invalid, .. } => true
+            std.sys.IoError { .. } => false
+        }
+        assert failed
+    }
+}
+
+test "legacy_shop: persisted blood-settings.json overrides YAML local_media.enabled while leaving YAML untouched" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/app/config")?
+        std.sys.Fs.make_dir_all("/app/data")?
+        std.sys.Fs.make_dir_all("/lib")?
+        let yaml_src = "library:\n  paths:\n    - /lib\nlocal_media:\n  enabled: false\n"
+        std.sys.Fs.write_atomic("/app/config/settings.yaml", std.bytes.of_str(yaml_src).view_of())?
+
+        // Without blood-settings.json, YAML local_media.enabled: false takes effect.
+        let admin0 = administration(config()?)?
+        assert !admin0.cfg.local_media_enabled
+
+        // Persisted Blood override (media: true) wins over YAML local_media.enabled: false.
+        std.sys.Fs.write_atomic(
+            "/app/data/blood-settings.json",
+            std.bytes.of_str("{\"media\":true}").view_of(),
+        )?
+        let admin1 = administration(config()?)?
+        assert admin1.cfg.local_media_enabled
+
+        // Persisted Blood override without media field preserves YAML local_media.enabled: false.
+        std.sys.Fs.write_atomic(
+            "/app/data/blood-settings.json",
+            std.bytes.of_str("{\"motd\":\"Override MOTD\"}").view_of(),
+        )?
+        let admin2 = administration(config()?)?
+        assert !admin2.cfg.local_media_enabled
+        assert admin2.cfg.motd == "Override MOTD"
+    }
+}
+
+test "legacy_shop: YAML per-client host hauth stores digests only, migrates flat shop.hauth to tinfoil only, and supports host:port" {
+    let yaml_nested = r#"shop:
+  host: 'shop.example.org:8465'
+  clients:
+    tinfoil:
+      enabled: true
+      encrypt: false
+      hauth:
+        'shop.example.org:8465': tf-secret-1
+        alt.example.org:8465: tf-secret-2
+      clientCertKey: super-private-cert
+    cyberfoil:
+      enabled: true
+      hauth: {shop.example.org:8465: cf-secret-1}
+  hauth:
+    shop.example.org:8465: ignored-legacy-flat
+"#
+    let parsed = parse_yaml_settings("fixture", yaml_nested)?
+    assert parsed.tinfoil_hauth.len() == 2u64
+    assert parsed.tinfoil_hauth[0].host == "shop.example.org:8465"
+    assert parsed.tinfoil_hauth[0].digest_hex == legacy_hauth_digest_hex("tf-secret-1")
+    assert !parsed.tinfoil_hauth[0].digest_hex.contains("tf-secret-1")
+    assert parsed.tinfoil_hauth[1].host == "alt.example.org:8465"
+    assert parsed.tinfoil_hauth[1].digest_hex == legacy_hauth_digest_hex("tf-secret-2")
+    assert parsed.cyberfoil_hauth.len() == 1u64
+    assert parsed.cyberfoil_hauth[0].host == "shop.example.org:8465"
+    assert parsed.cyberfoil_hauth[0].digest_hex == legacy_hauth_digest_hex("cf-secret-1")
+    assert !parsed.cyberfoil_hauth[0].digest_hex.contains("cf-secret-1")
+
+    // Legacy flat shop.hauth migrates exclusively to tinfoil when shop.clients.tinfoil.hauth is absent.
+    let yaml_flat = r#"shop:
+  encrypt: false
+  hauth:
+    example.org: flat-secret
+"#
+    let flat = parse_yaml_settings("fixture", yaml_flat)?
+    assert flat.tinfoil_hauth.len() == 1u64
+    assert flat.tinfoil_hauth[0].host == "example.org"
+    assert flat.tinfoil_hauth[0].digest_hex == legacy_hauth_digest_hex("flat-secret")
+    assert flat.cyberfoil_hauth.is_empty()
+
+    // Explicit empty shop.clients.tinfoil.hauth: {} suppresses flat shop.hauth (matches upstream or_insert).
+    let yaml_empty_override = r#"shop:
+  hauth:
+    example.org: flat-secret
+  clients:
+    tinfoil:
+      hauth: {}
+"#
+    let overridden = parse_yaml_settings("fixture", yaml_empty_override)?
+    assert overridden.tinfoil_hauth.is_empty()
+
+    // Malformed hauth forms fail closed without leaking secrets in error path.
+    for bad in [
+        "shop:\n  clients:\n    tinfoil:\n      hauth: scalar-not-a-map\n",
+        "shop:\n  clients:\n    cyberfoil:\n      hauth: scalar-not-a-map\n",
+        "shop:\n  hauth: scalar-not-a-map\n",
+        "shop:\n  clients:\n    tinfoil:\n      hauth:\n        shop.local: \"\"\n",
+        "shop:\n  clients:\n    tinfoil:\n      hauth:\n        shop.local:\n",
+        "shop:\n  clients:\n    tinfoil:\n      hauth:\n        - shop.local\n",
+    ] {
+        let ok_err = try {
+            let _ = parse_yaml_settings("fixture", bad)?
+            false
+        } catch {
+            std.sys.IoError { kind: .Invalid, path } =>
+                !path.contains("scalar-not-a-map") && !path.contains("shop.local")
+            std.sys.IoError { .. } => false
+        }
+        assert ok_err
+    }
+}
+
+test "legacy_shop: per-client YAML hauth enforces host/client scoping, redaction, and Blood .hauth precedence" {
+    provide { OpenSsl, std.sys.Env.Test, std.sys.MemFs(), std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("/app/config")?
+        std.sys.Fs.make_dir_all("/app/data")?
+        std.sys.Fs.make_dir_all("/lib")?
+        let yaml = r#"library:
+  paths:
+    - /lib
+local_media:
+  enabled: false
+shop:
+  host: legacy.test
+  public: false
+  encrypt: false
+  clients:
+    tinfoil:
+      enabled: true
+      encrypt: false
+      hauth:
+        legacy.test: tf-yaml-secret
+        other.test: tf-other-secret
+      clientCertKey: private-cert-material
+    cyberfoil:
+      enabled: true
+      hauth:
+        legacy.test: cf-yaml-secret
+"#
+        std.sys.Fs.write_atomic("/app/config/settings.yaml", std.bytes.of_str(yaml).view_of())?
+
+        let cfg = config()?
+        cfg.users = [
+            AuthUser { username: "admin", password: "secret", admin_access: true, shop_access: true, backup_access: true }
+            AuthUser { username: "shopper", password: "secret", admin_access: false, shop_access: true, backup_access: false }
+        ]
+        // /api/settings JSON must not leak legacy YAML Hauth values, digests, or clientCertKey.
+        let sj = settings_json(cfg)
+        assert !sj.contains("tf-yaml-secret")
+        assert !sj.contains("cf-yaml-secret")
+        assert !sj.contains("private-cert-material")
+        assert !sj.contains(legacy_hauth_digest_hex("tf-yaml-secret"))
+        assert sj.contains("\"local_media\":{\"enabled\":false}")
+
+        let games: Vec<Game> = [client_single_archive_game(1u64)]
+        let db = titledb_empty()
+        let acct = Accounts { path: "/app/data/blood-users.json", local: [], bootstrap: false }
+        let sec = ""
+        let admin_auth = "Authorization: Basic YWRtaW46c2VjcmV0\r\n"
+        let shop_auth = "Authorization: Basic c2hvcHBlcjpzZWNyZXQ=\r\n"
+
+        // 1. CyberFoil matches its own YAML Hauth and gets referrer without writing a Blood .hauth file.
+        let cf_ok = shop_reply(cfg, games, client_test_req(
+            "GET / HTTP/1.1\r\nHost: legacy.test\r\nX-Forwarded-Proto: https\r\nUser-Agent: cyberfoil\r\n${shop_auth}${client_tinfoil_header_block("cf-yaml-secret")}\r\n",
+            18u32,
+        ), "", mut sec, db, acct)
+        assert cf_ok.status == 200u16
+        assert gd_str_or(gd_obj_get(gql_test_json(cf_ok), "referrer"), "") == "https://legacy.test"
+        let cf_path = legacy_hauth_file_path(cfg.data_dir, .CyberFoil, "legacy.test") ?? ""
+        assert !std.sys.Fs.exists(cf_path)?
+
+        // 2. Per-client isolation: CyberFoil presenting Tinfoil's YAML Hauth is rejected (even as admin).
+        let cf_cross = shop_reply(cfg, games, client_test_req(
+            "GET / HTTP/1.1\r\nHost: legacy.test\r\nUser-Agent: cyberfoil\r\n${admin_auth}${client_tinfoil_header_block("tf-yaml-secret")}\r\n",
+            18u32,
+        ), "", mut sec, db, acct)
+        let cf_cross_err = gd_str_or(gd_obj_get(gql_test_json(cf_cross), "error"), "")
+        assert cf_cross_err.contains("Incorrect Hauth")
+        assert !cf_cross_err.contains("cf-yaml-secret") && !cf_cross_err.contains("tf-yaml-secret")
+
+        // 3. Tinfoil matches its own YAML Hauth and rejects CyberFoil's YAML Hauth and empty Hauth.
+        let tf_ok = shop_reply(cfg, games, client_test_req(
+            "GET / HTTP/1.1\r\nHost: legacy.test\r\n${shop_auth}${client_tinfoil_header_block("tf-yaml-secret")}\r\n",
+            18u32,
+        ), "", mut sec, db, acct)
+        assert gd_str_or(gd_obj_get(gql_test_json(tf_ok), "referrer"), "") == "http://legacy.test"
+
+        let tf_cross = shop_reply(cfg, games, client_test_req(
+            "GET / HTTP/1.1\r\nHost: legacy.test\r\n${admin_auth}${client_tinfoil_header_block("cf-yaml-secret")}\r\n",
+            18u32,
+        ), "", mut sec, db, acct)
+        assert gd_str_or(gd_obj_get(gql_test_json(tf_cross), "error"), "").contains("Incorrect Hauth")
+
+        let tf_empty = shop_reply(cfg, games, client_test_req(
+            "GET / HTTP/1.1\r\nHost: legacy.test\r\n${admin_auth}${client_tinfoil_header_block("")}\r\n",
+            18u32,
+        ), "", mut sec, db, acct)
+        assert gd_str_or(gd_obj_get(gql_test_json(tf_empty), "error"), "").contains("Incorrect Hauth")
+
+        // 4. Persisted Blood .hauth file overrides legacy YAML Hauth for that (client, host).
+        std.sys.Fs.write_atomic(cf_path, legacy_hauth_digest_hex("cf-blood-override"))?
+        let cf_old = shop_reply(cfg, games, client_test_req(
+            "GET / HTTP/1.1\r\nHost: legacy.test\r\nUser-Agent: cyberfoil\r\n${shop_auth}${client_tinfoil_header_block("cf-yaml-secret")}\r\n",
+            18u32,
+        ), "", mut sec, db, acct)
+        assert gd_str_or(gd_obj_get(gql_test_json(cf_old), "error"), "").contains("Incorrect Hauth")
+
+        let cf_new = shop_reply(cfg, games, client_test_req(
+            "GET / HTTP/1.1\r\nHost: legacy.test\r\nUser-Agent: cyberfoil\r\n${shop_auth}${client_tinfoil_header_block("cf-blood-override")}\r\n",
+            18u32,
+        ), "", mut sec, db, acct)
+        assert gd_str_or(gd_obj_get(gql_test_json(cf_new), "referrer"), "") == "http://legacy.test"
+
+        // Tinfoil still uses its own YAML Hauth (Blood CyberFoil override never affects Tinfoil).
+        let tf_still = shop_reply(cfg, games, client_test_req(
+            "GET / HTTP/1.1\r\nHost: legacy.test\r\n${shop_auth}${client_tinfoil_header_block("tf-yaml-secret")}\r\n",
+            18u32,
+        ), "", mut sec, db, acct)
+        assert gd_str_or(gd_obj_get(gql_test_json(tf_still), "referrer"), "") == "http://legacy.test"
+
+        // 5. Host scoping: switching shop_host to new.test does not inherit legacy.test or other.test Hauth.
+        let moved_cfg = cfg.clone()
+        moved_cfg.shop_host = "new.test"
+        let moved_unbound = shop_reply(moved_cfg, games, client_test_req(
+            "GET / HTTP/1.1\r\nHost: new.test\r\nUser-Agent: cyberfoil\r\n${shop_auth}${client_tinfoil_header_block("any")}\r\n",
+            18u32,
+        ), "", mut sec, db, acct)
+        let moved_json = gql_test_json(moved_unbound)
+        assert !gd_obj_has(moved_json, "error") && !gd_obj_has(moved_json, "referrer")
+
+        // Switching shop_host to other.test picks up Tinfoil's other.test YAML binding, not legacy.test.
+        let other_cfg = cfg.clone()
+        other_cfg.shop_host = "other.test"
+        let other_wrong = shop_reply(other_cfg, games, client_test_req(
+            "GET / HTTP/1.1\r\nHost: other.test\r\n${shop_auth}${client_tinfoil_header_block("tf-yaml-secret")}\r\n",
+            18u32,
+        ), "", mut sec, db, acct)
+        assert gd_str_or(gd_obj_get(gql_test_json(other_wrong), "error"), "").contains("Incorrect Hauth")
+        let other_ok = shop_reply(other_cfg, games, client_test_req(
+            "GET / HTTP/1.1\r\nHost: other.test\r\n${shop_auth}${client_tinfoil_header_block("tf-other-secret")}\r\n",
+            18u32,
+        ), "", mut sec, db, acct)
+        assert gd_str_or(gd_obj_get(gql_test_json(other_ok), "referrer"), "") == "http://other.test"
+
+        // 6. Non-regular Blood .hauth entry (directory) fails closed with 500 rather than falling back to YAML.
+        let tf_path = legacy_hauth_file_path(cfg.data_dir, .Tinfoil, "legacy.test") ?? ""
+        std.sys.Fs.make_dir_all(tf_path)?
+        let tf_bad_file = shop_reply(cfg, games, client_test_req(
+            "GET / HTTP/1.1\r\nHost: legacy.test\r\n${shop_auth}${client_tinfoil_header_block("tf-yaml-secret")}\r\n",
+            18u32,
+        ), "", mut sec, db, acct)
+        assert tf_bad_file.status == 500u16
+    }
+}

@@ -1,0 +1,71 @@
+namespace ownfoil
+
+/// A single root may only need one title family or a page of owned bases.
+/// Keep the original file offsets so fallback IDs and file ranking are stable.
+priv struct GraphScope {
+    priv offsets: Vec<u64>
+    priv total: Option<u64>
+}
+
+priv fn graph_scope(
+    args: std.json.Value,
+    games: Vec<Game>,
+    titles: Vec<std.json.Value>,
+    title_index: Map<str, u64>,
+) -> Option<GraphScope> {
+    if args.is_null() { return .None }
+    let detail = gd_obj_get(args, "titleId").as_str()
+    let order = gd_obj_get(args, "orderBy")
+    let field = gd_str_or(gd_obj_get(order, "field"), "ID")
+    if detail.is_none() {
+        let types = gd_list_items(gd_obj_get(args, "appType"))
+        if types.len() != 1 || gd_str_or(types[0], "") != "BASE"
+            || !gd_bool_or(gd_obj_get(args, "owned"), false)
+            || !gd_bool_or(gd_obj_get(args, "groupByAppId"), false)
+            || !gd_obj_get(args, "filter").is_null()
+            || !gd_obj_get(args, "complete").is_null()
+            || !gd_obj_get(args, "upToDate").is_null()
+            || (field != "ID" && field != "NAME") { return .None }
+    }
+    let search = std.text.lower(gd_str_or(gd_obj_get(args, "search"), ""))
+    let families: Vec<str> = Vec.with_capacity(games.len())
+    let seen: Set<str> = Set.new()
+    let keys: Vec<GdKeyedRow> = []
+    for i in 0..games.len() {
+        let family = ""
+        for item in gd_game_identities(games[i]) {
+            let id = item.title_id
+            // Cross-title bundles and inconsistent IDs require the full graph.
+            if !gd_is_hex_16(id) || classify_title_id_str(.Some(id.clone())) != item.kind { return .None }
+            let base = derive_base_title_id(item.kind, .Some(id.clone())) ?? id.clone()
+            if !family.is_empty() && family != base { return .None }
+            family = move base
+            if detail.is_some() || item.kind != "base" || !seen.insert(id.clone()) { continue }
+            let name: std.json.Value = if title_index.get_view(id) is .Some(idx) {
+                gd_obj_get(titles[idx], "name")
+            } else { .Null }
+            if !gd_contains_ignore_case(id, search) && !gd_contains_ignore_case(gd_str_or(name, ""), search) {
+                continue
+            }
+            let sort_key = if field == "NAME" { gd_sort_key_from_value(name) } else { gd_sort_key_from_value(gd_str(id.clone())) }
+            keys.push(GdKeyedRow { sort_key, tie_key: .Str { v: id.clone() }, idx: i })
+        }
+        families.push(move family)
+    }
+    let selected: Set<str> = Set.new()
+    if detail is .Some(id) {
+        let _ = selected.insert(std.text.ascii_upper_str(id.trim()))
+    } else {
+        let desc = gd_str_or(gd_obj_get(order, "direction"), "ASC") == "DESC"
+        keys.sort_by { (a: GdKeyedRow, b: GdKeyedRow) -> Ordering => gd_cmp_keyed(a, b, desc) }
+        let (start, end) = gd_page_bounds(args, "App", keys.len())
+        for i in start..end {
+            let _ = selected.insert(families[keys[i].idx].clone())
+        }
+    }
+    let offsets: Vec<u64> = []
+    for i in 0..families.len() {
+        if selected.contains(families[i]) { offsets.push(i) }
+    }
+    .Some(GraphScope { offsets, total: if detail.is_some() { .None } else { .Some(keys.len()) } })
+}

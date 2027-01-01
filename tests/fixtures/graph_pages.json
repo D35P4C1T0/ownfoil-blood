@@ -1,0 +1,1411 @@
+{
+  "version": 1,
+  "description": "Deterministic 120-file fixture exercising grouped owned BASE GraphQL pages, NAME ties, multi-version BASE, multi-content PFS0 bundles, orphan updates/DLCs, unrecognized titles, coverage flags, auth, and invalidation.",
+  "expected": {
+    "total_files": 120,
+    "owned_base_groups": 72,
+    "owned_base_rows": 75,
+    "unowned_base_groups": 3,
+    "unrecognized_owned_base": 6,
+    "outdated_owned_base": 2,
+    "incomplete_owned_base": 2,
+    "tie_clusters": {
+      "echo twin": [
+        "0100000000010000",
+        "0100000000020000",
+        "0100000000030000"
+      ],
+      "cobalt horizon": [
+        "0100000000040000",
+        "0100000000050000",
+        "0100000000060000"
+      ],
+      "007 zero": [
+        "0100000000070000",
+        "0100000000080000"
+      ],
+      "mirror frontier": [
+        "0100000000280000",
+        "0100000000370000"
+      ],
+      "zenith drift": [
+        "01000000002D0000",
+        "0100000000410000"
+      ]
+    },
+    "multiver_alpha_id": "01000000000D0000",
+    "multiver_beta_id": "01000000000E0000",
+    "bundle_dual_id": "01000000000F0000",
+    "bundle_only_id": "0100000000100000",
+    "compressed_pref_id": "0100000000110000",
+    "orphan_ids": [
+      "0100000000120000",
+      "0100000000130000",
+      "0100000000140000"
+    ],
+    "unrecognized_ids": [
+      "0100000000150000",
+      "0100000000160000",
+      "0100000000170000",
+      "0100000000180000",
+      "0100000000190000",
+      "01000000001A0000"
+    ],
+    "outdated_id": "01000000001B0000",
+    "incomplete_id": "01000000001C0000",
+    "both_missing_id": "01000000001D0000"
+  },
+  "files": [
+    {
+      "path": "ties/Echo Twin 0 [0100000000010000][v0].nsp",
+      "size": 1200
+    },
+    {
+      "path": "ties/Echo Twin 1 [0100000000020000][v0].xci",
+      "size": 1500
+    },
+    {
+      "path": "ties/Echo Twin 2 [0100000000030000][v0].nsz",
+      "size": 900
+    },
+    {
+      "path": "ties/Echo Twin 0 Upd [0100000000010800][v65536].nsp",
+      "size": 400
+    },
+    {
+      "path": "ties/Echo Twin 1 Upd1 [0100000000020800][v65536].nsp",
+      "size": 300
+    },
+    {
+      "path": "ties/Echo Twin 1 Upd2 [0100000000020800][v131072].nsp",
+      "size": 500
+    },
+    {
+      "path": "ties/Cobalt 4 [0100000000040000][v0].nsp",
+      "size": 1100
+    },
+    {
+      "path": "ties/Cobalt 5 [0100000000050000][v0].nsp",
+      "size": 1150
+    },
+    {
+      "path": "ties/Cobalt 6 [0100000000060000][v0].xci",
+      "size": 1250
+    },
+    {
+      "path": "ties/Cobalt 5 Upd [0100000000050800][v65536].nsp",
+      "size": 410
+    },
+    {
+      "path": "ties/Cobalt 6 Dlc [0100000000061001][v0].nsp",
+      "size": 220
+    },
+    {
+      "path": "ties/Num 7 [0100000000070000][v0].nsp",
+      "size": 1010
+    },
+    {
+      "path": "ties/Num 8 [0100000000080000][v0].nsp",
+      "size": 1020
+    },
+    {
+      "path": "ties/Num 9 [0100000000090000][v0].nsp",
+      "size": 1030
+    },
+    {
+      "path": "ties/Uni 10 [01000000000A0000][v0].nsp",
+      "size": 1310
+    },
+    {
+      "path": "ties/Uni 11 [01000000000B0000][v0].nsp",
+      "size": 1320
+    },
+    {
+      "path": "ties/Uni 12 [01000000000C0000][v0].nsp",
+      "size": 1330
+    },
+    {
+      "path": "versions/MultiVer Alpha v0 [01000000000D0000][v0].nsp",
+      "size": 2000
+    },
+    {
+      "path": "versions/MultiVer Alpha v65536 [01000000000D0000][v65536].nsz",
+      "size": 1800
+    },
+    {
+      "path": "versions/MultiVer Alpha Upd [01000000000D0800][v131072].nsp",
+      "size": 600
+    },
+    {
+      "path": "versions/MultiVer Beta v0 [01000000000E0000][v0].nsp",
+      "size": 2200
+    },
+    {
+      "path": "versions/MultiVer Beta v65536 [01000000000E0000][v65536].nsp",
+      "size": 2400
+    },
+    {
+      "path": "versions/MultiVer Beta v131072 [01000000000E0000][v131072].xci",
+      "size": 2600
+    },
+    {
+      "path": "bundles/Bundle Dual Multi.nsp",
+      "pfs_members": [
+        {
+          "name": "Base [01000000000F0000][v0].nca",
+          "size": 512
+        },
+        {
+          "name": "Update [01000000000F0800][v65536].nca",
+          "size": 256
+        },
+        {
+          "name": "Dlc [01000000000F1001][v0].nca",
+          "size": 128
+        }
+      ]
+    },
+    {
+      "path": "bundles/Bundle Dual Single [01000000000F0000][v0].nsp",
+      "size": 4444
+    },
+    {
+      "path": "bundles/Bundle Dual Upd [01000000000F0800][v131072].nsp",
+      "size": 777
+    },
+    {
+      "path": "bundles/Bundle Only Pack.nsp",
+      "pfs_members": [
+        {
+          "name": "Base [0100000000100000][v0].nca",
+          "size": 640
+        },
+        {
+          "name": "Update [0100000000100800][v196608].nca",
+          "size": 320
+        },
+        {
+          "name": "Dlc [0100000000101001][v0].nca",
+          "size": 160
+        }
+      ]
+    },
+    {
+      "path": "bundles/Compressed Pref [0100000000110000][v0].nsp",
+      "size": 5000
+    },
+    {
+      "path": "bundles/Compressed Pref [0100000000110000][v0].nsz",
+      "size": 3333
+    },
+    {
+      "path": "orphans/Orphan Upd1 [0100000000120800][v65536].nsp",
+      "size": 510
+    },
+    {
+      "path": "orphans/Orphan Upd2 [0100000000120800][v131072].nsp",
+      "size": 520
+    },
+    {
+      "path": "orphans/Orphan Dlc [0100000000131001][v0].nsp",
+      "size": 530
+    },
+    {
+      "path": "orphans/Orphan Unrec Upd [0100000000140800][v65536].nsp",
+      "size": 540
+    },
+    {
+      "path": "unrecognized/Mystery 21 [0100000000150000][v0].nsp",
+      "size": 1421
+    },
+    {
+      "path": "unrecognized/Mystery 22 [0100000000160000][v0].nsp",
+      "size": 1422
+    },
+    {
+      "path": "unrecognized/Mystery 23 [0100000000170000][v0].nsp",
+      "size": 1423
+    },
+    {
+      "path": "unrecognized/Mystery 24 [0100000000180000][v0].nsp",
+      "size": 1424
+    },
+    {
+      "path": "unrecognized/Mystery 25 [0100000000190000][v0].nsp",
+      "size": 1425
+    },
+    {
+      "path": "unrecognized/Mystery 26 [01000000001A0000][v0].nsp",
+      "size": 1426
+    },
+    {
+      "path": "unrecognized/Mystery 21 Upd [0100000000150800][v65536].nsp",
+      "size": 310
+    },
+    {
+      "path": "unrecognized/Mystery 24 Upd [0100000000180800][v131072].nsp",
+      "size": 340
+    },
+    {
+      "path": "coverage/Outdated Game [01000000001B0000][v0].nsp",
+      "size": 2100
+    },
+    {
+      "path": "coverage/Outdated Game Upd [01000000001B0800][v65536].nsp",
+      "size": 610
+    },
+    {
+      "path": "coverage/Incomplete Game [01000000001C0000][v0].nsp",
+      "size": 2200
+    },
+    {
+      "path": "coverage/Incomplete Game Dlc1 [01000000001C1001][v0].nsp",
+      "size": 320
+    },
+    {
+      "path": "coverage/Both Missing [01000000001D0000][v0].nsp",
+      "size": 2300
+    },
+    {
+      "path": "bulk/b0/Amber Chronicle 00 [01000000001E0000][v0].nsp",
+      "size": 1000
+    },
+    {
+      "path": "bulk/b0/Amber Chronicle 00 Upd [01000000001E0800][v65536].nsp",
+      "size": 300
+    },
+    {
+      "path": "bulk/b0/Amber Chronicle 00 Dlc [01000000001E1001][v0].nsp",
+      "size": 200
+    },
+    {
+      "path": "bulk/b1/Azure Chronicle 01 [01000000001F0000][v0].nsz",
+      "size": 1037
+    },
+    {
+      "path": "bulk/b1/Azure Chronicle 01 Upd [01000000001F0800][v131072].nsp",
+      "size": 311
+    },
+    {
+      "path": "bulk/b1/Azure Chronicle 01 Dlc [01000000001F1001][v0].nsp",
+      "size": 209
+    },
+    {
+      "path": "bulk/b2/Boreal Chronicle 02 [0100000000200000][v0].xci",
+      "size": 1074
+    },
+    {
+      "path": "bulk/b2/Boreal Chronicle 02 Upd [0100000000200800][v65536].nsp",
+      "size": 322
+    },
+    {
+      "path": "bulk/b2/Boreal Chronicle 02 Dlc [0100000000201001][v0].nsp",
+      "size": 218
+    },
+    {
+      "path": "bulk/b3/Crimson Chronicle 03 [0100000000210000][v0].nsp",
+      "size": 1111
+    },
+    {
+      "path": "bulk/b3/Crimson Chronicle 03 Upd [0100000000210800][v131072].nsp",
+      "size": 333
+    },
+    {
+      "path": "bulk/b3/Crimson Chronicle 03 Dlc [0100000000211001][v0].nsp",
+      "size": 227
+    },
+    {
+      "path": "bulk/b4/Dusk Chronicle 04 [0100000000220000][v0].nsz",
+      "size": 1148
+    },
+    {
+      "path": "bulk/b4/Dusk Chronicle 04 Upd [0100000000220800][v65536].nsp",
+      "size": 344
+    },
+    {
+      "path": "bulk/b4/Dusk Chronicle 04 Dlc [0100000000221001][v0].nsp",
+      "size": 236
+    },
+    {
+      "path": "bulk/b0/Emerald Chronicle 05 [0100000000230000][v0].xci",
+      "size": 1185
+    },
+    {
+      "path": "bulk/b0/Emerald Chronicle 05 Upd [0100000000230800][v131072].nsp",
+      "size": 355
+    },
+    {
+      "path": "bulk/b0/Emerald Chronicle 05 Dlc [0100000000231001][v0].nsp",
+      "size": 245
+    },
+    {
+      "path": "bulk/b1/Frost Chronicle 06 [0100000000240000][v0].nsp",
+      "size": 1222
+    },
+    {
+      "path": "bulk/b1/Frost Chronicle 06 Upd [0100000000240800][v65536].nsp",
+      "size": 366
+    },
+    {
+      "path": "bulk/b1/Frost Chronicle 06 Dlc [0100000000241001][v0].nsp",
+      "size": 254
+    },
+    {
+      "path": "bulk/b2/Golden Chronicle 07 [0100000000250000][v0].nsz",
+      "size": 1259
+    },
+    {
+      "path": "bulk/b2/Golden Chronicle 07 Upd [0100000000250800][v131072].nsp",
+      "size": 377
+    },
+    {
+      "path": "bulk/b2/Golden Chronicle 07 Dlc [0100000000251001][v0].nsp",
+      "size": 263
+    },
+    {
+      "path": "bulk/b3/Harbor Chronicle 08 [0100000000260000][v0].xci",
+      "size": 1296
+    },
+    {
+      "path": "bulk/b3/Harbor Chronicle 08 Upd [0100000000260800][v65536].nsp",
+      "size": 388
+    },
+    {
+      "path": "bulk/b3/Harbor Chronicle 08 Dlc [0100000000261001][v0].nsp",
+      "size": 272
+    },
+    {
+      "path": "bulk/b4/Iron Chronicle 09 [0100000000270000][v0].nsp",
+      "size": 1333
+    },
+    {
+      "path": "bulk/b4/Iron Chronicle 09 Upd [0100000000270800][v131072].nsp",
+      "size": 399
+    },
+    {
+      "path": "bulk/b4/Iron Chronicle 09 Dlc [0100000000271001][v0].nsp",
+      "size": 281
+    },
+    {
+      "path": "bulk/b0/Mirror Frontier [0100000000280000][v0].nsz",
+      "size": 1370
+    },
+    {
+      "path": "bulk/b0/Mirror Frontier Upd [0100000000280800][v65536].nsp",
+      "size": 410
+    },
+    {
+      "path": "bulk/b0/Mirror Frontier Dlc [0100000000281001][v0].nsp",
+      "size": 290
+    },
+    {
+      "path": "bulk/b1/Kestrel Chronicle 11 [0100000000290000][v0].xci",
+      "size": 1407
+    },
+    {
+      "path": "bulk/b1/Kestrel Chronicle 11 Upd [0100000000290800][v131072].nsp",
+      "size": 421
+    },
+    {
+      "path": "bulk/b1/Kestrel Chronicle 11 Dlc [0100000000291001][v0].nsp",
+      "size": 299
+    },
+    {
+      "path": "bulk/b2/Lunar Chronicle 12 [01000000002A0000][v0].nsp",
+      "size": 1444
+    },
+    {
+      "path": "bulk/b2/Lunar Chronicle 12 Upd [01000000002A0800][v65536].nsp",
+      "size": 432
+    },
+    {
+      "path": "bulk/b3/Marble Chronicle 13 [01000000002B0000][v0].nsz",
+      "size": 1481
+    },
+    {
+      "path": "bulk/b3/Marble Chronicle 13 Upd [01000000002B0800][v131072].nsp",
+      "size": 443
+    },
+    {
+      "path": "bulk/b4/Nimbus Chronicle 14 [01000000002C0000][v0].xci",
+      "size": 1518
+    },
+    {
+      "path": "bulk/b4/Nimbus Chronicle 14 Upd [01000000002C0800][v65536].nsp",
+      "size": 454
+    },
+    {
+      "path": "bulk/b0/zenith drift [01000000002D0000][v0].nsp",
+      "size": 1555
+    },
+    {
+      "path": "bulk/b0/zenith drift Upd [01000000002D0800][v131072].nsp",
+      "size": 465
+    },
+    {
+      "path": "bulk/b1/Opal Chronicle 16 [01000000002E0000][v0].nsz",
+      "size": 1592
+    },
+    {
+      "path": "bulk/b2/Prism Chronicle 17 [01000000002F0000][v0].xci",
+      "size": 1629
+    },
+    {
+      "path": "bulk/b3/Quartz Chronicle 18 [0100000000300000][v0].nsp",
+      "size": 1666
+    },
+    {
+      "path": "bulk/b4/Ruby Chronicle 19 [0100000000310000][v0].nsz",
+      "size": 1703
+    },
+    {
+      "path": "bulk/b0/Sable Chronicle 20 [0100000000320000][v0].xci",
+      "size": 1740
+    },
+    {
+      "path": "bulk/b1/Silver Chronicle 21 [0100000000330000][v0].nsp",
+      "size": 1777
+    },
+    {
+      "path": "bulk/b2/Solar Chronicle 22 [0100000000340000][v0].nsz",
+      "size": 1814
+    },
+    {
+      "path": "bulk/b3/Amber Odyssey 23 [0100000000350000][v0].xci",
+      "size": 1851
+    },
+    {
+      "path": "bulk/b4/Azure Odyssey 24 [0100000000360000][v0].nsp",
+      "size": 1888
+    },
+    {
+      "path": "bulk/b0/Mirror Frontier [0100000000370000][v0].nsz",
+      "size": 1925
+    },
+    {
+      "path": "bulk/b1/Crimson Odyssey 26 [0100000000380000][v0].xci",
+      "size": 1962
+    },
+    {
+      "path": "bulk/b2/Dusk Odyssey 27 [0100000000390000][v0].nsp",
+      "size": 1999
+    },
+    {
+      "path": "bulk/b3/Emerald Odyssey 28 [01000000003A0000][v0].nsz",
+      "size": 2036
+    },
+    {
+      "path": "bulk/b4/Frost Odyssey 29 [01000000003B0000][v0].xci",
+      "size": 2073
+    },
+    {
+      "path": "bulk/b0/Golden Odyssey 30 [01000000003C0000][v0].nsp",
+      "size": 2110
+    },
+    {
+      "path": "bulk/b1/Harbor Odyssey 31 [01000000003D0000][v0].nsz",
+      "size": 2147
+    },
+    {
+      "path": "bulk/b2/Iron Odyssey 32 [01000000003E0000][v0].xci",
+      "size": 2184
+    },
+    {
+      "path": "bulk/b3/Jade Odyssey 33 [01000000003F0000][v0].nsp",
+      "size": 2221
+    },
+    {
+      "path": "bulk/b4/Kestrel Odyssey 34 [0100000000400000][v0].nsz",
+      "size": 2258
+    },
+    {
+      "path": "bulk/b0/Zenith Drift [0100000000410000][v0].xci",
+      "size": 2295
+    },
+    {
+      "path": "bulk/b1/Marble Odyssey 36 [0100000000420000][v0].nsp",
+      "size": 2332
+    },
+    {
+      "path": "bulk/b2/Nimbus Odyssey 37 [0100000000430000][v0].nsz",
+      "size": 2369
+    },
+    {
+      "path": "bulk/b3/Obsidian Odyssey 38 [0100000000440000][v0].xci",
+      "size": 2406
+    },
+    {
+      "path": "bulk/b4/Opal Odyssey 39 [0100000000450000][v0].nsp",
+      "size": 2443
+    },
+    {
+      "path": "bulk/b0/Prism Odyssey 40 [0100000000460000][v0].nsz",
+      "size": 2480
+    },
+    {
+      "path": "bulk/b1/Quartz Odyssey 41 [0100000000470000][v0].xci",
+      "size": 2517
+    },
+    {
+      "path": "bulk/b2/Ruby Odyssey 42 [0100000000480000][v0].nsp",
+      "size": 2554
+    },
+    {
+      "path": "bulk/b3/Sable Odyssey 43 [0100000000490000][v0].nsz",
+      "size": 2591
+    },
+    {
+      "path": "bulk/b4/Silver Odyssey 44 [01000000004A0000][v0].xci",
+      "size": 2628
+    },
+    {
+      "path": "bulk/b0/Solar Odyssey 45 [01000000004B0000][v0].nsp",
+      "size": 2665
+    }
+  ],
+  "titledb": {
+    "0100000000010000": {
+      "id": "0100000000010000",
+      "name": "Echo Twin",
+      "publisher": "Fixture Studio",
+      "releaseDate": "2022-01-01",
+      "iconUrl": "https://cdn.example.invalid/icons/0100000000010000.jpg",
+      "bannerUrl": "https://cdn.example.invalid/banners/0100000000010000.jpg",
+      "category": [
+        "Action"
+      ]
+    },
+    "0100000000020000": {
+      "id": "0100000000020000",
+      "name": "Echo Twin",
+      "publisher": "Fixture Studio",
+      "releaseDate": "2022-01-02",
+      "iconUrl": "https://cdn.example.invalid/icons/0100000000020000.jpg",
+      "bannerUrl": "https://cdn.example.invalid/banners/0100000000020000.jpg",
+      "category": [
+        "Action"
+      ]
+    },
+    "0100000000030000": {
+      "id": "0100000000030000",
+      "name": "Echo Twin",
+      "publisher": "Fixture Studio",
+      "releaseDate": "2022-01-03",
+      "iconUrl": "https://cdn.example.invalid/icons/0100000000030000.jpg",
+      "bannerUrl": "https://cdn.example.invalid/banners/0100000000030000.jpg",
+      "category": [
+        "Action"
+      ]
+    },
+    "0100000000040000": {
+      "id": "0100000000040000",
+      "name": "COBALT HORIZON",
+      "publisher": "Fixture Studio",
+      "releaseDate": "2023-02-04",
+      "iconUrl": "https://cdn.example.invalid/icons/0100000000040000.png"
+    },
+    "0100000000050000": {
+      "id": "0100000000050000",
+      "name": "cobalt horizon",
+      "publisher": "Fixture Studio",
+      "releaseDate": "2023-02-05",
+      "iconUrl": "https://cdn.example.invalid/icons/0100000000050000.png"
+    },
+    "0100000000060000": {
+      "id": "0100000000060000",
+      "name": "Cobalt Horizon",
+      "publisher": "Fixture Studio",
+      "releaseDate": "2023-02-06",
+      "iconUrl": "https://cdn.example.invalid/icons/0100000000060000.png"
+    },
+    "0100000000070000": {
+      "id": "0100000000070000",
+      "name": "007 Zero",
+      "publisher": "Fixture Studio",
+      "releaseDate": "2021-07-07",
+      "iconUrl": "https://cdn.example.invalid/icons/0100000000070000.jpg"
+    },
+    "0100000000080000": {
+      "id": "0100000000080000",
+      "name": "007 Zero",
+      "publisher": "Fixture Studio",
+      "releaseDate": "2021-07-08",
+      "iconUrl": "https://cdn.example.invalid/icons/0100000000080000.jpg"
+    },
+    "0100000000090000": {
+      "id": "0100000000090000",
+      "name": "100% Quest",
+      "publisher": "Fixture Studio",
+      "releaseDate": "2021-07-09",
+      "iconUrl": "https://cdn.example.invalid/icons/0100000000090000.jpg"
+    },
+    "01000000000A0000": {
+      "id": "01000000000A0000",
+      "name": "Café Lumière",
+      "publisher": "Fixture Studio",
+      "releaseDate": "2024-01-10"
+    },
+    "01000000000B0000": {
+      "id": "01000000000B0000",
+      "name": "Éclair Blade",
+      "publisher": "Fixture Studio",
+      "releaseDate": "2024-01-11"
+    },
+    "01000000000C0000": {
+      "id": "01000000000C0000",
+      "name": "Zéphyr Spire",
+      "publisher": "Fixture Studio",
+      "releaseDate": "2024-01-12"
+    },
+    "01000000000D0000": {
+      "id": "01000000000D0000",
+      "name": "MultiVer Alpha",
+      "publisher": "Fixture Studio",
+      "releaseDate": "2023-06-01",
+      "iconUrl": "https://cdn.example.invalid/icons/01000000000D0000.jpg"
+    },
+    "01000000000E0000": {
+      "id": "01000000000E0000",
+      "name": "MultiVer Beta",
+      "publisher": "Fixture Studio",
+      "releaseDate": "2023-06-02",
+      "iconUrl": "https://cdn.example.invalid/icons/01000000000E0000.jpg"
+    },
+    "01000000000F0000": {
+      "id": "01000000000F0000",
+      "name": "Bundle Dual",
+      "publisher": "Fixture Studio",
+      "releaseDate": "2023-08-01",
+      "iconUrl": "https://cdn.example.invalid/icons/01000000000F0000.jpg"
+    },
+    "0100000000100000": {
+      "id": "0100000000100000",
+      "name": "Bundle Only",
+      "publisher": "Fixture Studio",
+      "releaseDate": "2023-08-02",
+      "iconUrl": "https://cdn.example.invalid/icons/0100000000100000.jpg"
+    },
+    "0100000000110000": {
+      "id": "0100000000110000",
+      "name": "Compressed Pref",
+      "publisher": "Fixture Studio",
+      "releaseDate": "2023-08-03",
+      "iconUrl": "https://cdn.example.invalid/icons/0100000000110000.jpg"
+    },
+    "0100000000120000": {
+      "id": "0100000000120000",
+      "name": "Orphan Upd Only",
+      "publisher": "Fixture Studio",
+      "releaseDate": "2022-05-01"
+    },
+    "0100000000130000": {
+      "id": "0100000000130000",
+      "name": "Orphan Dlc Only",
+      "publisher": "Fixture Studio",
+      "releaseDate": "2022-05-02"
+    },
+    "01000000001B0000": {
+      "id": "01000000001B0000",
+      "name": "Outdated Game",
+      "publisher": "Fixture Studio",
+      "releaseDate": "2023-03-01",
+      "iconUrl": "https://cdn.example.invalid/icons/01000000001B0000.jpg"
+    },
+    "01000000001C0000": {
+      "id": "01000000001C0000",
+      "name": "Incomplete Game",
+      "publisher": "Fixture Studio",
+      "releaseDate": "2023-03-02",
+      "iconUrl": "https://cdn.example.invalid/icons/01000000001C0000.jpg"
+    },
+    "01000000001D0000": {
+      "id": "01000000001D0000",
+      "name": "Both Missing",
+      "publisher": "Fixture Studio",
+      "releaseDate": "2023-03-03",
+      "iconUrl": "https://cdn.example.invalid/icons/01000000001D0000.jpg"
+    },
+    "01000000001E0000": {
+      "id": "01000000001E0000",
+      "name": "Amber Chronicle 00",
+      "publisher": "Publisher 0",
+      "releaseDate": "2020-01-01",
+      "iconUrl": "https://cdn.example.invalid/icons/01000000001E0000.jpg",
+      "bannerUrl": "https://cdn.example.invalid/banners/01000000001E0000.jpg",
+      "category": [
+        "Adventure",
+        "RPG"
+      ]
+    },
+    "01000000001E1001": {
+      "id": "01000000001E1001",
+      "name": "Amber Chronicle 00 Expansion",
+      "publisher": "Fixture Studio",
+      "releaseDate": "2020-08-01"
+    },
+    "01000000001F0000": {
+      "id": "01000000001F0000",
+      "name": "Azure Chronicle 01",
+      "publisher": "Publisher 1",
+      "releaseDate": "2021-02-02",
+      "iconUrl": "https://cdn.example.invalid/icons/01000000001F0000.png",
+      "category": [
+        "Puzzle"
+      ]
+    },
+    "01000000001F1001": {
+      "id": "01000000001F1001",
+      "name": "Azure Chronicle 01 Expansion",
+      "publisher": "Fixture Studio",
+      "releaseDate": "2021-08-01"
+    },
+    "0100000000200000": {
+      "id": "0100000000200000",
+      "name": "Boreal Chronicle 02",
+      "publisher": "Publisher 2",
+      "releaseDate": "2022-03-03",
+      "bannerUrl": "https://cdn.example.invalid/banners/0100000000200000.jpg",
+      "category": [
+        "Adventure",
+        "RPG"
+      ]
+    },
+    "0100000000201001": {
+      "id": "0100000000201001",
+      "name": "Boreal Chronicle 02 Expansion",
+      "publisher": "Fixture Studio",
+      "releaseDate": "2022-08-01"
+    },
+    "0100000000210000": {
+      "id": "0100000000210000",
+      "name": "Crimson Chronicle 03",
+      "publisher": "Publisher 3",
+      "releaseDate": "2023-04-04",
+      "iconUrl": "https://cdn.example.invalid/icons/0100000000210000.jpg",
+      "category": [
+        "Puzzle"
+      ]
+    },
+    "0100000000211001": {
+      "id": "0100000000211001",
+      "name": "Crimson Chronicle 03 Expansion",
+      "publisher": "Fixture Studio",
+      "releaseDate": "2023-08-01"
+    },
+    "0100000000220000": {
+      "id": "0100000000220000",
+      "name": "Dusk Chronicle 04",
+      "publisher": "Publisher 0",
+      "releaseDate": "2024-05-05",
+      "iconUrl": "https://cdn.example.invalid/icons/0100000000220000.png",
+      "bannerUrl": "https://cdn.example.invalid/banners/0100000000220000.jpg",
+      "category": [
+        "Adventure",
+        "RPG"
+      ]
+    },
+    "0100000000221001": {
+      "id": "0100000000221001",
+      "name": "Dusk Chronicle 04 Expansion",
+      "publisher": "Fixture Studio",
+      "releaseDate": "2024-08-01"
+    },
+    "0100000000230000": {
+      "id": "0100000000230000",
+      "name": "Emerald Chronicle 05",
+      "publisher": "Publisher 1",
+      "releaseDate": "2020-06-06",
+      "category": [
+        "Puzzle"
+      ]
+    },
+    "0100000000231001": {
+      "id": "0100000000231001",
+      "name": "Emerald Chronicle 05 Expansion",
+      "publisher": "Fixture Studio",
+      "releaseDate": "2020-08-01"
+    },
+    "0100000000240000": {
+      "id": "0100000000240000",
+      "name": "Frost Chronicle 06",
+      "publisher": "Publisher 2",
+      "releaseDate": "2021-07-07",
+      "iconUrl": "https://cdn.example.invalid/icons/0100000000240000.jpg",
+      "bannerUrl": "https://cdn.example.invalid/banners/0100000000240000.jpg",
+      "category": [
+        "Adventure",
+        "RPG"
+      ]
+    },
+    "0100000000241001": {
+      "id": "0100000000241001",
+      "name": "Frost Chronicle 06 Expansion",
+      "publisher": "Fixture Studio",
+      "releaseDate": "2021-08-01"
+    },
+    "0100000000250000": {
+      "id": "0100000000250000",
+      "name": "Golden Chronicle 07",
+      "publisher": "Publisher 3",
+      "releaseDate": "2022-08-08",
+      "iconUrl": "https://cdn.example.invalid/icons/0100000000250000.png",
+      "category": [
+        "Puzzle"
+      ]
+    },
+    "0100000000251001": {
+      "id": "0100000000251001",
+      "name": "Golden Chronicle 07 Expansion",
+      "publisher": "Fixture Studio",
+      "releaseDate": "2022-08-01"
+    },
+    "0100000000260000": {
+      "id": "0100000000260000",
+      "name": "Harbor Chronicle 08",
+      "publisher": "Publisher 0",
+      "releaseDate": "2023-09-09",
+      "bannerUrl": "https://cdn.example.invalid/banners/0100000000260000.jpg",
+      "category": [
+        "Adventure",
+        "RPG"
+      ]
+    },
+    "0100000000261001": {
+      "id": "0100000000261001",
+      "name": "Harbor Chronicle 08 Expansion",
+      "publisher": "Fixture Studio",
+      "releaseDate": "2023-08-01"
+    },
+    "0100000000270000": {
+      "id": "0100000000270000",
+      "name": "Iron Chronicle 09",
+      "publisher": "Publisher 1",
+      "releaseDate": "2024-10-10",
+      "iconUrl": "https://cdn.example.invalid/icons/0100000000270000.jpg",
+      "category": [
+        "Puzzle"
+      ]
+    },
+    "0100000000271001": {
+      "id": "0100000000271001",
+      "name": "Iron Chronicle 09 Expansion",
+      "publisher": "Fixture Studio",
+      "releaseDate": "2024-08-01"
+    },
+    "0100000000280000": {
+      "id": "0100000000280000",
+      "name": "Mirror Frontier",
+      "publisher": "Publisher 2",
+      "releaseDate": "2020-11-11",
+      "iconUrl": "https://cdn.example.invalid/icons/0100000000280000.png",
+      "bannerUrl": "https://cdn.example.invalid/banners/0100000000280000.jpg",
+      "category": [
+        "Adventure",
+        "RPG"
+      ]
+    },
+    "0100000000281001": {
+      "id": "0100000000281001",
+      "name": "Mirror Frontier Expansion",
+      "publisher": "Fixture Studio",
+      "releaseDate": "2020-08-01"
+    },
+    "0100000000290000": {
+      "id": "0100000000290000",
+      "name": "Kestrel Chronicle 11",
+      "publisher": "Publisher 3",
+      "releaseDate": "2021-12-12",
+      "category": [
+        "Puzzle"
+      ]
+    },
+    "0100000000291001": {
+      "id": "0100000000291001",
+      "name": "Kestrel Chronicle 11 Expansion",
+      "publisher": "Fixture Studio",
+      "releaseDate": "2021-08-01"
+    },
+    "01000000002A0000": {
+      "id": "01000000002A0000",
+      "name": "Lunar Chronicle 12",
+      "publisher": "Publisher 0",
+      "releaseDate": "2022-01-13",
+      "iconUrl": "https://cdn.example.invalid/icons/01000000002A0000.jpg",
+      "bannerUrl": "https://cdn.example.invalid/banners/01000000002A0000.jpg",
+      "category": [
+        "Adventure",
+        "RPG"
+      ]
+    },
+    "01000000002B0000": {
+      "id": "01000000002B0000",
+      "name": "Marble Chronicle 13",
+      "publisher": "Publisher 1",
+      "releaseDate": "2023-02-14",
+      "iconUrl": "https://cdn.example.invalid/icons/01000000002B0000.png",
+      "category": [
+        "Puzzle"
+      ]
+    },
+    "01000000002C0000": {
+      "id": "01000000002C0000",
+      "name": "Nimbus Chronicle 14",
+      "publisher": "Publisher 2",
+      "releaseDate": "2024-03-15",
+      "bannerUrl": "https://cdn.example.invalid/banners/01000000002C0000.jpg",
+      "category": [
+        "Adventure",
+        "RPG"
+      ]
+    },
+    "01000000002D0000": {
+      "id": "01000000002D0000",
+      "name": "zenith drift",
+      "publisher": "Publisher 3",
+      "releaseDate": "2020-04-16",
+      "iconUrl": "https://cdn.example.invalid/icons/01000000002D0000.jpg",
+      "category": [
+        "Puzzle"
+      ]
+    },
+    "01000000002E0000": {
+      "id": "01000000002E0000",
+      "name": "Opal Chronicle 16",
+      "publisher": "Publisher 0",
+      "releaseDate": "2021-05-17",
+      "iconUrl": "https://cdn.example.invalid/icons/01000000002E0000.png",
+      "bannerUrl": "https://cdn.example.invalid/banners/01000000002E0000.jpg",
+      "category": [
+        "Adventure",
+        "RPG"
+      ]
+    },
+    "01000000002F0000": {
+      "id": "01000000002F0000",
+      "name": "Prism Chronicle 17",
+      "publisher": "Publisher 1",
+      "releaseDate": "2022-06-18",
+      "category": [
+        "Puzzle"
+      ]
+    },
+    "0100000000300000": {
+      "id": "0100000000300000",
+      "name": "Quartz Chronicle 18",
+      "publisher": "Publisher 2",
+      "releaseDate": "2023-07-19",
+      "iconUrl": "https://cdn.example.invalid/icons/0100000000300000.jpg",
+      "bannerUrl": "https://cdn.example.invalid/banners/0100000000300000.jpg",
+      "category": [
+        "Adventure",
+        "RPG"
+      ]
+    },
+    "0100000000310000": {
+      "id": "0100000000310000",
+      "name": "Ruby Chronicle 19",
+      "publisher": "Publisher 3",
+      "releaseDate": "2024-08-20",
+      "iconUrl": "https://cdn.example.invalid/icons/0100000000310000.png",
+      "category": [
+        "Puzzle"
+      ]
+    },
+    "0100000000320000": {
+      "id": "0100000000320000",
+      "name": "Sable Chronicle 20",
+      "publisher": "Publisher 0",
+      "releaseDate": "2020-09-21",
+      "bannerUrl": "https://cdn.example.invalid/banners/0100000000320000.jpg",
+      "category": [
+        "Adventure",
+        "RPG"
+      ]
+    },
+    "0100000000330000": {
+      "id": "0100000000330000",
+      "name": "Silver Chronicle 21",
+      "publisher": "Publisher 1",
+      "releaseDate": "2021-10-22",
+      "iconUrl": "https://cdn.example.invalid/icons/0100000000330000.jpg",
+      "category": [
+        "Puzzle"
+      ]
+    },
+    "0100000000340000": {
+      "id": "0100000000340000",
+      "name": "Solar Chronicle 22",
+      "publisher": "Publisher 2",
+      "releaseDate": "2022-11-23",
+      "iconUrl": "https://cdn.example.invalid/icons/0100000000340000.png",
+      "bannerUrl": "https://cdn.example.invalid/banners/0100000000340000.jpg",
+      "category": [
+        "Adventure",
+        "RPG"
+      ]
+    },
+    "0100000000350000": {
+      "id": "0100000000350000",
+      "name": "Amber Odyssey 23",
+      "publisher": "Publisher 3",
+      "releaseDate": "2023-12-24",
+      "category": [
+        "Puzzle"
+      ]
+    },
+    "0100000000360000": {
+      "id": "0100000000360000",
+      "name": "Azure Odyssey 24",
+      "publisher": "Publisher 0",
+      "releaseDate": "2024-01-25",
+      "iconUrl": "https://cdn.example.invalid/icons/0100000000360000.jpg",
+      "bannerUrl": "https://cdn.example.invalid/banners/0100000000360000.jpg",
+      "category": [
+        "Adventure",
+        "RPG"
+      ]
+    },
+    "0100000000370000": {
+      "id": "0100000000370000",
+      "name": "Mirror Frontier",
+      "publisher": "Publisher 1",
+      "releaseDate": "2020-02-26",
+      "iconUrl": "https://cdn.example.invalid/icons/0100000000370000.png",
+      "category": [
+        "Puzzle"
+      ]
+    },
+    "0100000000380000": {
+      "id": "0100000000380000",
+      "name": "Crimson Odyssey 26",
+      "publisher": "Publisher 2",
+      "releaseDate": "2021-03-27",
+      "bannerUrl": "https://cdn.example.invalid/banners/0100000000380000.jpg",
+      "category": [
+        "Adventure",
+        "RPG"
+      ]
+    },
+    "0100000000390000": {
+      "id": "0100000000390000",
+      "name": "Dusk Odyssey 27",
+      "publisher": "Publisher 3",
+      "releaseDate": "2022-04-28",
+      "iconUrl": "https://cdn.example.invalid/icons/0100000000390000.jpg",
+      "category": [
+        "Puzzle"
+      ]
+    },
+    "01000000003A0000": {
+      "id": "01000000003A0000",
+      "name": "Emerald Odyssey 28",
+      "publisher": "Publisher 0",
+      "releaseDate": "2023-05-01",
+      "iconUrl": "https://cdn.example.invalid/icons/01000000003A0000.png",
+      "bannerUrl": "https://cdn.example.invalid/banners/01000000003A0000.jpg",
+      "category": [
+        "Adventure",
+        "RPG"
+      ]
+    },
+    "01000000003B0000": {
+      "id": "01000000003B0000",
+      "name": "Frost Odyssey 29",
+      "publisher": "Publisher 1",
+      "releaseDate": "2024-06-02",
+      "category": [
+        "Puzzle"
+      ]
+    },
+    "01000000003C0000": {
+      "id": "01000000003C0000",
+      "name": "Golden Odyssey 30",
+      "publisher": "Publisher 2",
+      "releaseDate": "2020-07-03",
+      "iconUrl": "https://cdn.example.invalid/icons/01000000003C0000.jpg",
+      "bannerUrl": "https://cdn.example.invalid/banners/01000000003C0000.jpg",
+      "category": [
+        "Adventure",
+        "RPG"
+      ]
+    },
+    "01000000003D0000": {
+      "id": "01000000003D0000",
+      "name": "Harbor Odyssey 31",
+      "publisher": "Publisher 3",
+      "releaseDate": "2021-08-04",
+      "iconUrl": "https://cdn.example.invalid/icons/01000000003D0000.png",
+      "category": [
+        "Puzzle"
+      ]
+    },
+    "01000000003E0000": {
+      "id": "01000000003E0000",
+      "name": "Iron Odyssey 32",
+      "publisher": "Publisher 0",
+      "releaseDate": "2022-09-05",
+      "bannerUrl": "https://cdn.example.invalid/banners/01000000003E0000.jpg",
+      "category": [
+        "Adventure",
+        "RPG"
+      ]
+    },
+    "01000000003F0000": {
+      "id": "01000000003F0000",
+      "name": "Jade Odyssey 33",
+      "publisher": "Publisher 1",
+      "releaseDate": "2023-10-06",
+      "iconUrl": "https://cdn.example.invalid/icons/01000000003F0000.jpg",
+      "category": [
+        "Puzzle"
+      ]
+    },
+    "0100000000400000": {
+      "id": "0100000000400000",
+      "name": "Kestrel Odyssey 34",
+      "publisher": "Publisher 2",
+      "releaseDate": "2024-11-07",
+      "iconUrl": "https://cdn.example.invalid/icons/0100000000400000.png",
+      "bannerUrl": "https://cdn.example.invalid/banners/0100000000400000.jpg",
+      "category": [
+        "Adventure",
+        "RPG"
+      ]
+    },
+    "0100000000410000": {
+      "id": "0100000000410000",
+      "name": "Zenith Drift",
+      "publisher": "Publisher 3",
+      "releaseDate": "2020-12-08",
+      "category": [
+        "Puzzle"
+      ]
+    },
+    "0100000000420000": {
+      "id": "0100000000420000",
+      "name": "Marble Odyssey 36",
+      "publisher": "Publisher 0",
+      "releaseDate": "2021-01-09",
+      "iconUrl": "https://cdn.example.invalid/icons/0100000000420000.jpg",
+      "bannerUrl": "https://cdn.example.invalid/banners/0100000000420000.jpg",
+      "category": [
+        "Adventure",
+        "RPG"
+      ]
+    },
+    "0100000000430000": {
+      "id": "0100000000430000",
+      "name": "Nimbus Odyssey 37",
+      "publisher": "Publisher 1",
+      "releaseDate": "2022-02-10",
+      "iconUrl": "https://cdn.example.invalid/icons/0100000000430000.png",
+      "category": [
+        "Puzzle"
+      ]
+    },
+    "0100000000440000": {
+      "id": "0100000000440000",
+      "name": "Obsidian Odyssey 38",
+      "publisher": "Publisher 2",
+      "releaseDate": "2023-03-11",
+      "bannerUrl": "https://cdn.example.invalid/banners/0100000000440000.jpg",
+      "category": [
+        "Adventure",
+        "RPG"
+      ]
+    },
+    "0100000000450000": {
+      "id": "0100000000450000",
+      "name": "Opal Odyssey 39",
+      "publisher": "Publisher 3",
+      "releaseDate": "2024-04-12",
+      "iconUrl": "https://cdn.example.invalid/icons/0100000000450000.jpg",
+      "category": [
+        "Puzzle"
+      ]
+    },
+    "0100000000460000": {
+      "id": "0100000000460000",
+      "name": "Prism Odyssey 40",
+      "publisher": "Publisher 0",
+      "releaseDate": "2020-05-13",
+      "iconUrl": "https://cdn.example.invalid/icons/0100000000460000.png",
+      "bannerUrl": "https://cdn.example.invalid/banners/0100000000460000.jpg",
+      "category": [
+        "Adventure",
+        "RPG"
+      ]
+    },
+    "0100000000470000": {
+      "id": "0100000000470000",
+      "name": "Quartz Odyssey 41",
+      "publisher": "Publisher 1",
+      "releaseDate": "2021-06-14",
+      "category": [
+        "Puzzle"
+      ]
+    },
+    "0100000000480000": {
+      "id": "0100000000480000",
+      "name": "Ruby Odyssey 42",
+      "publisher": "Publisher 2",
+      "releaseDate": "2022-07-15",
+      "iconUrl": "https://cdn.example.invalid/icons/0100000000480000.jpg",
+      "bannerUrl": "https://cdn.example.invalid/banners/0100000000480000.jpg",
+      "category": [
+        "Adventure",
+        "RPG"
+      ]
+    },
+    "0100000000490000": {
+      "id": "0100000000490000",
+      "name": "Sable Odyssey 43",
+      "publisher": "Publisher 3",
+      "releaseDate": "2023-08-16",
+      "iconUrl": "https://cdn.example.invalid/icons/0100000000490000.png",
+      "category": [
+        "Puzzle"
+      ]
+    },
+    "01000000004A0000": {
+      "id": "01000000004A0000",
+      "name": "Silver Odyssey 44",
+      "publisher": "Publisher 0",
+      "releaseDate": "2024-09-17",
+      "bannerUrl": "https://cdn.example.invalid/banners/01000000004A0000.jpg",
+      "category": [
+        "Adventure",
+        "RPG"
+      ]
+    },
+    "01000000004B0000": {
+      "id": "01000000004B0000",
+      "name": "Solar Odyssey 45",
+      "publisher": "Publisher 1",
+      "releaseDate": "2020-10-18",
+      "iconUrl": "https://cdn.example.invalid/icons/01000000004B0000.jpg",
+      "category": [
+        "Puzzle"
+      ]
+    }
+  },
+  "versions_json": {
+    "0100000000010000": {
+      "0": "2022-01-01",
+      "65536": "2022-02-01"
+    },
+    "0100000000020000": {
+      "0": "2022-01-02",
+      "65536": "2022-03-01",
+      "131072": "2022-04-15"
+    },
+    "01000000000D0000": {
+      "0": "2023-06-01",
+      "65536": "2023-07-01",
+      "131072": "2023-09-15"
+    },
+    "01000000000F0000": {
+      "0": "2023-08-01",
+      "65536": "2023-08-15",
+      "131072": "2023-10-20"
+    },
+    "0100000000100000": {
+      "0": "2023-08-02",
+      "196608": "2024-01-10"
+    },
+    "01000000001B0000": {
+      "0": "2023-03-01",
+      "65536": "2023-04-01",
+      "131072": "2023-05-01",
+      "196608": "2023-06-01"
+    },
+    "01000000001D0000": {
+      "0": "2023-03-03",
+      "65536": "2023-04-15"
+    },
+    "01000000001E0000": {
+      "0": "2020-01-01",
+      "65536": "2020-06-15"
+    },
+    "01000000001F0000": {
+      "0": "2021-01-01",
+      "131072": "2021-06-15"
+    },
+    "0100000000200000": {
+      "0": "2022-01-01",
+      "65536": "2022-06-15"
+    },
+    "0100000000210000": {
+      "0": "2023-01-01",
+      "131072": "2023-06-15"
+    },
+    "0100000000220000": {
+      "0": "2024-01-01",
+      "65536": "2024-06-15"
+    },
+    "0100000000230000": {
+      "0": "2020-01-01",
+      "131072": "2020-06-15"
+    },
+    "0100000000240000": {
+      "0": "2021-01-01",
+      "65536": "2021-06-15"
+    },
+    "0100000000250000": {
+      "0": "2022-01-01",
+      "131072": "2022-06-15"
+    },
+    "0100000000260000": {
+      "0": "2023-01-01",
+      "65536": "2023-06-15"
+    },
+    "0100000000270000": {
+      "0": "2024-01-01",
+      "131072": "2024-06-15"
+    },
+    "0100000000280000": {
+      "0": "2020-01-01",
+      "65536": "2020-06-15"
+    },
+    "0100000000290000": {
+      "0": "2021-01-01",
+      "131072": "2021-06-15"
+    },
+    "01000000002A0000": {
+      "0": "2022-01-01",
+      "65536": "2022-06-15"
+    },
+    "01000000002B0000": {
+      "0": "2023-01-01",
+      "131072": "2023-06-15"
+    },
+    "01000000002C0000": {
+      "0": "2024-01-01",
+      "65536": "2024-06-15"
+    },
+    "01000000002D0000": {
+      "0": "2020-01-01",
+      "131072": "2020-06-15"
+    }
+  },
+  "cnmts_json": {
+    "01000000001C1001": {
+      "0": {
+        "titleType": 130,
+        "otherApplicationId": "01000000001C0000"
+      }
+    },
+    "01000000001C1002": {
+      "0": {
+        "titleType": 130,
+        "otherApplicationId": "01000000001C0000"
+      }
+    },
+    "01000000001D1001": {
+      "0": {
+        "titleType": 130,
+        "otherApplicationId": "01000000001D0000"
+      }
+    }
+  }
+}

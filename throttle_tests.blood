@@ -1,0 +1,252 @@
+namespace ownfoil
+
+// Unit tests for bounded per-user failed Basic auth throttling (throttle.blood).
+
+priv fn th_basic_hdr(user: str, pw: str, extra: str = "") -> str {
+    let auth = encode_basic_auth(user, pw)
+    "Authorization: $auth\r\n$extra"
+}
+
+priv fn th_scrypt_hash(pw: str, salt: str) -> str fails { std.crypto.ScryptError } {
+    let params = std.crypto.ScryptParams.new(6, 8, 1)?
+    let salt_bytes = std.bytes.of_str(salt)
+    hash_scrypt_phc(pw, salt_bytes.view_of(), params, 32)?
+}
+
+priv fn th_accounts(local: Vec<LocalUser>) -> Accounts {
+    Accounts {
+        path: "/tdata/blood-users.json",
+        local: local.clone(),
+        bootstrap: false,
+    }
+}
+
+test "throttle: per-user failed Basic auth throttles scrypt and ignores spoofed IP headers" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Live } {
+        let h_alice = th_scrypt_hash("alice-secret", "salta01234567890")?
+        let h_bob = th_scrypt_hash("bob-secret", "saltb01234567890")?
+        let cfg = acc_cfg("/tdata", [
+            AuthUser.plaintext("plainuser", "plain-secret", .{ admin_access: false, shop_access: true, backup_access: false }),
+        ])
+        let a = th_accounts([
+            LocalUser { id: 1, user: "alice", password_hash: h_alice, admin_access: true, shop_access: true, backup_access: true },
+            LocalUser { id: 2, user: "bob", password_hash: h_bob, admin_access: false, shop_access: true, backup_access: false },
+        ])
+
+        // 5 failed attempts with varying spoofed IP headers exhaust alice's bucket.
+        for i in 0..5 {
+            let spoof = "X-Forwarded-For: 203.0.113.$i\r\nX-Real-IP: 198.51.100.$i\r\nForwarded: for=192.0.2.$i\r\n"
+            let req = acc_get("/api/catalog", th_basic_hdr("alice", "wrong-$i", spoof), 20u32)
+            assert throttle_basic(mut a, cfg, req).is_none()
+            assert request_user(cfg, a, req).is_none()
+        }
+
+        // 6th failed attempt returns 429 + Retry-After + Cache-Control: no-store even with a new spoofed IP.
+        let req6 = acc_get("/api/catalog", th_basic_hdr("alice", "wrong-5", "X-Forwarded-For: 192.0.2.99\r\n"), 20u32)
+        let denied = throttle_basic(mut a, cfg, req6)
+        assert denied is .Some(resp) && resp.status == 429u16
+        if denied is .Some(resp) {
+            let ra = parse_strict_u64(resp.header("Retry-After") ?? "0") ?? 0u64
+            assert ra >= 1u64
+            assert (resp.header("Cache-Control") ?? "") == "no-store"
+        }
+
+        // No global lockout: cold-cache scrypt user bob and plaintext user plainuser still succeed.
+        let bob_req = acc_get("/api/catalog", th_basic_hdr("bob", "bob-secret"), 20u32)
+        assert throttle_basic(mut a, cfg, bob_req).is_none()
+        assert request_user(cfg, a, bob_req) is .Some(u) && u.username == "bob"
+
+        let plain_req = acc_get("/api/catalog", th_basic_hdr("plainuser", "plain-secret"), 20u32)
+        assert throttle_basic(mut a, cfg, plain_req).is_none()
+        assert request_user(cfg, a, plain_req) is .Some(u) && u.username == "plainuser"
+
+        // Cold-cache alice recovers after 2s refill (0.5 tokens/sec).
+        std.sys.Clock.Test.advance(std.time.millis(2100))
+        let alice_ok = acc_get("/api/catalog", th_basic_hdr("alice", "alice-secret"), 20u32)
+        assert throttle_basic(mut a, cfg, alice_ok).is_none()
+        assert request_user(cfg, a, alice_ok) is .Some(u) && u.username == "alice"
+    }
+}
+
+test "throttle: warm valid Basic auth is not locked out while user is under brute-force attack" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Live } {
+        let h_alice = th_scrypt_hash("alice-secret", "salta01234567890")?
+        let cfg = acc_cfg("/tdata")
+        let a = th_accounts([
+            LocalUser { id: 1, user: "alice", password_hash: h_alice, admin_access: false, shop_access: true, backup_access: false },
+        ])
+
+        // Warm alice's HMAC-verified credential cache with one valid request.
+        let valid_req = acc_get("/api/catalog", th_basic_hdr("alice", "alice-secret"), 20u32)
+        assert throttle_basic(mut a, cfg, valid_req).is_none()
+        assert request_user(cfg, a, valid_req) is .Some(u) && u.username == "alice"
+
+        // Confirm verified cache matches immediately (proves request_user avoids a second scrypt).
+        let .Some(alice_user) = user_by_name(cfg, a, "alice") else { assert false; return }
+        assert basic_cache_matches_verified(a.basic_auth_cache, alice_user, "alice-secret", std.sys.Clock.now())
+
+        // Attacker floods 6 bad Basic auth attempts for alice.
+        for i in 0..5 {
+            let bad = acc_get("/api/catalog", th_basic_hdr("alice", "guess-$i"), 20u32)
+            assert throttle_basic(mut a, cfg, bad).is_none()
+            assert basic_cache_matches_failed(a.basic_auth_cache, alice_user, "guess-$i", std.sys.Clock.now())
+            assert request_user(cfg, a, bad).is_none()
+        }
+        let bad6 = acc_get("/api/catalog", th_basic_hdr("alice", "guess-5"), 20u32)
+        assert throttle_basic(mut a, cfg, bad6) is .Some(r) && r.status == 429u16
+
+        // Legitimate warm-cache alice STILL succeeds immediately (no lockout!).
+        let valid_during_attack = acc_get("/api/catalog", th_basic_hdr("alice", "alice-secret"), 20u32)
+        assert throttle_basic(mut a, cfg, valid_during_attack).is_none()
+        assert request_user(cfg, a, valid_during_attack) is .Some(u) && u.username == "alice"
+
+        // Attacker remains throttled immediately after legitimate request.
+        let bad7 = acc_get("/api/catalog", th_basic_hdr("alice", "guess-6"), 20u32)
+        assert throttle_basic(mut a, cfg, bad7) is .Some(r) && r.status == 429u16
+
+        // Positive cache expires after TTL (300s).
+        std.sys.Clock.Test.advance(std.time.seconds(301))
+        assert !basic_cache_matches_verified(a.basic_auth_cache, alice_user, "alice-secret", std.sys.Clock.now())
+    }
+}
+
+test "throttle: negative ring prevents double scrypt and password rotation invalidates cache" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Live } {
+        let h_v1 = th_scrypt_hash("pw-v1", "saltv10123456789")?
+        let h_v2 = th_scrypt_hash("pw-v2", "saltv20123456789")?
+        let cfg_v1 = acc_cfg("/tdata", [
+            AuthUser.hashed("ext", h_v1, .{ admin_access: false, shop_access: true, backup_access: false }),
+        ])
+        let cfg_v2 = acc_cfg("/tdata", [
+            AuthUser.hashed("ext", h_v2, .{ admin_access: false, shop_access: true, backup_access: false }),
+        ])
+        let a = th_accounts([])
+
+        // Valid v1 warms positive cache (even when a.local is empty, for cfg.users scrypt accounts!).
+        let req_v1 = acc_get("/api/catalog", th_basic_hdr("ext", "pw-v1"), 20u32)
+        assert throttle_basic(mut a, cfg_v1, req_v1).is_none()
+        assert request_user(cfg_v1, a, req_v1) is .Some(u) && u.username == "ext"
+
+        // Failed attempt with "pw-v2" under cfg_v1 populates negative ring for (ext, h_v1, "pw-v2").
+        let req_try_v2 = acc_get("/api/catalog", th_basic_hdr("ext", "pw-v2"), 20u32)
+        assert throttle_basic(mut a, cfg_v1, req_try_v2).is_none()
+        assert request_user(cfg_v1, a, req_try_v2).is_none()
+
+        // Also verify 4 distinct failed passwords coexist in the negative ring.
+        for i in 0..3 {
+            let r = acc_get("/api/catalog", th_basic_hdr("ext", "other-bad-$i"), 20u32)
+            assert throttle_basic(mut a, cfg_v1, r).is_none()
+        }
+        let .Some(u_v1) = user_by_name(cfg_v1, a, "ext") else { assert false; return }
+        let now = std.sys.Clock.now()
+        assert basic_cache_matches_failed(a.basic_auth_cache, u_v1, "pw-v2", now)
+        assert basic_cache_matches_failed(a.basic_auth_cache, u_v1, "other-bad-0", now)
+        assert basic_cache_matches_failed(a.basic_auth_cache, u_v1, "other-bad-2", now)
+
+        // Password hash rotates to v2:
+        // 1) Old cached positive tag for "pw-v1" MUST NOT match under cfg_v2.
+        assert request_user(cfg_v2, a, req_v1).is_none()
+        // 2) Old negative tag for "pw-v2" (bound to h_v1) MUST NOT reject "pw-v2" under cfg_v2!
+        assert throttle_basic(mut a, cfg_v2, req_try_v2).is_none()
+        assert request_user(cfg_v2, a, req_try_v2) is .Some(u) && u.username == "ext"
+
+        // Negative ring expires after BASIC_FAIL_CACHE_TTL_NS (5s).
+        std.sys.Clock.Test.advance(std.time.seconds(6))
+        assert !basic_cache_matches_failed(a.basic_auth_cache, u_v1, "other-bad-0", std.sys.Clock.now())
+    }
+}
+
+test "throttle: unknown users, session cookies, public routes, and user deletion eviction" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Live } {
+        let h_adm = th_scrypt_hash("adm-pw", "saltadm012345678")?
+        let h_shop = th_scrypt_hash("shop-pw", "saltshp012345678")?
+        let cfg = acc_cfg("/tdata")
+        let a = th_accounts([
+            LocalUser { id: 1, user: "boss", password_hash: h_adm, admin_access: true, shop_access: true, backup_access: true },
+            LocalUser { id: 2, user: "shopper", password_hash: h_shop, admin_access: false, shop_access: true, backup_access: false },
+        ])
+
+        // Flood of unknown usernames does NOT populate basic_fail_limiter or cause 429.
+        for i in 0..30 {
+            let unknown = acc_get("/api/catalog", th_basic_hdr("ghost_$i", "bad"), 20u32)
+            assert throttle_basic(mut a, cfg, unknown).is_none()
+            assert request_user(cfg, a, unknown).is_none()
+        }
+        if a.basic_fail_limiter.buckets is .Some(map) {
+            assert map.is_empty()
+        }
+
+        // Public/session-only routes ignore stray Basic auth and never charge failure tokens.
+        for route in [1u32, 2u32, 3u32, 28u32, 29u32, 31u32, 33u32, 48u32, 50u32] {
+            let stray = acc_get("/health", th_basic_hdr("shopper", "wrong"), route)
+            assert throttle_basic(mut a, cfg, stray).is_none()
+        }
+        if a.basic_fail_limiter.buckets is .Some(map) {
+            assert map.is_empty()
+        }
+
+        // Public shop skips Basic throttling on pure shop routes (20) but still protects admin/graphql (36, 61).
+        let cfg_pub = acc_cfg("/tdata")
+        cfg_pub.public_shop = true
+        for _ in 0..8 {
+            assert throttle_basic(mut a, cfg_pub, acc_get("/api/catalog", th_basic_hdr("shopper", "wrong"), 20u32)).is_none()
+        }
+        for _ in 0..5 {
+            assert throttle_basic(mut a, cfg_pub, acc_get("/api/graphql", th_basic_hdr("shopper", "wrong"), 61u32)).is_none()
+        }
+        assert throttle_basic(mut a, cfg_pub, acc_get("/api/graphql", th_basic_hdr("shopper", "wrong"), 61u32)) is .Some(r) && r.status == 429u16
+
+        // Session cookie bypasses Basic auth throttling even when shopper's Basic bucket is exhausted.
+        let r_shop = login(cfg, mut a, acc_post("/login", "", "username=shopper&password=shop-pw"))
+        let c_shop = acc_cookie_pair(r_shop)
+        let cookie_and_bad_basic = acc_get("/api/catalog", th_basic_hdr("shopper", "wrong", "Cookie: $c_shop\r\n"), 20u32)
+        assert throttle_basic(mut a, cfg, cookie_and_bad_basic).is_none()
+        assert request_user(cfg, a, cookie_and_bad_basic) is .Some(u) && u.username == "shopper"
+
+        // Warm shopper's Basic cache after refill, then delete shopper -> cache & limiter immediately evicted.
+        std.sys.Clock.Test.advance(std.time.millis(2100))
+        let shop_ok = acc_get("/api/catalog", th_basic_hdr("shopper", "shop-pw"), 20u32)
+        assert throttle_basic(mut a, cfg, shop_ok).is_none()
+        assert request_user(cfg, a, shop_ok) is .Some(u) && u.username == "shopper"
+
+        let r_boss = login(cfg, mut a, acc_post("/login", "", "username=boss&password=adm-pw"))
+        let c_boss = acc_cookie_pair(r_boss)
+        let del = admin_api(cfg, mut a, acc_delete("/api/user", "Content-Type: application/json\r\nCookie: $c_boss\r\n", r#"{"user_id":2}"#))
+        assert acc_body(del) == r#"{"success":true}"#
+        assert request_user(cfg, a, shop_ok).is_none()
+        if a.basic_auth_cache.verified is .Some(vmap) {
+            assert !vmap.contains_str("shopper")
+        }
+    }
+}
+
+test "throttle: auth_invalid, malformed headers, repeated bad password burst, and cache bounds" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Live } {
+        let h_alice = th_scrypt_hash("alice-secret", "salta01234567890")?
+        let cfg = acc_cfg("/tdata")
+        let a = th_accounts([
+            LocalUser { id: 1, user: "alice", password_hash: h_alice, admin_access: false, shop_access: true, backup_access: false },
+        ])
+
+        // auth_invalid skips throttling and returns None (downstream fails closed with 401).
+        let cfg_invalid = acc_cfg("/tdata")
+        cfg_invalid.auth_invalid = true
+        assert throttle_basic(mut a, cfg_invalid, acc_get("/api/catalog", th_basic_hdr("alice", "wrong"), 20u32)).is_none()
+
+        // Malformed / non-Basic Authorization headers never charge alice's bucket.
+        for hdr in ["Authorization: Bearer tok\r\n", "Authorization: Basic !!!\r\n", "Authorization: Basic \r\n"] {
+            assert throttle_basic(mut a, cfg, acc_get("/api/catalog", hdr, 20u32)).is_none()
+        }
+        if a.basic_fail_limiter.buckets is .Some(map) {
+            assert map.is_empty()
+        }
+
+        // Identical wrong password repeated 6 times: hits negative cache after #1 yet still charges 5 tokens and 429s on #6.
+        let same_bad = acc_get("/api/catalog", th_basic_hdr("alice", "same-wrong"), 20u32)
+        for _ in 0..5 {
+            assert throttle_basic(mut a, cfg, same_bad).is_none()
+            assert request_user(cfg, a, same_bad).is_none()
+        }
+        assert throttle_basic(mut a, cfg, same_bad) is .Some(r) && r.status == 429u16
+    }
+}

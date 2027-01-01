@@ -1,8 +1,9 @@
-"""Linux acceptance gate for sparse multi-GiB transfers, ranges and disconnects."""
+"""Linux acceptance gate for sparse multi-GiB transfers, ranges, disconnects, and containment."""
 from concurrent.futures import ThreadPoolExecutor
 import http.client
 import json
 from pathlib import Path
+import shutil
 import tempfile
 import time
 
@@ -35,9 +36,42 @@ def stream(port, path, start, end):
         conn.close()
 
 
+def check_intermediate_symlink_containment(root, lib, get):
+    sub = lib / "sub"
+    alias_dir = lib / "alias_dir"
+    outside = root / "outside"
+    outside.mkdir()
+    (outside / "contained.nsp").write_bytes(b"OUTSIDE-SECRET")
+
+    body, _ = get("/download/sub/contained.nsp", status=200, headers={})
+    assert body == b"INSIDE-ORIGINAL"
+
+    # Replace cataloged intermediate directory with an escaping symlink -> 400 invalid path.
+    shutil.rmtree(sub)
+    sub.symlink_to(outside)
+    body, _ = get("/download/sub/contained.nsp", status=400, headers={})
+    assert json.loads(body) == {"error": "invalid path"}
+    get("/download/sub/contained.nsp", status=400, method="HEAD", headers={})
+
+    # Dangling escaping intermediate symlink -> 400 invalid path (no existence oracle).
+    sub.unlink()
+    sub.symlink_to(outside / "missing_dir")
+    body, _ = get("/download/sub/contained.nsp", status=400, headers={})
+    assert json.loads(body) == {"error": "invalid path"}
+
+    # In-root intermediate symlink -> 200 OK with in-root target bytes.
+    sub.unlink()
+    sub.symlink_to(alias_dir)
+    body, _ = get("/download/sub/contained.nsp", status=200, headers={})
+    assert body == b"INSIDE-ALIAS"
+
+
 def run(root):
     lib = root / "library"
-    lib.mkdir()
+    (lib / "sub").mkdir(parents=True)
+    (lib / "alias_dir").mkdir(parents=True)
+    (lib / "sub" / "contained.nsp").write_bytes(b"INSIDE-ORIGINAL")
+    (lib / "alias_dir" / "contained.nsp").write_bytes(b"INSIDE-ALIAS")
     path = lib / "large.nsp"
     with path.open("wb") as file:
         file.truncate(SIZE)
@@ -48,6 +82,7 @@ def run(root):
     with serve(root, public=True, interval=3600, process=server) as get:
         proc, port = server[0]
         proc_dir = Path(f"/proc/{proc.pid}")
+        initial_files = json.loads(get("/health")[0])["catalog_files"]
         assert int(get("/download/large.nsp", method="HEAD")[1]["Content-Length"]) == SIZE
         for _ in range(12):
             conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
@@ -66,11 +101,13 @@ def run(root):
             reply = get("/api/library/scan", method="POST",
                         headers={**AUTH, "Content-Type": "application/json"}, body="{}")
             assert json.loads(reply[0])["success"]
-            assert json.loads(get("/health")[0])["catalog_files"] == 2
+            assert json.loads(get("/health")[0])["catalog_files"] == initial_files + 1
             for job in jobs:
                 job.result()
+        check_intermediate_symlink_containment(root, lib, get)
+        watched = {path.resolve(), (lib / "alias_dir" / "contained.nsp").resolve()}
         for _ in range(50):
-            if not any(p.resolve() == path for p in (proc_dir / "fd").iterdir()):
+            if not any(p.resolve() in watched for p in (proc_dir / "fd").iterdir()):
                 break
             time.sleep(.02)
         else:
@@ -78,7 +115,7 @@ def run(root):
         status = (proc_dir / "status").read_text().splitlines()
         peak = int(next(line for line in status if line.startswith("VmHWM:")).split()[1])
         assert peak < LIMIT_KIB, peak
-        print(f"Verified {SIZE} bytes, 3 parallel ranges, 12 disconnects, peak RSS {peak} KiB")
+        print(f"Verified {SIZE} bytes, 3 parallel ranges, 12 disconnects, containment, peak RSS {peak} KiB")
 
 
 if __name__ == "__main__":
