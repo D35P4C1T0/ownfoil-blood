@@ -106,7 +106,7 @@ test "running titledb_refresh is marked interrupted on restart and updates refre
     }
 }
 
-test "claim_job leaves titledb_refresh untouched while claim_next_job executes both kinds" {
+test "claim_next_job respects queue order and skips future refreshes" {
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/jobs")?
         let cfg = Config { data_dir: "/jobs", roots: ["/lib"] }
@@ -119,12 +119,6 @@ test "claim_job leaves titledb_refresh untouched while claim_next_job executes b
             ]
         }
         let admin = Administration { cfg, edits: Overrides {}, tasks: move log }
-        // Legacy claim_job only claims immediate scan_library jobs.
-        assert claim_job(mut admin) == .Some(3)
-        assert admin.tasks.tasks[2].status == "running"
-        assert admin.tasks.tasks[2].worker_id == .Some(1)
-        assert admin.tasks.tasks[1].status == "queued"
-
         // claim_next_job skips future run_after (id=1) at now=1000 and claims immediate titledb_refresh (id=2).
         assert has_runnable_job(admin.tasks, 1000)
         let .Some(claimed) = claim_next_job(mut admin, 1000) else { assert false }
@@ -150,6 +144,11 @@ test "claim_job leaves titledb_refresh untouched while claim_next_job executes b
         assert admin.tasks.tasks[1].worker_id.is_none()
         assert admin.tasks.last_refresh_at == .Some(1050)
         assert admin.tasks.last_refresh_ok
+
+        let .Some(scan) = claim_next_job(mut admin, 1050) else { assert false }
+        assert scan.id == 3
+        assert admin.tasks.tasks[2].status == "running"
+        assert admin.tasks.tasks[2].worker_id == .Some(1)
 
         // Scheduled id=1 is not runnable at 1999, becomes runnable at 2000.
         assert !has_runnable_job(admin.tasks, 1999)
@@ -371,4 +370,16 @@ test "legacy task inputs only expose the scan library path" {
     assert legacy_library_input("scan_libraries", "{}") == .Some("{}")
     assert legacy_library_input("scan_library", "[]").is_none()
     assert legacy_library_input("download_media", source).is_none()
+}
+
+test "scoped scan cannot suppress a full key rescan and errors are redacted" {
+    let log = TaskLog {
+        next_id: 3
+        tasks: [
+            ScanJob { id: 1, library_input: .Some(r#"{"library_path":"one"}"#) }
+            ScanJob { id: 2, name: "verify_file", status: "failed", error_message: .Some("Authorization: Bearer sample-secret") }
+        ]
+    }
+    assert keyguard_find_queued_rescan(log).is_none()
+    assert !task_snapshot(log).contains("sample-secret")
 }

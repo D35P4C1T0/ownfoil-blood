@@ -225,6 +225,28 @@ function draw(){
       link.download=String(e.name||'download');
       row.append(link);
     }
+    if(!byId('admin').hidden && /\.(nsp|nsz)$/i.test(e.name) && Number(e.size)<=67108864){
+      const compressed=/\.nsz$/i.test(e.name);
+      const actions=[['verifyFile','Check archive'], compressed?['decompressFile','Decompress']:['compressFile','Compress']];
+      for(const [operation,label] of actions){
+        const button=document.createElement('button');
+        button.type='button';
+        button.className='secondary';
+        button.textContent=label;
+        button.title='Plaintext archives only. Conversions keep the original file.';
+        button.addEventListener('click',async()=>{
+          button.disabled=true;
+          try{
+            const query='mutation($id:ID!){job:'+operation+'(fileId:$id){id}}';
+            const result=await change('graphql',{query,variables:{id:String(e.id)}});
+            if(!result.data?.job)throw Error(result.errors?.[0]?.message||'Cannot queue file operation.');
+            showToast('Queued task #'+result.data.job.id+'. See Tasks for progress.');
+          }catch(error){showToast(error.message,true);}
+          finally{button.disabled=false;}
+        });
+        row.append(button);
+      }
+    }
     frag.append(row);
   }
   byId('list').replaceChildren(frag);
@@ -276,6 +298,7 @@ async function loadUsers(){
   if(!res.ok)return;
   const list=await res.json();
   byId('admin').hidden=false;
+  draw();
   const container=byId('people');
   const frag=document.createDocumentFragment();
   if(!Array.isArray(list)||!list.length){

@@ -512,7 +512,52 @@ priv fn gd_normalize_title(raw: std.json.Value, title_id: str) -> std.json.Value
     out
 }
 
-priv fn gd_file_value(file_id: u64, game: Game, libraries: Vec<std.json.Value>) -> std.json.Value {
+priv fn gd_game_identities(game: Game) -> Vec<ArchiveApp> {
+    let out: Vec<ArchiveApp> = []
+    if !game.contents.is_empty() {
+        let seen: Set<str> = Set.new()
+        for item in game.contents {
+            let app_id = std.text.ascii_upper_str(item.title_id.trim())
+            if app_id.is_empty() {
+                continue
+            }
+            let dedup_key = "${app_id}:${item.version}"
+            if !seen.insert(move dedup_key) {
+                continue
+            }
+            let kind = normalize_kind(item.kind)
+            if kind == "unknown" && gd_is_hex_16(app_id) {
+                kind = classify_title_id_str(.Some(app_id.clone()))
+            }
+            out.push(ArchiveApp {
+                title_id: move app_id
+                version: item.version
+                kind: move kind
+            })
+        }
+        if !out.is_empty() {
+            return move out
+        }
+    }
+    if game.title_id is .Some(raw_tid) {
+        let app_id = std.text.ascii_upper_str(raw_tid.trim())
+        if !app_id.is_empty() {
+            out.push(ArchiveApp {
+                title_id: move app_id
+                version: game.version ?? 0u64
+                kind: normalize_kind(game.kind)
+            })
+        }
+    }
+    out
+}
+
+priv fn gd_file_value(
+    file_id: u64,
+    game: Game,
+    libraries: Vec<std.json.Value>,
+    identities: Vec<ArchiveApp>,
+) -> std.json.Value {
     let lib_id: i64 = 0i64
     for lib in libraries {
         if gd_str_or(gd_obj_get(lib, "path"), "") == game.root {
@@ -526,8 +571,9 @@ priv fn gd_file_value(file_id: u64, game: Game, libraries: Vec<std.json.Value>) 
     }
     let ext_lower = std.text.ascii_lower_str(ext)
     let compressed = ext_lower == "nsz" || ext_lower == "xcz"
-    let identified = game.title_id.is_some()
-    let nb_content: i64 = if identified { 1i64 } else { 0i64 }
+    let identified = !identities.is_empty()
+    let multicontent = identities.len() > 1u64
+    let nb_content: i64 = identities.len().to_i64()
     let folder = gd_path_parent(game.relative_path)
     let filepath = std.path.join(game.root, game.relative_path)
 
@@ -539,7 +585,7 @@ priv fn gd_file_value(file_id: u64, game: Game, libraries: Vec<std.json.Value>) 
         ("extension", gd_str(move ext))
         ("size", gd_u64(game.size))
         ("compressed", gd_bool(compressed))
-        ("multicontent", gd_bool(false))
+        ("multicontent", gd_bool(multicontent))
         ("nbContent", gd_i64(nb_content))
         ("identified", gd_bool(identified))
         ("identificationType", .Null)
@@ -825,18 +871,18 @@ priv fn graph_data_build(
     for i in 0..games.len() {
         let g = games[i]
         let file_id = stable_file_id(i, g)
-        let file = gd_file_value(file_id, g, libraries)
+        let identities = gd_game_identities(g)
+        let file = gd_file_value(file_id, g, libraries, identities)
         if native_token(native, g) is .Some(token) {
             file = gd_obj_set(file, "downloadToken", gd_str(move token))
         }
         files.push(move file)
-        if g.title_id is .Some(raw_tid) {
-            let app_id = std.text.ascii_upper_str(raw_tid.trim())
-            if app_id.is_empty() { continue }
-            let kind = normalize_kind(g.kind)
+        for item in identities {
+            let app_id = item.title_id.clone()
+            let kind = item.kind.clone()
             let app_type = app_type_for_kind(kind)
             let base_id = derive_base_title_id(kind, .Some(app_id.clone())) ?? app_id.clone()
-            let ver = g.version ?? 0u64
+            let ver = item.version
             let key = "${app_id}:${ver}"
             let id = native.apps.lookup(key) ?? key.clone()
             links.push_entry(id.clone(), "${file_id}")

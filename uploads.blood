@@ -6,7 +6,8 @@
 ///   (2 MiB, matching Axum's default multipart body limit) so exact 1 MiB key files plus
 ///   multipart framing pass the pre-body HTTP limit while oversized requests fail fast with `413`.
 /// - Enforce `Access.Admin` auth and `same_origin(req)` before calling [[upload_reply]] (or
-///   [[upload_reply_with_status]] when enqueueing `process_library` on `result.valid_keys`).
+///   [[upload_reply_with_admin]] to update live `Administration.tasks` and `tasks_changed`, or
+///   [[upload_reply_with_status]] when integrating custom task scheduling).
 namespace ownfoil
 
 /// Maximum decoded `keys.txt` / `.keys` file payload size (1 MiB, matching upstream `MAX_KEYS_SIZE`).
@@ -30,9 +31,6 @@ priv const UPLOAD_MAX_BOUNDARY_LEN: u64 = 70u64
 
 /// Maximum accepted upload filename length in bytes.
 priv const UPLOAD_MAX_FILENAME_BYTES: u64 = 255u64
-
-/// Restrictive POSIX permissions (`0600`, owner read/write only) for written console keys.
-priv const UPLOAD_KEYS_FILE_MODE: u32 = 384u32
 
 /// Highest Switch master key revision tracked by upstream `keys.rs` (`0x00..=0x16`).
 priv const LATEST_MASTER_KEY_REVISION: u64 = 22u64
@@ -62,11 +60,13 @@ priv struct UploadSuccessBody {
     priv data: KeyStatus
 }
 
-/// Companion result returning both the HTTP response and whether uploaded keys validated cleanly,
-/// allowing callers with task storage to enqueue `process_library` without re-parsing JSON.
+/// Companion result returning the HTTP response, validation status, key change classification,
+/// and whether a durable library rescan should be queued.
 priv struct UploadReplyResult {
     priv response: http.Response
     priv valid_keys: bool
+    priv change: KeyChangeKind = .StillInvalid
+    priv should_rescan: bool = false
 }
 
 priv enum MultipartFileScan {
@@ -166,15 +166,11 @@ priv fn inspect_keys_bytes(bytes: [u8]) -> KeyStatus {
             || (value.len() % 2u64) != 0u64
             || !upload_all_ascii_hex(value)
         {
-            if name.is_empty() {
-                corrupt.push("line_${line_no}")
-            } else {
-                corrupt.push(move name)
-            }
+            corrupt.push(keyguard_corrupt_label(name, line_no))
             continue
         }
         if name.starts_with("master_key_") && value.len() != 32u64 {
-            corrupt.push(name.clone())
+            corrupt.push(keyguard_corrupt_label(name, line_no))
         }
         let _ = seen.insert(move name)
     }
@@ -199,26 +195,17 @@ priv fn inspect_keys_bytes(bytes: [u8]) -> KeyStatus {
 }
 
 /// Reads and inspects `keys_path` bounded to [[UPLOAD_MAX_KEYS_BYTES]], matching upstream
-/// `keys::inspect` when missing or unreadable.
+/// `keys::inspect` when missing or unreadable, refusing symlinked parents/targets, and wiping
+/// the temporary buffer before returning.
 priv fn inspect_keys_file(path: str) -> KeyStatus needs { std.sys.Fs } {
-    if path.is_empty() || has_nul_byte(path) {
+    let .Some(raw) = keyguard_read_existing_keys(path) else {
         return KeyStatus {
             valid_keys: .None,
             missing_keys: upload_master_key_names(),
             corrupt_keys: [],
         }
     }
-    let raw = try {
-        std.sys.Fs.read_regular_bounded_nofollow(path, UPLOAD_MAX_KEYS_BYTES)?
-    } catch {
-        std.sys.IoError { .. } => {
-            return KeyStatus {
-                valid_keys: .None,
-                missing_keys: upload_master_key_names(),
-                corrupt_keys: [],
-            }
-        }
-    }
+    defer keyguard_wipe_bytes(mut raw)
     inspect_keys_bytes(raw.view_of())
 }
 
@@ -583,6 +570,7 @@ priv fn scan_multipart_file_part(body: [u8], boundary: str) -> MultipartFileScan
     }
 
     let parts: u64 = 0u64
+    let found: Option<(str, u64, u64)> = .None
     while parts < UPLOAD_MAX_PARTS {
         parts += 1u64
         let .Some((disp, data_start)) = upload_parse_part_headers(body, pos) else {
@@ -593,11 +581,18 @@ priv fn scan_multipart_file_part(body: [u8], boundary: str) -> MultipartFileScan
             return .Malformed
         }
         if disp.name == "file" {
+            if found.is_some() {
+                // Reject duplicate `file` parts (multipart smuggling defense).
+                return .Malformed
+            }
             let filename = disp.filename ?? ""
-            return .Found { filename, start: data_start, end: data_end }
+            found = .Some((move filename, data_start, data_end))
         }
         if kind == 1u8 {
-            return .MissingFile
+            return match found {
+                .Some((filename, start, end)) => .Found { filename, start, end }
+                .None => .MissingFile
+            }
         }
         pos = next_pos
     }
@@ -655,70 +650,11 @@ priv fn upload_target_is_forbidden_existing(keys_path: str) -> bool needs { std.
     }
 }
 
-/// Atomically writes `bytes` to `keys_path` with mode `0600` using a randomized `O_CREAT|O_EXCL`
-/// sibling temp file. Refuses symlink or directory targets and removes any temp file on failure.
+/// Atomically and durably writes `bytes` to `keys_path` with mode `0600` using a randomized
+/// `O_CREAT|O_EXCL` sibling temp file. Refuses symlinked parent directories and symlink/directory
+/// targets, syncs before rename, and removes any temp file on failure.
 priv fn write_keys_file_atomic(keys_path: str, bytes: [u8]) needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
-    if keys_path.is_empty() || has_nul_byte(keys_path) {
-        fail std.sys.io(.Invalid, keys_path)
-    }
-    let kp: [u8] = keys_path
-    let last = kp[kp.len() - 1u64]
-    if last == '/' || last == '\\' {
-        fail std.sys.io(.Invalid, keys_path)
-    }
-
-    let parent = try {
-        let p = std.path.parent(keys_path)?
-        if p.is_empty() { "." } else { p }
-    } catch {
-        NotFound { .. } => ".",
-    }
-    if !std.sys.Fs.exists(parent)? {
-        std.sys.Fs.make_dir_all(parent)?
-    }
-    let parent_stat = std.sys.Fs.stat(parent)?
-    if parent_stat.kind != .Dir {
-        fail std.sys.io(.NotDir, parent)
-    }
-    if upload_target_is_forbidden_existing(keys_path) {
-        fail std.sys.io(.Invalid, keys_path)
-    }
-
-    let nonce = try {
-        std.sys.Random.bytes(16u64)?
-    } catch {
-        std.os.Errno { .. } => fail std.sys.io(.Invalid, keys_path),
-    }
-    let suffix = upload_bytes_to_hex(nonce.view_of())
-    let tmp_path = std.path.join(parent, ".keys.tmp.${suffix}")
-    let tmp_os = std.path.OsPath.from_str(tmp_path)
-    let dst_os = std.path.OsPath.from_str(keys_path)
-
-    let fd = std.sys.Fs.open_mode_os(tmp_os, .CreateNew, UPLOAD_KEYS_FILE_MODE)?
-    let committed = false
-    defer {
-        if !committed {
-            let _ = try std.sys.Fs.remove_os(tmp_os)
-        }
-    }
-
-    let write_res: Result<(), std.sys.IoError> = try {
-        std.sys.Fs.write_all(fd, bytes)?
-    }
-    let close_res: Result<(), std.sys.IoError> = try {
-        std.sys.Fs.close(move fd)?
-    }
-    if write_res is .Err(e) {
-        fail e
-    }
-    if close_res is .Err(e) {
-        fail e
-    }
-    if upload_target_is_forbidden_existing(keys_path) {
-        fail std.sys.io(.Invalid, keys_path)
-    }
-    std.sys.Fs.rename_os(tmp_os, dst_os)?
-    committed = true
+    keyguard_write_keys_atomic(keys_path, bytes)?
 }
 
 priv fn upload_json_ok(move body: str) -> http.Response {
@@ -792,6 +728,13 @@ priv fn upload_reply_with_status(cfg: Config, req: http.Request) -> UploadReplyR
     }
     let file_bytes = body[start..end]
     let status = inspect_keys_bytes(file_bytes)
+    let change = match keyguard_read_existing_keys(cfg.keys_path) {
+        .Some(prev_buf) => {
+            defer keyguard_wipe_bytes(mut prev_buf)
+            keyguard_classify_change(.Some(prev_buf.view_of()), file_bytes, status)
+        }
+        .None => keyguard_classify_change(.None, file_bytes, status)
+    }
     let write_res: Result<(), std.sys.IoError> = try {
         write_keys_file_atomic(cfg.keys_path, file_bytes)?
     }
@@ -803,6 +746,7 @@ priv fn upload_reply_with_status(cfg: Config, req: http.Request) -> UploadReplyR
         }
     }
     let is_valid = status.valid_keys == .Some(true)
+    let should_rescan = keyguard_should_rescan(change)
     let payload = std.json.encode(UploadSuccessBody {
         success: true,
         errors: [],
@@ -811,10 +755,25 @@ priv fn upload_reply_with_status(cfg: Config, req: http.Request) -> UploadReplyR
     UploadReplyResult {
         response: upload_json_ok(move payload),
         valid_keys: is_valid,
+        change,
+        should_rescan,
     }
 }
 
-/// Handles post-auth, post-same-origin `POST /api/upload` (console keys upload).
-priv fn upload_reply(cfg: Config, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Random } {
-    upload_reply_with_status(cfg, req).response
+/// Live-administration upload entrypoint (`main.blood` route 56):
+/// validates and stores keys atomically, then durably enqueues `scan_library` into both
+/// `admin.tasks` (setting `admin.tasks_changed = true`) and `blood-tasks.json` when keys change.
+priv fn upload_reply_with_admin(mut admin: Administration, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    let res = upload_reply_with_status(admin.cfg, req)
+    if res.should_rescan {
+        let now = std.time.wall_ns() / 1_000_000_000
+        let queued: Result<Option<u64>, std.sys.IoError> = try {
+            keyguard_queue_rescan_for_admin(mut admin, .Some(now))?
+        }
+        if queued is .Err(_) {
+            return api_error_reply(500u16, "internal server error", false)
+                .with_header("Cache-Control", "private, no-store")
+        }
+    }
+    move res.response
 }

@@ -475,6 +475,7 @@ async function testLibrary() {
           ],
         });
       }
+      if (url === '/api/graphql') return jsonResp({data:{job:{id:'3'}}});
       if (url === '/api/users') return jsonResp(users);
       if (url === '/api/user/signup') {
         const b = JSON.parse(init.body);
@@ -499,6 +500,13 @@ async function testLibrary() {
   // XSS filename is strictly textContent.
   assert.ok(rows[0].textContent.includes(xssName));
   assert.ok(rows[0].textContent.includes('Alpha <script>title</script>'));
+
+  const actions = rows[0].querySelectorAll('button');
+  assert.equal(actions.length, 2);
+  await actions[1].dispatch('click');
+  assert.equal(calls.at(-1)[1], '/api/graphql');
+  assert.ok(calls.at(-1)[2].query.includes('compressFile'));
+  assert.equal(calls.at(-1)[2].variables.id, '1');
 
   // Filter by kind
   env.doc.getElementById('kind').value = 'update';

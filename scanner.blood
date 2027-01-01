@@ -105,6 +105,15 @@ priv fn scanner_walk_root_detailed(root: str, mut out: Vec<ScannedFile>, cancell
                         .None => parsed_path.version
                     }
                     let kind = classify_title_id_str(title_id)
+                    let inv = inspect_archive_file(child_full, meta.len)
+                    let archive_invalid = inv.state is .Invalid
+                    let contents = move inv.contents
+                    if !contents.is_empty() {
+                        let primary = contents[0]
+                        title_id = Option.Some(primary.title_id.clone())
+                        version = Option.Some(primary.version)
+                        kind = primary.kind.clone()
+                    }
                     let dev: u64 = 0
                     let inode: u64 = 0
                     let inode_hi: u64 = 0
@@ -117,6 +126,8 @@ priv fn scanner_walk_root_detailed(root: str, mut out: Vec<ScannedFile>, cancell
                     }
                     out.push(ScannedFile {
                         game: Game {
+                            contents
+                            archive_invalid
                             id: 0
                             root: root.clone()
                             relative_path: child_rel

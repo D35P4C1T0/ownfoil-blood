@@ -23,7 +23,7 @@ priv fn reconcile(admin: std.sync.Mutex<Administration>, state: std.sync.Mutex<L
 }
 
 priv fn scan_timer(admin: std.sync.Mutex<Administration>, state: std.sync.Mutex<Library>, writer: std.sync.Mutex<()>, stop: std.sync.Channel<()>)
-    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } {
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Random, std.os.Libc } {
     let last = std.sys.Clock.now()
     let watcher = LibraryWatcher.open([])
     let changed_at: Option<u64> = .None
@@ -60,7 +60,7 @@ priv fn scan_timer(admin: std.sync.Mutex<Administration>, state: std.sync.Mutex<
             .None
         }
         if refresh_id is .Some(id) { refresh_metadata(admin, state, id) }
-        else if (admin.with { a => has_runnable_job(a.tasks, epoch) }) { run_job(admin, state, writer) }
+        else if (admin.with { a => has_runnable_job(a.tasks, epoch) }) { run_job(admin, state, writer, epoch) }
         let settled = if changed_at is .Some(at) { now >= at && now - at >= 750_000_000 } else { false }
         if due || settled {
             if due { let _ = watcher.poll_changes() }

@@ -1,0 +1,491 @@
+namespace ownfoil
+
+// Test helpers for synthetic plaintext NCA3 and PFS0 fixtures.
+
+priv fn test_put_u32_le(mut buf: Vec<u8>, at: u64, v: u32) {
+    buf[at] = (v & 0xffu32).to_u8()
+    buf[at + 1] = ((v >> 8u32) & 0xffu32).to_u8()
+    buf[at + 2] = ((v >> 16u32) & 0xffu32).to_u8()
+    buf[at + 3] = ((v >> 24u32) & 0xffu32).to_u8()
+}
+
+priv fn test_put_u64_le(mut buf: Vec<u8>, at: u64, v: u64) {
+    for i in 0..8 {
+        buf[at + i] = ((v >> (i * 8)) & 0xff).to_u8()
+    }
+}
+
+priv fn test_make_plaintext_nca(size: u64, with_fs_entry: bool, incompressible: bool) -> Vec<u8> {
+    let nca: Vec<u8> = Vec.filled(size, 0u8)
+    // Plaintext NCA3 magic at 0x200..0x204
+    nca[0x200] = 'N'
+    nca[0x201] = 'C'
+    nca[0x202] = 'A'
+    nca[0x203] = '3'
+    // Declared content size at 0x208..0x210
+    test_put_u64_le(mut nca, 0x208, size)
+    if with_fs_entry && size > 0x4000 {
+        // FS section 0 covering [0x4000 .. size] in 0x200-byte media units
+        test_put_u32_le(mut nca, 0x240, 0x20u32)
+        test_put_u32_le(mut nca, 0x244, (size / 0x200).to_u32())
+        // FS header 0 at 0x400..0x600: version=2, fs_type=1, hash_type=2, encryption_type=1 (None)
+        nca[0x400] = 2u8
+        nca[0x402] = 1u8
+        nca[0x403] = 2u8
+        nca[0x404] = 1u8
+    }
+    if size > 0x4000 {
+        let state: u64 = 0x9e37_79b9_7f4a_7c15
+        for i in 0x4000..size {
+            if incompressible {
+                // Deterministic xorshift64* bytes (hard to compress)
+                state = state ^ (state >> 12)
+                state = state ^ (state << 25)
+                state = state ^ (state >> 27)
+                nca[i] = (state & 0xff).to_u8()
+            } else {
+                // Repetitive compressible synthetic payload
+                nca[i] = (((i - 0x4000) / 79) % 251).to_u8()
+            }
+        }
+    }
+    move nca
+}
+
+priv fn test_make_multi_section_nca(size: u64) -> Vec<u8> {
+    let nca = test_make_plaintext_nca(size, false, false)
+    // Section 0: [0x4000 .. 0x8000] (media 0x20..0x40), plaintext
+    test_put_u32_le(mut nca, 0x240, 0x20u32)
+    test_put_u32_le(mut nca, 0x244, 0x40u32)
+    nca[0x404] = 1u8
+    // Gap at [0x8000 .. 0xA000]
+    // Section 1: [0xA000 .. 0x10000] (media 0x50..0x80), plaintext
+    test_put_u32_le(mut nca, 0x250, 0x50u32)
+    test_put_u32_le(mut nca, 0x254, 0x80u32)
+    nca[0x604] = 1u8
+    // Tail at [0x10000 .. size]
+    move nca
+}
+
+priv fn test_make_pfs0(names: Vec<str>, payloads: Vec<Vec<u8>>) -> Vec<u8> {
+    let strings_len: u64 = 0
+    for i in 0..names.len() {
+        strings_len += names[i].len() + 1
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("PFS0")
+    out.push_u32_le(names.len().to_u32())
+    out.push_u32_le(strings_len.to_u32())
+    out.push_u32_le(0u32)
+    let data_off: u64 = 0
+    let name_off: u64 = 0
+    for i in 0..names.len() {
+        out.push_u64_le(data_off)
+        out.push_u64_le(payloads[i].len())
+        out.push_u32_le(name_off.to_u32())
+        out.push_u32_le(0u32)
+        data_off += payloads[i].len()
+        name_off += names[i].len() + 1
+    }
+    for i in 0..names.len() {
+        out.push_str(names[i])
+        out.push_byte(0u8)
+    }
+    for i in 0..payloads.len() {
+        out.push_bytes(payloads[i].view_of())
+    }
+    out.into_vec()
+}
+
+test "codec roundtrip single plaintext nca nsp to nsz and back" {
+    let nca = test_make_plaintext_nca(0x24000, true, false)
+    let nsp = test_make_pfs0(["01000000000100000000000000000001.nca"], [move nca])
+
+    // Verify original NSP returns Some(empty)
+    let .Some(verified_nsp) = format_transform(nsp.view_of(), "verify_file") else { assert false }
+    assert verified_nsp.is_empty()
+
+    // Compress NSP -> NSZ
+    let .Some(nsz) = format_transform(nsp.view_of(), "compress_file") else { assert false }
+    assert nsz.len() < nsp.len() / 2
+
+    // Inspect NSZ PFS0 and NCZ structure
+    let .Some(entries) = codec_parse_pfs0(nsz.view_of()) else { assert false }
+    assert entries.len() == 1
+    assert entries[0].name == "01000000000100000000000000000001.ncz"
+    let ncz = nsz.view_of()[entries[0].offset..entries[0].offset + entries[0].size]
+    assert codec_eq_ascii(ncz, 0x4000, "NCZSECTN")
+    assert std.bytes.load_u64_le(ncz, 0x4008) == 1
+    assert std.bytes.load_u64_le(ncz, 0x4010) == 0x4000
+    assert std.bytes.load_u64_le(ncz, 0x4018) == 0x20000
+    assert std.bytes.load_u64_le(ncz, 0x4020) == 1
+    assert std.bytes.load_u32_le(ncz, 0x4050) == CODEC_ZSTD_MAGIC
+
+    // Verify NSZ returns Some(empty)
+    let .Some(verified_nsz) = format_transform(nsz.view_of(), "verify_file") else { assert false }
+    assert verified_nsz.is_empty()
+
+    // Decompress NSZ -> NSP matches original byte-for-byte
+    let .Some(restored) = format_transform(nsz.view_of(), "decompress_file") else { assert false }
+    assert restored == nsp
+}
+
+test "codec roundtrip multi-member nsp preserves cnmt small nca multi-section and aux files" {
+    let cnmt = test_make_plaintext_nca(0xC00, false, false)
+    let small = test_make_plaintext_nca(0x4000, false, false)
+    let multi = test_make_multi_section_nca(0x14000)
+    let zero_fs = test_make_plaintext_nca(0x8000, false, true)
+    let tik: Vec<u8> = [0x54u8, 0x49u8, 0x4bu8, 0x01u8]
+    let nsp = test_make_pfs0(
+        ["meta.cnmt.nca", "tiny.nca", "program.nca", "data.nca", "title.tik"],
+        [move cnmt, move small, move multi, move zero_fs, move tik],
+    )
+
+    let .Some(v1) = format_transform(nsp.view_of(), "verify_file") else { assert false }
+    assert v1.is_empty()
+
+    let .Some(nsz) = format_transform(nsp.view_of(), "compress_file") else { assert false }
+    let .Some(entries) = codec_parse_pfs0(nsz.view_of()) else { assert false }
+    assert entries.len() == 5
+    assert entries[0].name == "meta.cnmt.nca"
+    assert entries[1].name == "tiny.nca"
+    assert entries[2].name == "program.ncz"
+    assert entries[3].name == "data.ncz"
+    assert entries[4].name == "title.tik"
+
+    // Multi-section NCA must produce 4 NCZ sections: [0x4000..0x8000], gap [0x8000..0xA000], [0xA000..0x10000], tail [0x10000..0x14000]
+    let prog = nsz.view_of()[entries[2].offset..entries[2].offset + entries[2].size]
+    assert std.bytes.load_u64_le(prog, 0x4008) == 4
+
+    let .Some(v2) = format_transform(nsz.view_of(), "verify_file") else { assert false }
+    assert v2.is_empty()
+
+    let .Some(restored) = format_transform(nsz.view_of(), "decompress_file") else { assert false }
+    assert restored == nsp
+}
+
+test "codec rejects unknown action and wrong direction" {
+    let nca = test_make_plaintext_nca(0x8000, true, false)
+    let nsp = test_make_pfs0(["game.nca"], [move nca])
+    let .Some(nsz) = format_transform(nsp.view_of(), "compress_file") else { assert false }
+
+    assert format_transform(nsp.view_of(), "").is_none()
+    assert format_transform(nsp.view_of(), "convert_file").is_none()
+    assert format_transform(nsp.view_of(), "decompress_file").is_none()
+    assert format_transform(nsz.view_of(), "compress_file").is_none()
+
+    // NSP with only .cnmt.nca / <= 0x4000 .nca verifies OK, but has nothing compressible
+    let cnmt = test_make_plaintext_nca(0xC00, false, false)
+    let small_nsp = test_make_pfs0(["only.cnmt.nca"], [move cnmt])
+    let .Some(v) = format_transform(small_nsp.view_of(), "verify_file") else { assert false }
+    assert v.is_empty()
+    assert format_transform(small_nsp.view_of(), "compress_file").is_none()
+    assert format_transform(small_nsp.view_of(), "decompress_file").is_none()
+}
+
+test "codec rejects malformed truncated and unsafe pfs0 containers" {
+    let empty: Vec<u8> = []
+    assert format_transform(empty.view_of(), "verify_file").is_none()
+    let short: Vec<u8> = [0x50u8, 0x46u8, 0x53u8, 0x30u8]
+    assert format_transform(short.view_of(), "verify_file").is_none()
+
+    // Unsupported HFS0 magic
+    let hfs = test_make_pfs0(["a.nca"], [test_make_plaintext_nca(0xC00, false, false)])
+    hfs[0] = 'H'
+    assert format_transform(hfs.view_of(), "verify_file").is_none()
+    assert format_transform(hfs.view_of(), "compress_file").is_none()
+
+    // XCI header (HEAD at 0x100) is unsupported
+    let xci: Vec<u8> = Vec.filled(0x200, 0u8)
+    xci[0x100] = 'H'
+    xci[0x101] = 'E'
+    xci[0x102] = 'A'
+    xci[0x103] = 'D'
+    assert format_transform(xci.view_of(), "verify_file").is_none()
+
+    // Zero entries
+    let zero_pfs: Vec<u8> = Vec.filled(16, 0u8)
+    zero_pfs[0] = 'P'
+    zero_pfs[1] = 'F'
+    zero_pfs[2] = 'S'
+    zero_pfs[3] = '0'
+    assert format_transform(zero_pfs.view_of(), "verify_file").is_none()
+
+    // No NCA/NCZ member at all
+    let no_nca = test_make_pfs0(["ticket.tik"], [[1u8, 2u8, 3u8]])
+    assert format_transform(no_nca.view_of(), "verify_file").is_none()
+    assert format_transform(no_nca.view_of(), "compress_file").is_none()
+
+    // Unsafe traversal and duplicate names
+    let trav = test_make_pfs0(["../escape.nca"], [test_make_plaintext_nca(0xC00, false, false)])
+    assert format_transform(trav.view_of(), "verify_file").is_none()
+
+    let slash = test_make_pfs0(["dir/a.nca"], [test_make_plaintext_nca(0xC00, false, false)])
+    assert format_transform(slash.view_of(), "verify_file").is_none()
+
+    let dup = test_make_pfs0(
+        ["same.nca", "same.nca"],
+        [test_make_plaintext_nca(0xC00, false, false), test_make_plaintext_nca(0xC00, false, false)],
+    )
+    assert format_transform(dup.view_of(), "verify_file").is_none()
+
+    // Overlapping member ranges in PFS0
+    let overlap = test_make_pfs0(
+        ["one.nca", "two.nca"],
+        [test_make_plaintext_nca(0xC00, false, false), test_make_plaintext_nca(0xC00, false, false)],
+    )
+    test_put_u64_le(mut overlap, 16 + 24, 0)
+    assert format_transform(overlap.view_of(), "verify_file").is_none()
+
+    // Out-of-bounds offset / truncated payload
+    let oob = test_make_pfs0(["one.nca"], [test_make_plaintext_nca(0xC00, false, false)])
+    test_put_u64_le(mut oob, 16, std.u64.MAX)
+    assert format_transform(oob.view_of(), "verify_file").is_none()
+
+    let trunc = test_make_pfs0(["one.nca"], [test_make_plaintext_nca(0xC00, false, false)])
+    trunc.truncate(trunc.len() - 1)
+    assert format_transform(trunc.view_of(), "verify_file").is_none()
+
+    // Unterminated string table entry
+    let unterm = test_make_pfs0(["one.nca"], [test_make_plaintext_nca(0xC00, false, false)])
+    unterm[16 + 24 + 7] = 'x'
+    assert format_transform(unterm.view_of(), "verify_file").is_none()
+
+    // Invalid UTF-8 in member name
+    let bad_utf8 = test_make_pfs0(["one.nca"], [test_make_plaintext_nca(0xC00, false, false)])
+    bad_utf8[16 + 24] = 0xffu8
+    assert format_transform(bad_utf8.view_of(), "verify_file").is_none()
+}
+
+test "codec rejects malformed and encrypted nca fixtures" {
+    // Truncated NCA (< 0xC00)
+    let tiny = test_make_pfs0(["bad.nca"], [Vec.filled(0x800, 0u8)])
+    assert format_transform(tiny.view_of(), "verify_file").is_none()
+    assert format_transform(tiny.view_of(), "compress_file").is_none()
+
+    // Bad magic (e.g. encrypted NCA header)
+    let bad_magic = test_make_plaintext_nca(0x8000, true, false)
+    bad_magic[0x200] = 0x99u8
+    let p_magic = test_make_pfs0(["enc.nca"], [move bad_magic])
+    assert format_transform(p_magic.view_of(), "verify_file").is_none()
+    assert format_transform(p_magic.view_of(), "compress_file").is_none()
+
+    // Declared content_size mismatch
+    let bad_sz = test_make_plaintext_nca(0x8000, true, false)
+    test_put_u64_le(mut bad_sz, 0x208, 0x8200)
+    let p_sz = test_make_pfs0(["sz.nca"], [move bad_sz])
+    assert format_transform(p_sz.view_of(), "verify_file").is_none()
+
+    // Non-zero rights_id (titlekey encrypted)
+    let rights = test_make_plaintext_nca(0x8000, true, false)
+    rights[0x230] = 0x42u8
+    let p_rights = test_make_pfs0(["rights.nca"], [move rights])
+    assert format_transform(p_rights.view_of(), "verify_file").is_none()
+    assert format_transform(p_rights.view_of(), "compress_file").is_none()
+
+    // Encrypted FS section types (AES-XTS=2, AES-CTR=3, AES-CTR-Ex=4, Auto=0)
+    for enc in [0u8, 2u8, 3u8, 4u8] {
+        let enc_nca = test_make_plaintext_nca(0x8000, true, false)
+        enc_nca[0x404] = enc
+        let p_enc = test_make_pfs0(["ctr.nca"], [move enc_nca])
+        assert format_transform(p_enc.view_of(), "verify_file").is_none()
+        assert format_transform(p_enc.view_of(), "compress_file").is_none()
+    }
+
+    // FS section exceeding content_size
+    let bad_fs = test_make_plaintext_nca(0x8000, true, false)
+    test_put_u32_le(mut bad_fs, 0x244, 0x100u32)
+    let p_fs = test_make_pfs0(["fs.nca"], [move bad_fs])
+    assert format_transform(p_fs.view_of(), "verify_file").is_none()
+
+    // Overlapping FS sections
+    let ov_fs = test_make_multi_section_nca(0x14000)
+    test_put_u32_le(mut ov_fs, 0x250, 0x30u32)
+    let p_ov = test_make_pfs0(["ov.nca"], [move ov_fs])
+    assert format_transform(p_ov.view_of(), "verify_file").is_none()
+}
+
+test "codec rejects malformed encrypted block-mode and corrupt ncz fixtures" {
+    let nca = test_make_plaintext_nca(0x8000, true, false)
+    let nsp = test_make_pfs0(["game.nca"], [move nca])
+    let .Some(valid_nsz) = format_transform(nsp.view_of(), "compress_file") else { assert false }
+    let .Some(entries) = codec_parse_pfs0(valid_nsz.view_of()) else { assert false }
+    let base_ncz = valid_nsz.view_of()[entries[0].offset..entries[0].offset + entries[0].size].to_vec()
+
+    // Bad NCZSECTN magic
+    let bad_magic = base_ncz.clone()
+    bad_magic[0x4000] = 'X'
+    let p1 = test_make_pfs0(["game.ncz"], [move bad_magic])
+    assert format_transform(p1.view_of(), "verify_file").is_none()
+    assert format_transform(p1.view_of(), "decompress_file").is_none()
+
+    // Encrypted NCZ section (crypto_type = 3 AES-CTR, 4 AES-CTR-Ex)
+    for ctype in [0u64, 2u64, 3u64, 4u64] {
+        let enc_ncz = base_ncz.clone()
+        test_put_u64_le(mut enc_ncz, 0x4020, ctype)
+        let p = test_make_pfs0(["game.ncz"], [move enc_ncz])
+        assert format_transform(p.view_of(), "verify_file").is_none()
+        assert format_transform(p.view_of(), "decompress_file").is_none()
+    }
+
+    // Block-mode NCZ (NCZBLOCK) rejected as unsupported
+    let blk_ncz = base_ncz.clone()
+    blk_ncz.truncate(0x4050)
+    let blk_bytes = std.bytes.Bytes.from_vec(move blk_ncz)
+    blk_bytes.push_str("NCZBLOCK")
+    blk_bytes.push_u64_le(0u64)
+    blk_bytes.push_u64_le(0u64)
+    let p_blk = test_make_pfs0(["game.ncz"], [blk_bytes.into_vec()])
+    assert format_transform(p_blk.view_of(), "verify_file").is_none()
+    assert format_transform(p_blk.view_of(), "decompress_file").is_none()
+
+    // Corrupt Zstd payload (flipped byte in frame)
+    let corrupt_ncz = base_ncz.clone()
+    let last = corrupt_ncz.len() - 1
+    corrupt_ncz[last] = corrupt_ncz[last] ^ 0xffu8
+    let p_corrupt = test_make_pfs0(["game.ncz"], [move corrupt_ncz])
+    assert format_transform(p_corrupt.view_of(), "verify_file").is_none()
+    assert format_transform(p_corrupt.view_of(), "decompress_file").is_none()
+
+    // Truncated Zstd payload
+    let trunc_ncz = base_ncz.clone()
+    trunc_ncz.truncate(trunc_ncz.len() - 5)
+    let p_trunc = test_make_pfs0(["game.ncz"], [move trunc_ncz])
+    assert format_transform(p_trunc.view_of(), "verify_file").is_none()
+    assert format_transform(p_trunc.view_of(), "decompress_file").is_none()
+
+    // Trailing garbage after valid Zstd frame
+    let extra_ncz = base_ncz.clone()
+    extra_ncz.push(0x42u8)
+    let p_extra = test_make_pfs0(["game.ncz"], [move extra_ncz])
+    assert format_transform(p_extra.view_of(), "verify_file").is_none()
+    assert format_transform(p_extra.view_of(), "decompress_file").is_none()
+
+    // Decompressed payload shorter than declared NCZ section size (and NCA content_size)
+    let short_payload = std.compress.zstd.compress(Vec.filled(0x2000, 0x11u8).view_of())
+    let short_ncz = base_ncz.clone()
+    short_ncz.truncate(0x4050)
+    short_ncz.push_bytes(short_payload.view_of())
+    let p_short = test_make_pfs0(["game.ncz"], [move short_ncz])
+    assert format_transform(p_short.view_of(), "verify_file").is_none()
+    assert format_transform(p_short.view_of(), "decompress_file").is_none()
+
+    // Decompressed payload larger than declared NCZ section size
+    let big_payload = std.compress.zstd.compress(Vec.filled(0x5000, 0x22u8).view_of())
+    let big_ncz = base_ncz.clone()
+    big_ncz.truncate(0x4050)
+    big_ncz.push_bytes(big_payload.view_of())
+    let p_big = test_make_pfs0(["game.ncz"], [move big_ncz])
+    assert format_transform(p_big.view_of(), "verify_file").is_none()
+    assert format_transform(p_big.view_of(), "decompress_file").is_none()
+
+    // Overlapping NCZ sections
+    let ov_bytes = std.bytes.Bytes.new()
+    ov_bytes.push_bytes(base_ncz.view_of()[0..0x4000])
+    ov_bytes.push_str("NCZSECTN")
+    ov_bytes.push_u64_le(2u64)
+    for _ in 0..2 {
+        ov_bytes.push_u64_le(0x4000u64)
+        ov_bytes.push_u64_le(0x2000u64)
+        ov_bytes.push_u64_le(1u64)
+        ov_bytes.push_u64_le(0u64)
+        ov_bytes.push_u64_le(0u64)
+        ov_bytes.push_u64_le(0u64)
+        ov_bytes.push_u64_le(0u64)
+        ov_bytes.push_u64_le(0u64)
+    }
+    ov_bytes.push_bytes(base_ncz.view_of()[0x4050..base_ncz.len()])
+    let p_ov = test_make_pfs0(["game.ncz"], [ov_bytes.into_vec()])
+    assert format_transform(p_ov.view_of(), "verify_file").is_none()
+    assert format_transform(p_ov.view_of(), "decompress_file").is_none()
+
+    // Name collision on both verify and decompress (both foo.nca and foo.ncz in same PFS0)
+    let collide = test_make_pfs0(
+        ["game.nca", "game.ncz"],
+        [test_make_plaintext_nca(0xC00, false, false), base_ncz.clone()],
+    )
+    assert format_transform(collide.view_of(), "verify_file").is_none()
+    assert format_transform(collide.view_of(), "decompress_file").is_none()
+
+    // Oversized (> 64 MiB) declared NCZ expansion rejected cleanly
+    let bomb_ncz = base_ncz.clone()
+    let huge_size = CODEC_MAX_BYTES + 0x200
+    test_put_u64_le(mut bomb_ncz, 0x208, huge_size)
+    test_put_u32_le(mut bomb_ncz, 0x244, (huge_size / 0x200).to_u32())
+    test_put_u64_le(mut bomb_ncz, 0x4018, huge_size - 0x4000)
+    let p_bomb = test_make_pfs0(["bomb.ncz"], [move bomb_ncz])
+    assert format_transform(p_bomb.view_of(), "verify_file").is_none()
+    assert format_transform(p_bomb.view_of(), "decompress_file").is_none()
+}
+
+test "codec handles aligned pfs0 padding and streaming zstd frames without content size" {
+    // Build a PFS0 with 32-byte alignment padding between entries and trailing padding.
+    let nca = test_make_plaintext_nca(0x8000, true, false)
+    let tik: Vec<u8> = [0x11u8, 0x22u8, 0x33u8]
+    let out = std.bytes.Bytes.new()
+    out.push_str("PFS0")
+    out.push_u32_le(2u32)
+    out.push_u32_le(20u32) // "game.nca\0" (9) + "a.tik\0" (6) + 5 padding zeros
+    out.push_u32_le(0u32)
+    // Entry 0 at offset 0x20 (after 32 bytes padding)
+    out.push_u64_le(0x20u64)
+    out.push_u64_le(nca.len())
+    out.push_u32_le(0u32)
+    out.push_u32_le(0u32)
+    // Entry 1 at offset 0x20 + nca.len() + 0x10
+    out.push_u64_le(0x30u64 + nca.len())
+    out.push_u64_le(tik.len())
+    out.push_u32_le(9u32)
+    out.push_u32_le(0u32)
+    out.push_str("game.nca")
+    out.push_byte(0u8)
+    out.push_str("a.tik")
+    out.push_byte(0u8)
+    for _ in 0..5 { out.push_byte(0u8) }
+    for _ in 0..0x20 { out.push_byte(0u8) }
+    out.push_bytes(nca.view_of())
+    for _ in 0..0x10 { out.push_byte(0u8) }
+    out.push_bytes(tik.view_of())
+    for _ in 0..0x10 { out.push_byte(0u8) }
+    let padded_nsp = out.into_vec()
+
+    let .Some(v) = format_transform(padded_nsp.view_of(), "verify_file") else { assert false }
+    assert v.is_empty()
+    let .Some(nsz) = format_transform(padded_nsp.view_of(), "compress_file") else { assert false }
+    let .Some(restored) = format_transform(nsz.view_of(), "decompress_file") else { assert false }
+    let .Some(entries) = codec_parse_pfs0(restored.view_of()) else { assert false }
+    assert entries.len() == 2
+    assert entries[0].name == "game.nca"
+    assert restored.view_of()[entries[0].offset..entries[0].offset + entries[0].size].to_vec() == nca
+    assert entries[1].name == "a.tik"
+    assert restored.view_of()[entries[1].offset..entries[1].offset + entries[1].size].to_vec() == tik
+
+    // Also verify an externally encoded streaming Zstd frame (no content_size, no checksum) inside NCZ.
+    let enc = std.compress.zstd.Encoder.with_options(std.compress.zstd.EncodeOptions {
+        window_log: 14,
+        checksum: false,
+        content_size: .None,
+    })
+    let zstream: Vec<u8> = []
+    enc.push(nca.view_of()[0x4000..nca.len()], mut zstream)
+    let _ = enc.finish(mut zstream)?
+    let ext_ncz = std.bytes.Bytes.new()
+    ext_ncz.push_bytes(nca.view_of()[0..0x4000])
+    ext_ncz.push_str("NCZSECTN")
+    ext_ncz.push_u64_le(1u64)
+    ext_ncz.push_u64_le(0x4000u64)
+    ext_ncz.push_u64_le(nca.len() - 0x4000)
+    ext_ncz.push_u64_le(1u64)
+    ext_ncz.push_u64_le(0u64)
+    for _ in 0..4 { ext_ncz.push_u64_le(0u64) }
+    ext_ncz.push_bytes(zstream.view_of())
+    let ext_nsz = test_make_pfs0(["game.ncz"], [ext_ncz.into_vec()])
+
+    let .Some(ev) = format_transform(ext_nsz.view_of(), "verify_file") else { assert false }
+    assert ev.is_empty()
+    let .Some(dec) = format_transform(ext_nsz.view_of(), "decompress_file") else { assert false }
+    let .Some(dec_entries) = codec_parse_pfs0(dec.view_of()) else { assert false }
+    assert dec_entries.len() == 1
+    assert dec_entries[0].name == "game.nca"
+    assert dec.view_of()[dec_entries[0].offset..dec_entries[0].offset + dec_entries[0].size].to_vec() == nca
+}

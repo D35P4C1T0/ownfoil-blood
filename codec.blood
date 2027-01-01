@@ -1,0 +1,379 @@
+namespace ownfoil
+
+// Pure bounded PFS0 (NSP <-> NSZ) format codec for synthetic plaintext NCA/NCZ fixtures.
+// Supports verify_file, compress_file, and decompress_file up to 64 MiB without keys or crypto.
+
+priv const CODEC_MAX_BYTES: u64 = 67_108_864
+priv const CODEC_MAX_STRINGS: u64 = 16_777_216
+priv const CODEC_NCA_MIN_HEADER: u64 = 0xC00
+priv const CODEC_NCZ_HEADER: u64 = 0x4000
+priv const CODEC_NCZ_SECTION_BYTES: u64 = 64
+priv const CODEC_MAX_NCZ_SECTIONS: u64 = 100_000
+priv const CODEC_CRYPTO_NONE: u64 = 1
+priv const CODEC_ZSTD_MAGIC: u32 = 0xfd2f_b528u32
+
+@derive(Copy)
+priv struct CodecNczSection {
+    priv offset: u64
+    priv size: u64
+}
+
+@derive(Copy)
+priv struct CodecRange {
+    priv start: u64
+    priv end: u64
+}
+
+priv fn codec_eq_ascii(bytes: [u8], at: u64, lit: str) -> bool {
+    if at > bytes.len() || lit.len() > bytes.len() - at { return false }
+    for i in 0..lit.len() {
+        if bytes[at + i] != lit.byte(i) { return false }
+    }
+    true
+}
+
+priv fn codec_valid_member_name(name: str) -> bool {
+    if name.is_empty() || name == "." || name == ".." { return false }
+    if name == ".nca" || name == ".ncz" || name == ".cnmt.nca" { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b == '/' || b == '\\' || b == 0 { return false }
+    }
+    true
+}
+
+priv fn codec_has_duplicate_names(move names: Vec<str>) -> bool {
+    if names.len() < 2 { return false }
+    names.sort()
+    for i in 1..names.len() {
+        if names[i - 1] == names[i] { return true }
+    }
+    false
+}
+
+priv fn codec_cmp_range(a: CodecRange, b: CodecRange) -> Ordering {
+    let first = std.Ord.cmp(a.start, b.start)
+    if first != .Equal { return first }
+    std.Ord.cmp(a.end, b.end)
+}
+
+// Use the scanner's bounds, name and overlap checks for both directions.
+priv fn codec_parse_pfs0(input: [u8]) -> Option<Vec<ArchiveEntry>> {
+    if input.len() > CODEC_MAX_BYTES || !inventory_is_pfs0_magic(input) { return .None }
+    let entries = inventory_parse_pfs0_slice(input, 0, input.len()) ?? return .None
+    let content = false
+    for entry in entries {
+        if !codec_valid_member_name(entry.name) { return .None }
+        if entry.name.ends_with(".nca") || entry.name.ends_with(".ncz") { content = true }
+    }
+    if !content { return .None }
+    .Some(move entries)
+}
+
+priv fn codec_is_nca_magic(bytes: [u8]) -> bool {
+    if bytes.len() < 0x204 { return false }
+    if bytes[0x200] != 'N' || bytes[0x201] != 'C' || bytes[0x202] != 'A' { return false }
+    let ver = bytes[0x203]
+    ver == '3' || ver == '2' || ver == '0'
+}
+
+priv fn codec_validate_nca_header(header: [u8], expected_size: u64) -> Option<Vec<CodecNczSection>> {
+    if expected_size < CODEC_NCA_MIN_HEADER || expected_size > CODEC_MAX_BYTES { return .None }
+    if header.len() < CODEC_NCA_MIN_HEADER { return .None }
+    if !codec_is_nca_magic(header) { return .None }
+    let declared_size = std.bytes.load_u64_le(header, 0x208)
+    if declared_size != expected_size { return .None }
+    // Plain unencrypted fixtures must have an all-zero rights ID (no titlekey encryption).
+    for i in 0x230..0x240 {
+        if header[i] != 0 { return .None }
+    }
+    let fs_ranges: Vec<CodecRange> = []
+    for idx in 0..4 {
+        let entry_off = 0x240 + idx * 16
+        let start_media = std.bytes.load_u32_le(header, entry_off).to_u64()
+        let end_media = std.bytes.load_u32_le(header, entry_off + 4).to_u64()
+        if start_media == 0 && end_media == 0 { continue }
+        let start = start_media * 0x200
+        let end = end_media * 0x200
+        if start < CODEC_NCA_MIN_HEADER || start >= end || end > expected_size { return .None }
+        let fs_header_off = 0x400 + idx * 0x200
+        let enc_type = header[fs_header_off + 4]
+        // Only EncryptionType::None (1) is supported; reject encrypted or unknown sections.
+        if enc_type != 1 { return .None }
+        fs_ranges.push(CodecRange { start: start, end: end })
+    }
+    fs_ranges.sort_by { (a: CodecRange, b: CodecRange) -> Ordering => codec_cmp_range(a, b) }
+    for i in 1..fs_ranges.len() {
+        if fs_ranges[i - 1].end > fs_ranges[i].start { return .None }
+    }
+    let sections: Vec<CodecNczSection> = []
+    if expected_size > CODEC_NCZ_HEADER {
+        let cursor = CODEC_NCZ_HEADER
+        for r in fs_ranges {
+            if r.end <= CODEC_NCZ_HEADER { continue }
+            let s_start = if r.start > CODEC_NCZ_HEADER { r.start } else { CODEC_NCZ_HEADER }
+            if s_start < cursor { return .None }
+            if s_start > cursor {
+                sections.push(CodecNczSection { offset: cursor, size: s_start - cursor })
+            }
+            sections.push(CodecNczSection { offset: s_start, size: r.end - s_start })
+            cursor = r.end
+        }
+        if cursor < expected_size {
+            sections.push(CodecNczSection { offset: cursor, size: expected_size - cursor })
+        }
+        if sections.is_empty() { return .None }
+    }
+    .Some(move sections)
+}
+
+priv fn codec_compress_nca(nca: [u8], sections: Vec<CodecNczSection>, max_bytes: u64) -> Option<Vec<u8>> {
+    if nca.len() <= CODEC_NCZ_HEADER || sections.is_empty() { return .None }
+    let meta_bytes = CODEC_NCZ_HEADER + 16 + sections.len() * CODEC_NCZ_SECTION_BYTES
+    if meta_bytes >= max_bytes { return .None }
+    let compressed = std.compress.zstd.compress(nca[CODEC_NCZ_HEADER..nca.len()])
+    if compressed.is_empty() || compressed.len() > max_bytes - meta_bytes { return .None }
+    let out = std.bytes.Bytes.with_capacity(meta_bytes + compressed.len())
+    out.push_bytes(nca[0..CODEC_NCZ_HEADER])
+    out.push_str("NCZSECTN")
+    out.push_u64_le(sections.len())
+    for sec in sections {
+        out.push_u64_le(sec.offset)
+        out.push_u64_le(sec.size)
+        out.push_u64_le(CODEC_CRYPTO_NONE)
+        out.push_u64_le(0u64)
+        // Zeroed 16-byte key + 16-byte counter (unused for plaintext crypto_type 1).
+        out.push_u64_le(0u64)
+        out.push_u64_le(0u64)
+        out.push_u64_le(0u64)
+        out.push_u64_le(0u64)
+    }
+    out.push_bytes(compressed.view_of())
+    .Some(out.into_vec())
+}
+
+priv fn codec_decompress_ncz(ncz: [u8], max_bytes: u64) -> Option<Vec<u8>> {
+    if ncz.len() <= CODEC_NCZ_HEADER + 16 { return .None }
+    if !codec_eq_ascii(ncz, CODEC_NCZ_HEADER, "NCZSECTN") { return .None }
+    let sec_count = std.bytes.load_u64_le(ncz, CODEC_NCZ_HEADER + 8)
+    if sec_count == 0 || sec_count > CODEC_MAX_NCZ_SECTIONS { return .None }
+    let table_bytes = sec_count * CODEC_NCZ_SECTION_BYTES
+    let tail_avail = ncz.len() - (CODEC_NCZ_HEADER + 16)
+    if table_bytes >= tail_avail { return .None }
+    let payload_off = CODEC_NCZ_HEADER + 16 + table_bytes
+    let cursor = CODEC_NCZ_HEADER
+    for i in 0..sec_count {
+        let at = CODEC_NCZ_HEADER + 16 + i * CODEC_NCZ_SECTION_BYTES
+        let sec_off = std.bytes.load_u64_le(ncz, at)
+        let sec_size = std.bytes.load_u64_le(ncz, at + 8)
+        let sec_crypto = std.bytes.load_u64_le(ncz, at + 16)
+        // Plain unencrypted sections ONLY (crypto_type == 1).
+        if sec_crypto != CODEC_CRYPTO_NONE { return .None }
+        if sec_off < CODEC_NCZ_HEADER || sec_size == 0 || sec_off < cursor { return .None }
+        if sec_off > max_bytes || sec_size > max_bytes - sec_off { return .None }
+        cursor = sec_off + sec_size
+    }
+    let expected_nca_size = cursor
+    if expected_nca_size <= CODEC_NCZ_HEADER || expected_nca_size > max_bytes { return .None }
+    let header_slice = ncz[0..CODEC_NCZ_HEADER]
+    let _ = codec_validate_nca_header(header_slice, expected_nca_size) ?? return .None
+    let zstd_payload = ncz[payload_off..ncz.len()]
+    // Reject block-mode NCZ (NCZBLOCK); only solid Zstd frames without dictionaries are supported.
+    if codec_eq_ascii(zstd_payload, 0, "NCZBLOCK") { return .None }
+    if zstd_payload.len() < 4 || std.bytes.load_u32_le(zstd_payload, 0) != CODEC_ZSTD_MAGIC { return .None }
+    let expected_payload = expected_nca_size - CODEC_NCZ_HEADER
+    let fh = std.compress.zstd.inspect_frame_header(zstd_payload) ?? return .None
+    if fh.dict_id != 0u32 { return .None }
+    if fh.content_size is .Some(cs) {
+        if cs > expected_payload { return .None }
+    }
+    // Cap eager pre-allocation so a small corrupt NCZ claiming 64 MiB does not over-allocate.
+    let prealloc_cap: u64 = 1_048_576
+    let prealloc = if expected_nca_size < prealloc_cap { expected_nca_size } else { prealloc_cap }
+    let out: Vec<u8> = Vec.with_capacity(prealloc)
+    out.push_bytes(header_slice)
+    let written = std.compress.zstd.decompress_into(zstd_payload, expected_payload, mut out) ?? return .None
+    if written != expected_payload || out.len() != expected_nca_size { return .None }
+    .Some(move out)
+}
+
+priv fn codec_rename_ext(name: str, from_ext: str, to_ext: str) -> str {
+    let stem: view str = name[0..name.len() - from_ext.len()]
+    "$stem$to_ext"
+}
+
+priv fn codec_build_pfs0(names: Vec<str>, payloads: Vec<Vec<u8>>) -> Option<Vec<u8>> {
+    if names.is_empty() || names.len() != payloads.len() { return .None }
+    let strings_len: u64 = 0
+    let check_names: Vec<str> = Vec.with_capacity(names.len())
+    for i in 0..names.len() {
+        let name = names[i]
+        if !codec_valid_member_name(name) { return .None }
+        if name.len() + 1 > CODEC_MAX_STRINGS - strings_len { return .None }
+        strings_len += name.len() + 1
+        check_names.push(name.clone())
+    }
+    if codec_has_duplicate_names(move check_names) { return .None }
+    let table_bytes = names.len() * 24
+    if 16 + table_bytes > CODEC_MAX_BYTES || strings_len > CODEC_MAX_BYTES - 16 - table_bytes { return .None }
+    let header_size = 16 + table_bytes + strings_len
+    let total_size = header_size
+    for i in 0..payloads.len() {
+        let sz = payloads[i].len()
+        if sz > CODEC_MAX_BYTES - total_size { return .None }
+        total_size += sz
+    }
+    let out = std.bytes.Bytes.with_capacity(total_size)
+    out.push_str("PFS0")
+    out.push_u32_le(names.len().to_u32())
+    out.push_u32_le(strings_len.to_u32())
+    out.push_u32_le(0u32)
+    let data_offset: u64 = 0
+    let name_offset: u64 = 0
+    for i in 0..names.len() {
+        let sz = payloads[i].len()
+        out.push_u64_le(data_offset)
+        out.push_u64_le(sz)
+        out.push_u32_le(name_offset.to_u32())
+        out.push_u32_le(0u32)
+        data_offset += sz
+        name_offset += names[i].len() + 1
+    }
+    for i in 0..names.len() {
+        out.push_str(names[i])
+        out.push_byte(0u8)
+    }
+    for i in 0..payloads.len() {
+        out.push_bytes(payloads[i].view_of())
+    }
+    .Some(out.into_vec())
+}
+
+priv fn codec_verify_pfs0(input: [u8]) -> Option<Vec<u8>> {
+    let entries = codec_parse_pfs0(input) ?? return .None
+    let strings_len: u64 = 0
+    let normalized_names: Vec<str> = Vec.with_capacity(entries.len())
+    for i in 0..entries.len() {
+        let name = entries[i].name
+        if name.len() + 1 > CODEC_MAX_STRINGS - strings_len { return .None }
+        strings_len += name.len() + 1
+        if name.ends_with(".ncz") {
+            normalized_names.push(codec_rename_ext(name, ".ncz", ".nca"))
+        } else {
+            normalized_names.push(name.clone())
+        }
+    }
+    if codec_has_duplicate_names(move normalized_names) { return .None }
+    let header_size = 16 + entries.len() * 24 + strings_len
+    if header_size > CODEC_MAX_BYTES { return .None }
+    let budget = CODEC_MAX_BYTES - header_size
+    for i in 0..entries.len() {
+        let entry = entries[i]
+        let slice = input[entry.offset..entry.offset + entry.size]
+        if entry.name.ends_with(".nca") {
+            if entry.size > budget { return .None }
+            let _ = codec_validate_nca_header(slice, entry.size) ?? return .None
+            budget -= entry.size
+        } else if entry.name.ends_with(".ncz") {
+            let decoded = codec_decompress_ncz(slice, budget) ?? return .None
+            budget -= decoded.len()
+        } else {
+            if entry.size > budget { return .None }
+            budget -= entry.size
+        }
+    }
+    let empty: Vec<u8> = []
+    .Some(move empty)
+}
+
+priv fn codec_compress_pfs0(input: [u8]) -> Option<Vec<u8>> {
+    let entries = codec_parse_pfs0(input) ?? return .None
+    let strings_len: u64 = 0
+    for i in 0..entries.len() {
+        let name = entries[i].name
+        if name.ends_with(".ncz") { return .None }
+        if name.len() + 1 > CODEC_MAX_STRINGS - strings_len { return .None }
+        strings_len += name.len() + 1
+    }
+    let header_size = 16 + entries.len() * 24 + strings_len
+    if header_size > CODEC_MAX_BYTES { return .None }
+    let budget = CODEC_MAX_BYTES - header_size
+    let out_names: Vec<str> = Vec.with_capacity(entries.len())
+    let out_payloads: Vec<Vec<u8>> = Vec.with_capacity(entries.len())
+    let compressed_count: u64 = 0
+    for i in 0..entries.len() {
+        let entry = entries[i]
+        let slice = input[entry.offset..entry.offset + entry.size]
+        if entry.name.ends_with(".nca") {
+            let sections = codec_validate_nca_header(slice, entry.size) ?? return .None
+            if !entry.name.ends_with(".cnmt.nca") && entry.size > CODEC_NCZ_HEADER {
+                let ncz = codec_compress_nca(slice, sections, budget) ?? return .None
+                budget -= ncz.len()
+                out_names.push(codec_rename_ext(entry.name, ".nca", ".ncz"))
+                out_payloads.push(move ncz)
+                compressed_count += 1
+            } else {
+                if entry.size > budget { return .None }
+                budget -= entry.size
+                out_names.push(entry.name.clone())
+                out_payloads.push(slice.to_vec())
+            }
+        } else {
+            if entry.size > budget { return .None }
+            budget -= entry.size
+            out_names.push(entry.name.clone())
+            out_payloads.push(slice.to_vec())
+        }
+    }
+    if compressed_count == 0 { return .None }
+    codec_build_pfs0(out_names, out_payloads)
+}
+
+priv fn codec_decompress_pfs0(input: [u8]) -> Option<Vec<u8>> {
+    let entries = codec_parse_pfs0(input) ?? return .None
+    let strings_len: u64 = 0
+    let ncz_count: u64 = 0
+    for i in 0..entries.len() {
+        let name = entries[i].name
+        if name.ends_with(".ncz") { ncz_count += 1 }
+        if name.len() + 1 > CODEC_MAX_STRINGS - strings_len { return .None }
+        strings_len += name.len() + 1
+    }
+    if ncz_count == 0 { return .None }
+    let header_size = 16 + entries.len() * 24 + strings_len
+    if header_size > CODEC_MAX_BYTES { return .None }
+    let budget = CODEC_MAX_BYTES - header_size
+    let out_names: Vec<str> = Vec.with_capacity(entries.len())
+    let out_payloads: Vec<Vec<u8>> = Vec.with_capacity(entries.len())
+    for i in 0..entries.len() {
+        let entry = entries[i]
+        let slice = input[entry.offset..entry.offset + entry.size]
+        if entry.name.ends_with(".ncz") {
+            let nca = codec_decompress_ncz(slice, budget) ?? return .None
+            budget -= nca.len()
+            out_names.push(codec_rename_ext(entry.name, ".ncz", ".nca"))
+            out_payloads.push(move nca)
+        } else if entry.name.ends_with(".nca") {
+            if entry.size > budget { return .None }
+            let _ = codec_validate_nca_header(slice, entry.size) ?? return .None
+            budget -= entry.size
+            out_names.push(entry.name.clone())
+            out_payloads.push(slice.to_vec())
+        } else {
+            if entry.size > budget { return .None }
+            budget -= entry.size
+            out_names.push(entry.name.clone())
+            out_payloads.push(slice.to_vec())
+        }
+    }
+    codec_build_pfs0(out_names, out_payloads)
+}
+
+priv fn format_transform(input: [u8], action: str) -> Option<Vec<u8>> {
+    match action {
+        "verify_file" => codec_verify_pfs0(input)
+        "compress_file" => codec_compress_pfs0(input)
+        "decompress_file" => codec_decompress_pfs0(input)
+        _ => .None
+    }
+}

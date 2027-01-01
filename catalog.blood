@@ -30,9 +30,18 @@ pub fn ContentKind.from_str(raw: str) -> ContentKind {
     }
 }
 
+@derive(Eq, Hash, Show, std.Json)
+pub struct ArchiveApp {
+    pub title_id: str
+    pub version: u64
+    pub kind: str
+}
+
 /// A single scanned Switch content file (`.nsp`, `.xci`, `.nsz`, `.xcz`) with parsed metadata.
 @derive(Eq, Hash, Show, std.Json)
 pub struct Game {
+    pub contents: Vec<ArchiveApp> = []
+    pub archive_invalid: bool = false
     pub id: u64
     pub root: str
     pub relative_path: str
@@ -350,6 +359,13 @@ priv fn catalog_compute_fingerprint(files: [Game]) -> u64 {
         catalog_hash_opt_str(mut h, file.title_id)
         catalog_hash_opt_u64(mut h, file.version)
         catalog_hash_str(mut h, file.kind)
+        catalog_hash_u64(mut h, if file.archive_invalid { 1 } else { 0 })
+        catalog_hash_u64(mut h, file.contents.len())
+        for app in file.contents {
+            catalog_hash_str(mut h, app.title_id)
+            catalog_hash_u64(mut h, app.version)
+            catalog_hash_str(mut h, app.kind)
+        }
     }
     h.finish()
 }
@@ -364,6 +380,18 @@ pub fn Catalog.from_files(move files: Vec<Game>) -> Catalog {
     let base_titles: Map<str, Vec<u64>> = Map.new()
     for idx in 0..files.len() {
         let f = files[idx]
+        if !f.contents.is_empty() {
+            let seen_ids: Set<str> = Set.new()
+            let seen_bases: Set<str> = Set.new()
+            for app in f.contents {
+                let key = std.text.ascii_upper_str(app.title_id)
+                if seen_ids.insert(key.clone()) { titles.push_entry(key.clone(), idx) }
+                if catalog_derive_base_title_id(app.kind, .Some(key.clone())) is .Some(base) {
+                    if seen_bases.insert(base.clone()) { base_titles.push_entry(move base, idx) }
+                }
+            }
+            continue
+        }
         if f.title_id is .Some(tid) {
             let key = std.text.ascii_upper_str(tid)
             titles.push_entry(move key, idx)
@@ -424,19 +452,7 @@ pub fn Catalog.files_by_content_kind(c: Catalog, kind: ContentKind) -> Vec<Game>
 }
 
 pub fn Catalog.search(c: Catalog, query: str) -> Vec<Game> {
-    let q = std.text.ascii_lower_str(query)
-    let out: Vec<Game> = []
-    for file in c.files {
-        let name_hit = std.text.ascii_lower_str(file.name).contains(q)
-        let title_hit = match file.title_id {
-            .Some(tid) => std.text.ascii_lower_str(tid).contains(q)
-            .None => false
-        }
-        if name_hit || title_hit {
-            out.push(file.clone())
-        }
-    }
-    out
+    search_games(c.files, query)
 }
 
 priv fn catalog_collect_indices(files: [Game], indices: [u64]) -> Vec<Game> {

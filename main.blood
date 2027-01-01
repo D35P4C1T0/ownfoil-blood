@@ -1,7 +1,7 @@
 namespace ownfoil
 
 pub fn main() -> u8 fails { std.sys.IoError, std.os.Errno, http.RouteConflict } {
-    provide { std.sys.Host, OpenSsl, std.tasks.PoolTasks } {
+    provide { std.os.Libc, std.sys.Host, OpenSsl, std.tasks.PoolTasks } {
         let cfg = config()?
         let .Some(.V4 { addr }) = http.parse_ip(cfg.host) else {
             std.sys.Stdio.eprintln("Expected an IPv4 bind address")
@@ -34,7 +34,7 @@ pub fn main() -> u8 fails { std.sys.IoError, std.os.Errno, http.RouteConflict } 
 }
 
 priv fn run_server(admin: std.sync.Mutex<Administration>, state: std.sync.Mutex<Library>, move uid: str, addr: u32, port: u16, transfers: std.sync.Mutex<Vec<Transfer>>, writer: std.sync.Mutex<()>, access: std.sync.Mutex<Accounts>, sockets: std.sync.Mutex<Vec<std.os.Fd>>, ws: WsHub)
-    needs { std.sys.Process, std.tasks.Tasks, std.sys.Stdio, std.sys.Random, OpenSsl, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, http.RouteConflict } {
+    needs { std.os.Libc, std.sys.Process, std.tasks.Tasks, std.sys.Stdio, std.sys.Random, OpenSsl, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, http.RouteConflict } {
     let pool = http.WorkerPool.new(http.WorkerConfig { workers: 1, offload: http.OffloadOptions { max_in_flight: 8 } }) ?? fail std.sys.io(.Invalid, "scan worker")
     defer pool.release()
     let stop = std.sync.Channel.new<()>(1)
@@ -169,6 +169,13 @@ priv layer Server(admin: std.sync.Mutex<Administration>, state: std.sync.Mutex<L
                     accounts_state.with { a => .Reply(enrichment_request(mut runtime, mut lib, a, req)) }
                 }
             }
+            if req.route_id == 56 {
+                return .Reply(accounts_state.with { a =>
+                    let .Some(user) = request_user(runtime.cfg, a, req) else { return challenge() }
+                    if !user.has_access(.Admin) || !same_origin(req) { return http.Response.empty(403) }
+                    upload_reply_with_admin(mut runtime, req)
+                })
+            }
             let cfg: view Config = runtime.cfg
             state.with { mut library =>
                 accounts_state.with { mut a =>
@@ -262,10 +269,9 @@ priv fn respond(cfg: Config, mut a: Accounts, mut library: Library, req: http.Re
         36 | 37 => return admin_api(cfg, mut a, req)
         _ => ()
     }
-    if req.route_id == 39 || req.route_id == 56 {
+    if req.route_id == 39 {
         let .Some(user) = request_user(cfg, a, req) else { return challenge() }
         if !user.has_access(.Admin) || !same_origin(req) { return http.Response.empty(403) }
-        if req.route_id == 56 { return upload_reply(cfg, req) }
         return management_preview(cfg, games, req, titledb_enrich_title_names(db, games.view_of()))
     }
     if req.route_id == 16 {

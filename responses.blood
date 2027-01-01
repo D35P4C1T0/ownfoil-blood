@@ -675,6 +675,26 @@ priv fn build_update_version_entries(
 /// Builds the structured `TitlesResponse` matching upstream `build_upstream_titles_response`
 /// (without external TitleDb metadata).
 pub fn build_titles_response(games: Vec<Game>) -> TitlesResponse {
+    if !(games.any { g => g.contents.len() > 1 }) { return titles_from_apps(games) }
+    // Project member identity only here. Downloads and file counts stay physical.
+    let apps: Vec<Game> = []
+    for g in games {
+        if g.contents.len() <= 1 {
+            apps.push(g.clone())
+            continue
+        }
+        for item in g.contents {
+            apps.push(Game {
+                id: g.id, name: g.name.clone(), size: g.size
+                root: "", relative_path: ""
+                title_id: .Some(item.title_id.clone()), kind: item.kind.clone(), version: .Some(item.version)
+            })
+        }
+    }
+    titles_from_apps(apps)
+}
+
+priv fn titles_from_apps(games: Vec<Game>) -> TitlesResponse {
     // Build these indexes once. Looking for the base and sibling DLC versions
     // inside the per-title loop used to rescan the entire library for each row.
     let owned_updates: Map<str, Vec<u64>> = Map.new()
@@ -830,7 +850,8 @@ pub fn search_games(games: Vec<Game>, q: str) -> Vec<Game> {
         } else {
             false
         }
-        if name_hit || tid_hit {
+        let member_hit = g.contents.any { app => std.text.ascii_lower_str(app.title_id).contains(needle) }
+        if name_hit || tid_hit || member_hit {
             out.push(g.clone())
         }
     }
@@ -880,9 +901,9 @@ pub fn sections_json_with_limit(games: Vec<Game>, limit: u64) -> str {
 pub fn section_entries_json(games: Vec<Game>, section: str) -> str {
     let filtered: Vec<Game> = match section {
         "all" | "new" | "recommended" => games.clone()
-        "base" | "games" => filter_games(games, "base")
-        "updates" | "update" => filter_games(games, "update")
-        "dlc" => filter_games(games, "dlc")
+        "base" | "games" => games.filter { g => g.content_kind() == .Base }
+        "updates" | "update" => games.filter { g => g.content_kind() == .Update }
+        "dlc" => games.filter { g => g.content_kind() == .Dlc }
         _ => []
     }
     let entries = map_to_entries(filtered)

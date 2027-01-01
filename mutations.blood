@@ -31,6 +31,7 @@ priv fn apply_mutation(mut a: Administration, mut lib: Library, field: str, args
             let log = a.tasks.clone()
             for i in 0..log.tasks.len() {
                 if id != .Some(log.tasks[i].id) || !is_active_task_status(log.tasks[i].status) { continue }
+                if is_format_action(log.tasks[i].name) && log.tasks[i].completion_pct >= 95 { return gd_bool(false) }
                 if a.importing && log.tasks[i].name == TASK_KIND_TITLEDB_REFRESH && log.tasks[i].status == "running" { return gd_bool(false) }
                 log.tasks[i].status = "cancelled"
                 log.tasks[i].worker_id = .None
@@ -48,30 +49,55 @@ priv fn apply_mutation(mut a: Administration, mut lib: Library, field: str, args
         if id.is_some() { return gd_bool(count != 0) }
         return gd_u64(count)
     }
-    if field == "scanLibrary" || field == "enqueueTask" {
-        let name = if field == "scanLibrary" { "scan_library" } else { gd_str_or(gd_obj_get(args, "name"), "") }
-        let input = std.json.Value.parse(gd_str_or(gd_obj_get(args, "input"), "{}")) ?? fail gql_err("Invalid task input", .Some(loc))
-        if !input.is_object() || input.len() != 0 || !gd_obj_get(args, "path").is_null() {
-            fail gql_err("Only whole-library jobs are supported here", .Some(loc))
+    let name = match field {
+        "scanLibrary" => TASK_KIND_SCAN
+        "compressFile" => "compress_file"
+        "decompressFile" => "decompress_file"
+        "verifyFile" => "verify_file"
+        "enqueueTask" => gd_str_or(gd_obj_get(args, "name"), "")
+        _ => fail gql_err("Unsupported mutation: $field", .Some(loc))
+    }
+    let input = std.json.Value.parse(gd_str_or(gd_obj_get(args, "input"), "{}")) ?? fail gql_err("Invalid task input", .Some(loc))
+    if !input.is_object() { fail gql_err("Invalid task input", .Some(loc)) }
+    let payload: Option<str> = .None
+    let stamp: Option<str> = .None
+    if is_format_action(name) {
+        let id = if field == "enqueueTask" {
+            if input.len() != 1 { fail gql_err("Expected file_id", .Some(loc)) }
+            gd_u64_or(gd_obj_get(input, "file_id"), 0)
+        } else { parse_strict_u64(gd_str_or(gd_obj_get(args, "fileId"), "")) ?? fail gql_err("Invalid fileId", .Some(loc)) }
+        let i = find_game_by_id(lib.catalog.files.view_of(), id) ?? fail gql_err("File not found", .Some(loc))
+        let game = lib.catalog.files[i]
+        let ext = std.text.ascii_lower_str(game.relative_path)
+        if name == "compress_file" && !ext.ends_with(".nsp") { fail gql_err("Expected an NSP file", .Some(loc)) }
+        if name == "decompress_file" && !ext.ends_with(".nsz") { fail gql_err("Expected an NSZ file", .Some(loc)) }
+        stamp = .Some(format_source_stamp(game) ?? fail gql_err("File unavailable", .Some(loc)))
+        payload = .Some("{\"file_id\":$id}")
+    } else if name == TASK_KIND_SCAN {
+        let path = if field == "scanLibrary" { gd_obj_get(args, "path") } else { gd_obj_get(input, "library_path") }
+        if input.len() > 1 || (input.len() == 1 && path.as_str().is_none()) { fail gql_err("Invalid task input", .Some(loc)) }
+        if path.as_str() is .Some(root) {
+            let selected = resolve_configured_root(a.cfg.roots, root) ?? fail gql_err("Unknown library path", .Some(loc))
+            payload = .Some("{\"library_path\":${std.json.encode(selected)}}")
         }
-        let job_id = if name == "update_titledb" || name == TASK_KIND_TITLEDB_REFRESH {
-            enqueue_metadata(mut a) ?? fail gql_err("Cannot queue TitleDB refresh", .Some(loc))
-        } else if name == TASK_KIND_SCAN {
-            let (next, id) = queue_job(a.cfg.data_dir, a.tasks, name, "manual", .Some(now), .None) ?? fail gql_err(bad, .Some(loc))
-            a.tasks = move next
-            a.tasks_changed = true
-            id
-        } else { fail gql_err("Unsupported task: $name", .Some(loc)) }
-        for task in a.tasks.tasks {
-            if task.id == job_id {
-                let w = std.json.Writer.new()
-                write_task_object(mut w, task)
-                let value = std.json.Value.parse(w.finish()) ?? fail gql_err(bad, .Some(loc))
-                return gd_normalize_task(value)
-            }
+    } else if input.len() != 0 { fail gql_err("Invalid task input", .Some(loc)) }
+    let job_id = if name == "update_titledb" || name == TASK_KIND_TITLEDB_REFRESH {
+        enqueue_metadata(mut a) ?? fail gql_err("Cannot queue TitleDB refresh", .Some(loc))
+    } else if name == TASK_KIND_SCAN || is_format_action(name) {
+        let (next, id) = queue_with_input(a.cfg.data_dir, a.tasks, name, "manual", .Some(now), .None, payload, stamp) ?? fail gql_err(bad, .Some(loc))
+        a.tasks = move next
+        a.tasks_changed = true
+        id
+    } else { fail gql_err("Unsupported task: $name", .Some(loc)) }
+    for task in a.tasks.tasks {
+        if task.id == job_id {
+            let w = std.json.Writer.new()
+            write_task_object(mut w, task)
+            let value = std.json.Value.parse(w.finish()) ?? fail gql_err(bad, .Some(loc))
+            return gd_normalize_task(value)
         }
     }
-    fail gql_err("Unsupported mutation: $field", .Some(loc))
+    fail gql_err(bad, .Some(loc))
 }
 
 priv fn mutation_response(mut runtime: Administration, mut lib: Library, mut ctx: GqlExecCtx, op: GqlAstOperation)

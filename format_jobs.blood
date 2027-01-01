@@ -1,0 +1,101 @@
+namespace ownfoil
+
+priv fn is_format_action(name: str) -> bool {
+    name == "verify_file" || name == "compress_file" || name == "decompress_file"
+}
+
+priv fn format_stamp(stat: std.sys.Stat) -> Option<str> {
+    let fid = stat.file_id() ?? return .None
+    .Some("${fid.dev}:${fid.high}:${fid.low}:${stat.len}:${stat.modified.ns}")
+}
+
+priv fn format_source_stamp(game: Game) -> Option<str> needs { std.sys.Fs } {
+    let parts = normalize_catalog_path(game.relative_path) ?? return .None
+    let .Opened { file, stat } = open_trusted_regular_file(game.root, parts.view_of()) else { return .None }
+    std.sys.Fs.close_quiet(move file)
+    if stat.len != game.size { return .None }
+    format_stamp(stat)
+}
+
+priv fn format_parent(root: str, parts: Vec<str>) -> std.os.DirFd
+    needs { std.os.Libc } fails { std.os.Errno } {
+    let dir = std.os.DirFd.open_dir_nofollow(root)?
+    for i in 0..(parts.len() - 1) {
+        let child = try dir.open_dir_at_nofollow(parts[i])
+        dir.close_quiet()
+        dir = child?
+    }
+    move dir
+}
+
+// Keep the open directory pinned throughout conversion. Publishing via linkat
+// gives readers the complete result and atomically refuses existing names.
+priv fn format_convert(admin: std.sync.Mutex<Administration>, job: ScanJob, game: Game) -> bool
+    needs { std.sys.Fs, std.sys.Random, std.os.Libc } {
+    if game.size > 67_108_864 || job.source_stamp.is_none() { return false }
+    let parts = normalize_catalog_path(game.relative_path) ?? return false
+    if parts.is_empty() { return false }
+    let name = parts[parts.len() - 1]
+    let lower = std.text.ascii_lower_str(name)
+    if !lower.ends_with(".nsp") && !lower.ends_with(".nsz") { return false }
+    let dir = format_parent(game.root, parts) ?? return false
+    defer dir.close_quiet()
+    let file = dir.open_at_bytes(std.bytes.of_str(name), std.sys.open_flags(.ReadNonBlockNoFollow), 0) ?? return false
+    defer std.sys.Fs.close_quiet(move file)
+    let before = std.sys.Fs.stat_fd(file) ?? return false
+    if format_stamp(before) != job.source_stamp { return false }
+    let bytes = std.sys.Fs.read_regular_bounded_fd(file, 67_108_864) ?? return false
+    if (admin.with { mut a =>
+        update_job_progress(mut a, job.id, 25)
+        is_job_cancelled(a.tasks, job.id)
+    }) { return false }
+    let output = format_transform(bytes.view_of(), job.name) ?? return false
+    if format_source_stamp(game) != job.source_stamp { return false }
+    if job.name == "verify_file" { return true }
+    let extension = if job.name == "compress_file" { "nsz" } else { "nsp" }
+    let dest = "${name[0..name.len() - 3]}$extension"
+    let nonce = std.sys.Random.bytes(16) ?? return false
+    let tmp = ".ownfoil-${upload_bytes_to_hex(nonce.view_of())}.tmp"
+    let fd = dir.open_at_bytes(std.bytes.of_str(tmp), std.sys.open_flags(.CreateNew), 384) ?? return false
+    defer { let _ = try dir.unlink_at(tmp, 0) }
+    let written = try {
+        std.sys.Fs.write_all(fd, output.view_of())?
+        std.sys.Fs.sync(fd, .Stable)?
+    }
+    std.sys.Fs.close(move fd) ?? return false
+    if written is .Err(_) || format_source_stamp(game) != job.source_stamp { return false }
+    admin.with { mut a =>
+        if is_job_cancelled(a.tasks, job.id) { return false }
+        dir.link_at_bytes(std.bytes.of_str(tmp), dir, std.bytes.of_str(dest), 0) ?? return false
+        update_job_progress(mut a, job.id, 95)
+        true
+    }
+}
+
+priv fn run_format_job(admin: std.sync.Mutex<Administration>, state: std.sync.Mutex<Library>, cfg: Config, job: ScanJob)
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.os.Libc } {
+    let input = std.json.Value.parse(job.library_input ?? "{}") ?? gd_obj_empty()
+    let id = gd_u64_or(gd_obj_get(input, "file_id"), 0)
+    let selected: Option<Game> = state.with { lib =>
+        let i = find_game_by_id(lib.catalog.files.view_of(), id) ?? return .None
+        .Some(lib.catalog.files[i].clone())
+    }
+    let ok = false
+    let message = "Unsupported or invalid archive, source changed, or output unavailable"
+    if selected is .Some(game) {
+        ok = format_convert(admin, job, game)
+        if ok && job.name != "verify_file" {
+            let current = state.with { lib => lib.catalog.files.clone() }
+            if (try refresh_selected(cfg, current, game.root)) is .Ok(games) {
+                let snapshot = library_snapshot(move games)
+                state.with { mut lib => lib = move snapshot }
+            } else {
+                message = "Output saved but library rescan failed"
+                ok = false
+            }
+        }
+    }
+    admin.with { mut a =>
+        complete_job(mut a, job.id, ok, .Some(message), std.time.wall_ns() / 1_000_000_000)
+    }
+}

@@ -1,0 +1,383 @@
+namespace ownfoil
+
+// Milestone 5 B tests: multi-content Game.contents GraphQL integration,
+// shop filter / Sphaira negotiation, Hauth binding, and Tinfoil envelope framing.
+
+priv fn client_test_req(raw: str, route_id: u32, set_wildcard_param: bool = false) -> http.Request {
+    let rx = std.bytes.Bytes.new()
+    rx.push_str(raw)
+    let scan: u64 = 0u64
+    let req = match http.next_request(rx.view_of(), mut scan, 131_072u64) {
+        .Whole { req: wire } => http.Request.from_wire(wire, move rx)
+        _ => {
+            assert false
+            let empty_rx = std.bytes.Bytes.new()
+            let empty_span = std.bytes.Span { off: 0u32, len: 0u32 }
+            let head = http.RequestHead {
+                method: .Get
+                target: empty_span
+                path_len: 0u32
+                minor: 1u8
+                headers: empty_span
+                header_count: 0u32
+                content_length: 0u64
+                chunked: false
+                keep_alive: false
+            }
+            http.Request.from_wire(http.WireRequest { head, body: empty_span }, move empty_rx)
+        }
+    }
+    req.route_id = route_id
+    if set_wildcard_param && req.head.path_len > 1u32 {
+        req.params[0] = std.bytes.Span {
+            off: req.head.target.off + 1u32
+            len: req.head.path_len - 1u32
+        }
+        req.param_count = 1u8
+    }
+    move req
+}
+
+priv fn client_tinfoil_header_block(hauth: str = "1") -> str {
+    "Theme: dark\r\nUid: uid1\r\nVersion: 18.0\r\nRevision: 1\r\nLanguage: en\r\nHauth: ${hauth}\r\nUauth: 1\r\n"
+}
+
+priv fn client_bundle_game(id: u64) -> Game {
+    Game {
+        contents: [
+            ArchiveApp { title_id: "0100000000010000", version: 0u64, kind: "base" }
+            ArchiveApp { title_id: "0100000000010800", version: 65536u64, kind: "update" }
+            ArchiveApp { title_id: "0100000000011001", version: 0u64, kind: "dlc" }
+        ]
+        archive_invalid: false
+        id: id
+        root: "/parity/games"
+        relative_path: "Packs/bundle.xci"
+        name: "bundle.xci"
+        size: 10_000u64
+        title_id: .Some("0100000000010000")
+        version: .Some(0u64)
+        kind: "base"
+    }
+}
+
+priv fn client_single_base_copy(id: u64) -> Game {
+    Game {
+        contents: []
+        archive_invalid: false
+        id: id
+        root: "/parity/secondary"
+        relative_path: "base.nsz"
+        name: "base.nsz"
+        size: 4_000u64
+        title_id: .Some("0100000000010000")
+        version: .Some(0u64)
+        kind: "base"
+    }
+}
+
+priv fn client_single_archive_game(id: u64) -> Game {
+    Game {
+        contents: [
+            ArchiveApp { title_id: "0100000000020000", version: 0u64, kind: "base" }
+        ]
+        archive_invalid: false
+        id: id
+        root: "/parity/games"
+        relative_path: "Solo/beta.nsp"
+        name: "beta.nsp"
+        size: 2_500u64
+        title_id: .Some("0100000000020000")
+        version: .Some(0u64)
+        kind: "base"
+    }
+}
+
+priv fn client_unidentified_game(id: u64) -> Game {
+    Game {
+        contents: []
+        archive_invalid: false
+        id: id
+        root: "/parity/games"
+        relative_path: "Misc/mystery.nsp"
+        name: "mystery.nsp"
+        size: 512u64
+        title_id: .None
+        version: .None
+        kind: "unknown"
+    }
+}
+
+test "multicontent Game.contents integrates into GraphQL file, apps, title, and stats as one physical file" {
+    provide { std.sys.MemFs } {
+        let cfg = Config {
+            roots: ["/parity/games", "/parity/secondary"]
+            data_dir: "/tmp/ownfoil-client-mc-test"
+        }
+        let bundle = client_bundle_game(1u64)
+        // Duplicate entry inside Game.contents must not inflate nbContent or duplicate links.
+        bundle.contents.push(ArchiveApp { title_id: "0100000000010800", version: 65536u64, kind: "update" })
+        let games: Vec<Game> = [move bundle, client_single_archive_game(2u64), client_unidentified_game(3u64)]
+        let records = gql_fixture_records()
+        let act = gql_fixture_activity()
+
+        let q = r###"{"query":"{ files { total items { id filename multicontent nbContent identified apps { appId appVersion appType owned } } } mcFiles: files(filter:{multicontent:true}) { total items { id filename nbContent } } title(titleId:\"0100000000010000\") { ownership { haveBase upToDate complete } base: apps(owned:true,appType:[BASE]) { downloadUrl downloadSize downloadExtension latestOwnedVersion { version } } updates: apps(owned:true,appType:[UPDATE]) { appVersion downloadUrl downloadSize downloadExtension } dlc: apps(owned:true,appType:[DLC]) { appId downloadUrl downloadSize downloadExtension } } stats { totalFiles totalSize identifiedFiles unidentifiedFiles totalApps ownedApps appsByType { key count owned } } }"}"###
+        let parsed = gql_test_json(graphql_reply(cfg, games, records, act, gql_test_post(q), true, true))
+        assert !gd_obj_has(parsed, "errors")
+        let data = gd_obj_get(parsed, "data")
+
+        // Three physical files total (bundle is ONE physical file, not three).
+        let files = gd_obj_get(data, "files")
+        assert gd_u64_or(gd_obj_get(files, "total"), 0u64) == 3u64
+        let f_items = gd_list_items(gd_obj_get(files, "items"))
+        assert f_items.len() == 3u64
+        assert gd_str_or(gd_obj_get(f_items[0], "id"), "") == "1"
+        assert gd_bool_or(gd_obj_get(f_items[0], "multicontent"), false)
+        assert gd_i64_or(gd_obj_get(f_items[0], "nbContent"), 0i64) == 3i64
+        assert gd_bool_or(gd_obj_get(f_items[0], "identified"), false)
+        assert gd_list_items(gd_obj_get(f_items[0], "apps")).len() == 3u64
+
+        // Single-content archive preserves multicontent=false, nbContent=1.
+        assert !gd_bool_or(gd_obj_get(f_items[1], "multicontent"), true)
+        assert gd_i64_or(gd_obj_get(f_items[1], "nbContent"), 0i64) == 1i64
+        assert gd_bool_or(gd_obj_get(f_items[1], "identified"), false)
+
+        // Unidentified old fixture preserves multicontent=false, nbContent=0, identified=false.
+        assert !gd_bool_or(gd_obj_get(f_items[2], "multicontent"), true)
+        assert gd_i64_or(gd_obj_get(f_items[2], "nbContent"), 9i64) == 0i64
+        assert !gd_bool_or(gd_obj_get(f_items[2], "identified"), true)
+
+        // FileFilter multicontent:true selects only the bundle.
+        let mc = gd_obj_get(data, "mcFiles")
+        assert gd_u64_or(gd_obj_get(mc, "total"), 0u64) == 1u64
+        assert gd_str_or(gd_obj_get(gd_list_items(gd_obj_get(mc, "items"))[0], "filename"), "") == "bundle.xci"
+
+        // All 3 apps in the bundle resolve downloadUrl/size/extension to physical file 1.
+        let title = gd_obj_get(data, "title")
+        let own = gd_obj_get(title, "ownership")
+        assert gd_bool_or(gd_obj_get(own, "haveBase"), false)
+        assert !gd_bool_or(gd_obj_get(own, "upToDate"), true)
+        assert gd_bool_or(gd_obj_get(own, "complete"), false)
+
+        let base_a = gd_list_items(gd_obj_get(title, "base"))[0]
+        assert gd_str_or(gd_obj_get(base_a, "downloadUrl"), "") == "/api/get_game/1"
+        assert gd_u64_or(gd_obj_get(base_a, "downloadSize"), 0u64) == 10_000u64
+        assert gd_str_or(gd_obj_get(base_a, "downloadExtension"), "") == "xci"
+        assert gd_u64_or(gd_obj_get(gd_obj_get(base_a, "latestOwnedVersion"), "version"), 0u64) == 65536u64
+
+        let upd_a = gd_list_items(gd_obj_get(title, "updates"))[0]
+        assert gd_u64_or(gd_obj_get(upd_a, "appVersion"), 0u64) == 65536u64
+        assert gd_str_or(gd_obj_get(upd_a, "downloadUrl"), "") == "/api/get_game/1"
+
+        let dlc_a = gd_list_items(gd_obj_get(title, "dlc"))[0]
+        assert gd_str_or(gd_obj_get(dlc_a, "appId"), "") == "0100000000011001"
+        assert gd_str_or(gd_obj_get(dlc_a, "downloadUrl"), "") == "/api/get_game/1"
+
+        // Stats count physical file size ONCE (10_000 + 2_500 + 512 = 13_012) and all 4 owned apps.
+        let stats = gd_obj_get(data, "stats")
+        assert gd_u64_or(gd_obj_get(stats, "totalFiles"), 0u64) == 3u64
+        assert gd_u64_or(gd_obj_get(stats, "totalSize"), 0u64) == 13_012u64
+        assert gd_u64_or(gd_obj_get(stats, "identifiedFiles"), 0u64) == 2u64
+        assert gd_u64_or(gd_obj_get(stats, "unidentifiedFiles"), 0u64) == 1u64
+        assert gd_u64_or(gd_obj_get(stats, "ownedApps"), 0u64) == 4u64
+    }
+}
+
+test "multicontent deduplication respects prefer_multicontent setting and App.files backlinks" {
+    provide { std.sys.MemFs } {
+        let games: Vec<Game> = [client_bundle_game(1u64), client_single_base_copy(2u64)]
+        let records = gql_fixture_records()
+        let act = gql_fixture_activity()
+        let q = r###"{"query":"{ title(titleId:\"0100000000010000\") { base: apps(owned:true,appType:[BASE]) { downloadUrl downloadExtension downloadSize files { id filename multicontent } } dlc: apps(owned:true,appType:[DLC]) { downloadUrl downloadExtension } } }"}"###
+
+        // Default (prefer_multicontent: false) prefers single-content base.nsz over bundle.xci.
+        let cfg_single = Config {
+            roots: ["/parity/games", "/parity/secondary"]
+            data_dir: "/tmp/ownfoil-client-dedup-single"
+            management_json: r###"{"deduplication":{"prefer_multicontent":false}}"###
+        }
+        let r1 = gql_test_json(graphql_reply(cfg_single, games, records, act, gql_test_post(q), true, true))
+        assert !gd_obj_has(r1, "errors")
+        let t1 = gd_obj_get(gd_obj_get(r1, "data"), "title")
+        let b1 = gd_list_items(gd_obj_get(t1, "base"))[0]
+        assert gd_str_or(gd_obj_get(b1, "downloadUrl"), "") == "/api/get_game/2"
+        assert gd_str_or(gd_obj_get(b1, "downloadExtension"), "") == "nsz"
+        assert gd_u64_or(gd_obj_get(b1, "downloadSize"), 0u64) == 4_000u64
+        // Admin sees both linked physical files on App.files.
+        assert gd_list_items(gd_obj_get(b1, "files")).len() == 2u64
+        // DLC only exists in bundle.xci -> still resolves to file 1.
+        let d1 = gd_list_items(gd_obj_get(t1, "dlc"))[0]
+        assert gd_str_or(gd_obj_get(d1, "downloadUrl"), "") == "/api/get_game/1"
+        assert gd_str_or(gd_obj_get(d1, "downloadExtension"), "") == "xci"
+
+        // prefer_multicontent: true selects bundle.xci for BASE as well.
+        let cfg_multi = Config {
+            roots: ["/parity/games", "/parity/secondary"]
+            data_dir: "/tmp/ownfoil-client-dedup-multi"
+            management_json: r###"{"deduplication":{"prefer_multicontent":true}}"###
+        }
+        let r2 = gql_test_json(graphql_reply(cfg_multi, games, records, act, gql_test_post(q), false, true))
+        assert !gd_obj_has(r2, "errors")
+        let b2 = gd_list_items(gd_obj_get(gd_obj_get(gd_obj_get(r2, "data"), "title"), "base"))[0]
+        assert gd_str_or(gd_obj_get(b2, "downloadUrl"), "") == "/api/get_game/1"
+        assert gd_str_or(gd_obj_get(b2, "downloadExtension"), "") == "xci"
+        assert gd_obj_get(b2, "files").is_null()
+    }
+}
+
+test "shop filter_games, Sphaira listing, and native_target route multicontent exclusively to multi" {
+    let bundle = client_bundle_game(1u64)
+    let single_base = client_single_archive_game(2u64)
+    let single_upd = make_shop_game(3u64, "Updates/patch.nsp", "patch.nsp", "update")
+    let single_dlc = make_shop_game(4u64, "DLC/extra.nsp", "extra.nsp", "dlc")
+    let games: Vec<Game> = [move bundle, move single_base, move single_upd, move single_dlc]
+
+    let multi = filter_games(games, "multi")
+    assert multi.len() == 1u64 && multi[0].id == 1u64
+
+    let base = filter_games(games, "base")
+    assert base.len() == 1u64 && base[0].id == 2u64
+
+    let upd = filter_games(games, "update")
+    assert upd.len() == 1u64 && upd[0].id == 3u64
+
+    let dlc = filter_games(games, "dlc")
+    assert dlc.len() == 1u64 && dlc[0].id == 4u64
+
+    assert filter_games(games, "").len() == 4u64
+
+    let multi_html = sphaira_listing_html(games, "/multi/Packs")
+    assert multi_html == "<!DOCTYPE html><html><body><table><a href=\"bundle.xci\"> </a></table></body></html>"
+    let base_html = sphaira_listing_html(games, "/base/Packs")
+    assert base_html.contains("No content available")
+
+    assert resolve_sphaira_target(games, "/multi/Packs/bundle.xci") == .Some(0u64)
+    assert resolve_sphaira_target(games, "/Packs/bundle.xci") == .Some(0u64)
+    assert resolve_sphaira_target(games, "/base/Packs/bundle.xci") == .None
+    assert resolve_sphaira_target(games, "/base/Solo/beta.nsp") == .Some(1u64)
+}
+
+test "shop_reply client negotiation, tinfoil_only_mode, public key trimming, and Hauth binding" {
+    provide { OpenSsl, std.sys.MemFs(), std.sys.Clock.Test } {
+        let games: Vec<Game> = [client_bundle_game(1u64), client_single_archive_game(2u64)]
+        let db = titledb_empty()
+        let acct = Accounts {
+            path: "/tmp/ownfoil-client-env-test/blood-users.json"
+            local: []
+            bootstrap: false
+        }
+        let test_users: Vec<AuthUser> = [
+            AuthUser {
+                username: "admin"
+                password: "secret"
+                admin_access: true
+                shop_access: true
+                backup_access: true
+            }
+            AuthUser {
+                username: "shopper"
+                password: "secret"
+                admin_access: false
+                shop_access: true
+                backup_access: false
+            }
+        ]
+
+        // 1. Encryption enabled + whitespace-only public key falls back to default RSA-2048 key for Tinfoil.
+        let cfg = Config {
+            motd: "Welcome"
+            public_shop: true
+            shop_encrypt: true
+            tinfoil_only_mode: false
+            shop_public_key: "   \n\t "
+            data_dir: "/tmp/ownfoil-client-env-test"
+        }
+        let sec = ""
+        let tf_req = client_test_req("GET / HTTP/1.1\r\nHost: 127.0.0.1:8465\r\n${client_tinfoil_header_block()}\r\n", 18u32)
+        let tf_res = shop_reply(cfg, games, tf_req, "", mut sec, db, acct)
+        assert tf_res.status == 200u16
+        assert tf_res.content_type == "application/octet-stream"
+        let wire = tf_res.body.as_bytes()
+        // "TINFOIL" (7) + 0xFD (1) + 256-byte RSA-2048 wrapped key + 8-byte LE length + >=16-byte AES payload.
+        assert wire.len() >= 288u64
+        assert wire[0] == 84u8 && wire[6] == 76u8 && wire[7] == 253u8
+        assert (wire.len() - 272u64) % 16u64 == 0u64
+
+        // 2. Trailing slash on /multi/ returns filtered multi-content JSON for non-HTML Browser.
+        let multi_req = client_test_req("GET /multi/ HTTP/1.1\r\nHost: 127.0.0.1:8465\r\n\r\n", 17u32, true)
+        let multi_res = shop_reply(cfg, games, multi_req, "", mut sec, db, acct)
+        assert multi_res.status == 200u16
+        assert multi_res.content_type == "application/json"
+        let multi_json = gql_test_json(multi_res)
+        assert gd_list_items(gd_obj_get(multi_json, "files")).len() == 1u64
+
+        // 3. CyberFoil receives plaintext JSON even when shop_encrypt=true and ignores sections limit=1.
+        let cf_req = client_test_req("GET /api/shop/sections?limit=1 HTTP/1.1\r\nHost: 127.0.0.1:8465\r\nUser-Agent: cyberfoil\r\n${client_tinfoil_header_block()}\r\n", 11u32)
+        let cf_res = shop_reply(cfg, games, cf_req, "limit=1", mut sec, db, acct)
+        assert cf_res.status == 200u16
+        assert cf_res.content_type == "application/json"
+        let cf_json = gql_test_json(cf_res)
+        let cf_new = gd_list_items(gd_obj_get(gd_list_items(gd_obj_get(cf_json, "sections"))[0], "items"))
+        assert cf_new.len() == 2u64
+
+        // 4. Sphaira receives HTML directory listing on /multi even when shop_encrypt=true.
+        let sph_req = client_test_req("GET /multi HTTP/1.1\r\nHost: 127.0.0.1:8465\r\nUser-Agent: sphaira/1.0.8\r\n\r\n", 17u32, true)
+        let sph_res = shop_reply(cfg, games, sph_req, "", mut sec, db, acct)
+        assert sph_res.status == 200u16
+        assert sph_res.content_type == "text/html; charset=utf-8"
+        assert gql_test_body(sph_res).contains("Packs/")
+
+        // 5. Invalid PEM fails closed with 500 for Tinfoil (never leaks plaintext).
+        let bad_key_cfg = Config {
+            motd: "Welcome"
+            public_shop: true
+            shop_encrypt: true
+            shop_public_key: "-----BEGIN PUBLIC KEY-----\nnot-valid\n-----END PUBLIC KEY-----"
+            data_dir: "/tmp/ownfoil-client-env-test"
+        }
+        let bad_res = shop_reply(bad_key_cfg, games, client_test_req("GET / HTTP/1.1\r\nHost: 127.0.0.1:8465\r\n${client_tinfoil_header_block()}\r\n", 18u32), "", mut sec, db, acct)
+        assert bad_res.status == 500u16
+
+        // 6. tinfoil_only_mode forces encryption even if shop_encrypt=false, and rejects non-Tinfoil with 403.
+        let tf_only_cfg = Config {
+            motd: "Locked"
+            public_shop: true
+            shop_encrypt: false
+            tinfoil_only_mode: true
+            data_dir: "/tmp/ownfoil-client-env-test"
+        }
+        assert shop_reply(tf_only_cfg, games, client_test_req("GET / HTTP/1.1\r\nHost: 127.0.0.1:8465\r\nAccept: text/html\r\n\r\n", 18u32), "", mut sec, db, acct).status == 403u16
+        assert shop_reply(tf_only_cfg, games, client_test_req("GET / HTTP/1.1\r\nHost: 127.0.0.1:8465\r\nUser-Agent: cyberfoil\r\n${client_tinfoil_header_block()}\r\n", 18u32), "", mut sec, db, acct).status == 403u16
+        assert shop_reply(tf_only_cfg, games, client_test_req("GET / HTTP/1.1\r\nHost: 127.0.0.1:8465\r\nUser-Agent: sphaira/1.0\r\n\r\n", 18u32), "", mut sec, db, acct).status == 403u16
+        let tf_only_ok = shop_reply(tf_only_cfg, games, client_test_req("GET / HTTP/1.1\r\nHost: 127.0.0.1:8465\r\n${client_tinfoil_header_block()}\r\n", 18u32), "", mut sec, db, acct)
+        assert tf_only_ok.status == 200u16 && tf_only_ok.content_type == "application/octet-stream"
+
+        // 7. Host and Hauth binding for CyberFoil (and wrong host / wrong Hauth rejection).
+        let host_cfg = Config {
+            motd: "Bound"
+            public_shop: false
+            shop_encrypt: false
+            shop_host: "shop.test"
+            users: test_users
+            data_dir: "/tmp/ownfoil-client-hauth-test"
+        }
+        let admin_auth = "Authorization: Basic YWRtaW46c2VjcmV0\r\n"
+        let shop_auth = "Authorization: Basic c2hvcHBlcjpzZWNyZXQ=\r\n"
+
+        // Wrong Host header returns JSON error.
+        let bad_host = shop_reply(host_cfg, games, client_test_req("GET / HTTP/1.1\r\nHost: evil.test\r\nUser-Agent: cyberfoil\r\n${admin_auth}${client_tinfoil_header_block("h1")}\r\n", 18u32), "", mut sec, db, acct)
+        assert gd_str_or(gd_obj_get(gql_test_json(bad_host), "error"), "").contains("Incorrect URL referrer")
+
+        // Non-admin does NOT bind Hauth and gets no referrer.
+        let non_adm = shop_reply(host_cfg, games, client_test_req("GET / HTTP/1.1\r\nHost: shop.test\r\nUser-Agent: cyberfoil\r\n${shop_auth}${client_tinfoil_header_block("h1")}\r\n", 18u32), "", mut sec, db, acct)
+        assert !gd_obj_has(gql_test_json(non_adm), "referrer")
+
+        // Admin Basic auth binds Hauth and echoes https referrer when X-Forwarded-Proto: https is present.
+        let bind_res = shop_reply(host_cfg, games, client_test_req("GET / HTTP/1.1\r\nHost: shop.test\r\nX-Forwarded-Proto: https\r\nUser-Agent: cyberfoil\r\n${admin_auth}${client_tinfoil_header_block("h1")}\r\n", 18u32), "", mut sec, db, acct)
+        assert gd_str_or(gd_obj_get(gql_test_json(bind_res), "referrer"), "") == "https://shop.test"
+
+        // Wrong Hauth after binding returns error.
+        let wrong_hauth = shop_reply(host_cfg, games, client_test_req("GET / HTTP/1.1\r\nHost: shop.test\r\nUser-Agent: cyberfoil\r\n${admin_auth}${client_tinfoil_header_block("wrong")}\r\n", 18u32), "", mut sec, db, acct)
+        assert gd_str_or(gd_obj_get(gql_test_json(wrong_hauth), "error"), "").contains("Incorrect Hauth")
+    }
+}

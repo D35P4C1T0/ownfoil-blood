@@ -152,6 +152,7 @@ priv fn metadata_titles(games: Vec<Game>, db: TitleDb) -> str {
     let owned: Set<str> = Set.new()
     for file in games {
         if file.title_id is .Some(id) { let _ = owned.insert(id.clone()) }
+        for app in file.contents { let _ = owned.insert(app.title_id.clone()) }
     }
     let incomplete: Set<str> = Set.new()
     for id in db.cnmts.keys_view() {

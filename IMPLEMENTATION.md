@@ -24,9 +24,9 @@ Run blood check, blood test, blood lint and blood build at each integration gate
 
 Benchmark cold and warm scans of 1k and 100k files, repeated section/search calls and parallel range reads. Record CPU, build flags, fixture seed, peak RSS, median and p95 over repeated trials. Cache only catalog-derived data with explicit invalidation on catalog or settings changes. Accept an optimization only with unchanged fixture output and a measured improvement. No speedup is assumed.
 
-## Milestone 4 checkpoint · 2027-01-01
+## Milestone 5 checkpoint · 2027-01-01
 
-Milestone 3 is on main at 158fbda. Milestone 4 adds enrichment and native query support. The local query and enrichment gates passed. Milestone 5 covers formats and clients. Full upstream parity and release testing remain open.
+Milestone 4 is on main at 4aa621c. Milestone 5 adds archive inventory, multi-content clients and background jobs for bounded plaintext fixtures. The remaining release work is listed below. Full upstream format parity remains open.
 
 ### Reproduce this checkpoint
 
@@ -47,6 +47,7 @@ python3 tests/management.py
 python3 tests/organize.py
 python3 tests/cancellation.py
 python3 tests/uploads.py
+python3 tests/formats.py
 python3 tests/realtime.py
 python3 tests/events.py
 python3 tests/legacy.py
@@ -73,6 +74,7 @@ python3 tests/differential.py --save .local/compare
 python3 tests/admin_differential.py
 python3 tests/upgrade.py
 python3 tests/graph_differential.py --save .local/graph
+python3 tests/formats.py --rust
 ```
 
 For a local trial, create a private working directory and a library folder. Run `OWNFOIL_INSECURE_ADMIN_COOKIE=true /path/to/ownfoil --bind 127.0.0.1:8465 -l ./library` there and open http://127.0.0.1:8465/login to create the first administrator. Keep the cookie override limited to plain HTTP on loopback. Keep library and state directories trusted and separate. Use disposable copies of existing configurations and databases. The pre-alpha server lacks production hardening.
@@ -80,10 +82,10 @@ For a local trial, create a private working directory and a library folder. Run 
 ### Administration and operations
 
 - Use /admin/settings to edit shop visibility and identity, discovery, libraries, watcher polling and organizer templates. Changes go to data/blood-settings.json. Blood leaves Rust YAML untouched. Back up this file alongside the index, local users and data/blood-tasks.json. Explicit public and discovery environment values take precedence on startup. Library edits persist their root list, including across restarts. Store files and backups outside the library.
-- Changes to organization settings alone never move or delete files. Review the move preview and use **Apply saved settings** to run the organizer. The Blood extension POST /api/library/organize/apply requires a JSON body with confirm set to true. If deletion is enabled, confirm_delete must also be true. Update selection currently relies on filename metadata and distinct live files. It cannot yet determine whether a replacement is corrupt or contains multiple titles. Keep deletion off unless the replacements are verified. Journal recovery preserves both files and stops for inspection if both source and destination exist.
+- Changes to organization settings alone never move or delete files. Review the move preview and use **Apply saved settings** to run the organizer. The Blood extension POST /api/library/organize/apply requires a JSON body with confirm set to true. If deletion is enabled, confirm_delete must also be true. Cleanup excludes malformed archive tables, multi-content bundles and identified files whose member metadata conflicts with the filename. Opaque files still rely on filename identification. An intact table provides no assurance of payload integrity. Keep deletion off unless the replacements are verified. Journal recovery preserves both files and stops for inspection if both source and destination exist.
 - Use /admin/tasks for queued scans. POST /api/tasks/scan, GET /api/tasks and POST /api/tasks/{id}/cancel are Blood extensions. The existing POST /api/library/scan remains synchronous. The log retains at most 100 jobs. Running jobs are marked interrupted on restart and queued jobs resume. Cancellation checks the directory walk and prevents publication. A completed scan cannot be cancelled. Linux uses inotify plus periodic reconciliation. Polling provides a fallback.
 - WebSocket routes /ws/realtime and /api/ws deliver task snapshots and changes. The tasks page also polls. The SSE endpoint /api/settings/titledb/progress accepts subscriptions and currently relays task updates. Refresh jobs publish progress lines there. GET /api/activity provides statistics, tasks and worker status for administrators. WebSocket upgrades were tested on HTTP/1.1 loopback. Native TLS upgrades are unsupported by the current Blood HTTP exchange. Recheck reverse proxy behavior before deployment.
-- Session TTL defaults to 24 hours. OWNFOIL_SESSION_TTL_SECONDS accepts 1 through 31536000. Rate limits guard form login, signup and user administration. Basic authentication and general routes still need throttling. The HTTP exchange does not expose a trusted peer IP. No forwarded client IP is trusted. The keys upload accepts a single .txt or .keys payload up to 1 MiB within a 2 MiB request, writes only the configured destination with mode 0600 and reports key status. Processing the library after key changes depends on later format support.
+- Session TTL defaults to 24 hours. OWNFOIL_SESSION_TTL_SECONDS accepts 1 through 31536000. Rate limits guard form login, signup and user administration. Basic authentication and general routes still need throttling. The HTTP exchange does not expose a trusted peer IP. No forwarded client IP is trusted. The keys upload accepts a single .txt or .keys payload up to 1 MiB within a 2 MiB request, writes only the configured destination with mode 0600 and reports key status. Adding or changing valid keys queues a full rescan. Repeating the same effective entries leaves the queue unchanged. Format workers operate on plaintext fixtures without consulting keys.
 
 ### Enrichment and native queries
 
@@ -91,7 +93,7 @@ For a local trial, create a private working directory and a library folder. Run 
 - Save the region and language under Settings and select **Refresh TitleDB**. The Blood extension POST `/api/settings/titledb/refresh` takes an empty JSON object and returns a job ID. Watch Tasks for completion. An administrator can POST a JSON object to `/api/titledb/{id}` to replace the custom record or DELETE it to remove the override. GET returns the merged record for authenticated shoppers or a public shop. Preview organization again after metadata changes.
 - Refresh searches the data directory for `titledb.json`, `titledb.json.zst`, `titledb.zip` and finally `titledb/titles.US.en.json` with the configured locale substituted. ZIP entries must be named `titles.US.en.json` or `US.en.json` at archive root. The input and decoded title limits for refresh are 128 MiB. Without local input, the worker invokes `/usr/bin/curl` for the operator-configured HTTPS source. A release base ending in `/releases/download/titledb` gets the regional Zstandard filename appended. Use trusted configuration and restrict outbound network access. Automatic checks require `OWNFOIL_AUTO_REFRESH=true` and use the configured TitleDB interval. Keep this off for offline installations.
 - Native artwork requests use `/api/media/{title}/{kind}/{position}/{size}/{hash}`. Administrators can inspect `/api/settings/local_media/usage`. Local JPEG ingestion has a 16 MiB input limit and evicts to a 512 MiB or 65,536-file cache budget. Set `OWNFOIL_FETCH_MEDIA=true` to queue missing native artwork from the allowed Nintendo and Nintendo Life HTTPS origins. The first request can receive a redirect or a miss while the worker fills the cache. Other formats remain remote. Live upstream downloads and SQLite media asset migration remain unverified.
-- GET and POST `/api/graphql` handle query documents. Bare GET serves GraphiQL, which requires external browser assets. Mutations require administrator access and same-origin POST. The live handler supports whole-library scans, TitleDB refresh, task cancellation, failed-task dismissal and title overrides. File format jobs and scoped GraphQL scans remain unsupported. Use the existing HTTP endpoint for a selected library scan.
+- GET and POST `/api/graphql` handle query documents. Bare GET serves GraphiQL, which requires external browser assets. Mutations require administrator access and same-origin POST. The live handler supports whole-library and selected-root scans, file jobs, TitleDB refresh, task cancellation, failed-task dismissal and title overrides. Pass a configured root to `scanLibrary(path: ...)` to leave the other roots alone.
 - With a nonempty shop host, use the exact Host header for Tinfoil and CyberFoil. An administrator using Basic authentication can bind the client's first nonempty Hauth. Blood stores SHA-256 digests in per-host, per-client `blood-*.hauth` files. Include them in backups. Legacy YAML Hauth bindings need separate migration.
 
 ### Milestone 4 validation scope
@@ -125,11 +127,28 @@ For a local trial, create a private working directory and a library folder. Run 
 | /api/titles | 2.40 / 3.54 | 0.52 / 0.77 |
 | /api/search?q=0002 | 0.91 / 1.40 | 0.97 / 1.47 |
 
+### Milestone 5 formats and clients
+
+The lead coordinated shared types, HTTP dispatch, durable jobs and integration against 4aa621c and the pinned Rust revision. A covered scanner inventory, cleanup and coverage. B covered client negotiation and GraphQL file links. C implemented the codec. D covered key storage, redaction and change detection. Each scanned Game holds an archive_invalid flag and a list of ArchiveApp records with title ID, version and kind. The codec entry point is `format_transform(input: [u8], action: str) -> Option<Vec<u8>>`.
+
+- Inventory reads PFS0 and HFS0 tables and one level of named XCI partitions. Each table allows up to 100,000 members and 16 MiB of names. Named NCA and NCZ members with standalone 16-digit title IDs supply app identity. Repeated title and version pairs collapse into one app. The primary identity prefers base, then update, then DLC. One file can link to multiple apps. Shop filters list bundles under /multi. Catalog sections use the primary kind.
+- Administrators can use **Check archive**, **Compress** or **Decompress** on /admin, or submit the GraphQL mutations `verifyFile`, `compressFile` and `decompressFile` with a fileId. Check the task result on /admin/tasks. The worker serializes library writes, checks file identity, length and modification time, and checks for cancellation before publication. Conversion writes a private temporary file and uses a hard link to publish a sibling without replacing any destination. The source remains in place. Move the original aside before converting back in the same folder. Filesystems without hard links cannot publish a conversion.
+- Supported conversions use plaintext NCA members in PFS0 NSP archives and solid Zstandard NCZ members in NSZ archives. Both input and reconstructed output must fit within 64 MiB each. Processing is in memory. A round trip preserves supported member bytes and rebuilds the table, so padding may change. Verification checks archive structure, declared lengths and supported compression. It does not authenticate content, check signatures or certify a file as VALID. GraphQL verificationStatus remains UNVERIFIED.
+- Unsupported work includes encrypted content, rights-managed archives, block NCZ, dictionary frames, XCI/XCZ conversion, CNMT and Control metadata extraction, streaming large conversions and automatic format processing after import. A recognized archive with hash-only member names still relies on outer filename metadata. Format workers share the server process. A crash can leave a hidden temporary file or a published sibling with an interrupted task. Inspect both before retrying.
+- The upload handler rejects malformed multipart input and symlink targets, creates the immediate key directory with mode 0700 when needed and stores files with mode 0600. It masks unsafe diagnostic labels and redacts common secret patterns from task errors. Keep all ancestor directories under operator control. No claim is made that every transient copy of sensitive input is erased.
+- Tinfoil encryption, CyberFoil JSON and Sphaira listings were tested on loopback. The sections endpoint enforces configured client restrictions even where upstream allows access. Use a physical client before deployment.
+
+### Milestone 5 validation
+
+- On Linux x86-64, Blood check and build passed. All 212 tests passed. Lint reported 16 public functions with no production caller and two Copy suggestions.
+- The generated two-app fixture round-tripped byte for byte. Node independently decompressed the Blood output and produced a solid frame that Blood decoded. The optional `--rust` comparison builds a small test harness with rustc and the pinned checkout's existing debug dependencies. The upstream archive and NCZ readers rebuilt the original NSP and rejected a truncated archive. This tests the plaintext decoder directly. The upstream server requires keys before starting conversion tasks.
+- The HTTP suite covers nested directories, scoped scans, a stale queued job after replacement, regular and symlink destination conflicts, malformed input, cleanup exclusions, dummy key changes and restart. The independent shop client compares decrypted JSON against each server's plaintext and compares the two servers after normalizing fresh file IDs and section item ordering.
+- All 211 native and GraphQL comparisons, 38 public responses and 29 administration checks matched. The sparse transfer check covered 4,294,967,467 bytes with three concurrent ranges and twelve disconnects. Peak server RSS for that transfer was 12,880 KiB. Conversion memory and regional TitleDB performance remain unmeasured.
+
 ### Next assignments and open acceptance gates
 
-1. **Lead** — Prepare the milestone 5 fixture inventory and compare authorized format round trips. Retain the HTTP, migration, browser and GraphQL regression suites. Measure memory and latency with regional metadata and larger libraries.
-2. **A** — Identify archive contents, represent multi-content files and exclude corrupt or ambiguous replacements from cleanup. Connect extracted metadata to the override and completeness layers.
-3. **B** — Extend client negotiation, encrypted shop and native queries to multi-content fixtures. Compare against the upstream mocked data, test scoped scans and cover larger queries.
-4. **C** — Implement compression, decompression and verification for supported formats. Follow up on native token generation for new files, counters, throttling, known lengths, concurrent replacement, media migration and TLS upgrades.
-5. **D** — Isolate format jobs, redact sensitive inputs, handle key changes and schedule durable processing after uploads. Check Basic authentication load, legacy host bindings and remaining settings migration.
-6. **Release** — Follow milestone 6 for benchmarks, packaging, rollback, Docker/Compose and platform testing.
+1. **Lead** — Run milestone 6 from a clean checkout with locked dependencies. Publish a tested platform and endpoint matrix, record the unsupported formats above and decide release readiness.
+2. **A** — Benchmark cold and warm scans on 1k and 100k files. Include archive-heavy libraries, repeat scans, mixed roots and cleanup exclusions. Evaluate incremental inventory caching.
+3. **B** — Benchmark catalog, sections, search and larger GraphQL documents. Compare the upstream mocked dataset, test physical clients and record ordering and policy differences.
+4. **C** — Measure throughput and peak memory for transfers and conversions. Exercise packaging, Docker and Compose. Track streaming, native tokens for new files, counters, throttling, known lengths, concurrent replacement, media migration and TLS upgrades.
+5. **D** — Rehearse backups, interrupted jobs, migration and rollback on copied volumes. Check Basic authentication load, legacy host bindings, key rotation and remaining settings migration.

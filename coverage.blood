@@ -43,10 +43,23 @@ priv fn title_totals(mut stats: LibraryStats, db: TitleDb, files: Vec<Game>) {
     let incomplete: Set<str> = Set.new()
     let outdated: Set<str> = Set.new()
     for file in files {
-        let .Some(id) = file.title_id else { continue }
-        if file.kind == "base" { let _ = bases.insert(id.clone()) }
-        let best = std.num.max(owned.lookup(id) ?? 0, file.version ?? 0)
-        owned.insert(id.clone(), best)
+        if file.archive_invalid { continue }
+        if !file.contents.is_empty() {
+            for app in file.contents {
+                let id = std.text.ascii_upper_str(app.title_id)
+                if std.text.eq_ignore_ascii_case(app.kind, "base") {
+                    let _ = bases.insert(id.clone())
+                }
+                let best = std.num.max(owned.lookup(id) ?? 0u64, app.version)
+                owned.insert(id, best)
+            }
+            continue
+        }
+        let .Some(raw_id) = file.title_id else { continue }
+        let id = std.text.ascii_upper_str(raw_id)
+        if std.text.eq_ignore_ascii_case(file.kind, "base") { let _ = bases.insert(id.clone()) }
+        let best = std.num.max(owned.lookup(id) ?? 0u64, file.version ?? 0u64)
+        owned.insert(id, best)
     }
     for id in db.cnmts.keys_view() {
         let .Some(rows) = db.cnmts.get_view(id) else { continue }
@@ -62,9 +75,11 @@ priv fn title_totals(mut stats: LibraryStats, db: TitleDb, files: Vec<Game>) {
         if !incomplete.contains(base) { stats.complete_titles += 1 }
         if outdated.contains(base) { continue }
         if titledb_latest_version(db, base) is .Some(latest) {
-            let update = titledb_update_id_for_base(base) ?? continue
-            let version = owned.lookup(update) ?? continue
-            if version < latest { continue }
+            if latest > 0u64 {
+                let update = titledb_update_id_for_base(base) ?? continue
+                let version = owned.lookup(update) ?? continue
+                if version < latest { continue }
+            }
         }
         stats.up_to_date_titles += 1
     }

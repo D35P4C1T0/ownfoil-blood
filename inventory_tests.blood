@@ -1,0 +1,532 @@
+namespace ownfoil
+
+priv fn inv_test_build_container(hashed: bool, members: Vec<(str, Vec<u8>)>) -> Vec<u8> {
+    let strings_len: u64 = 0u64
+    for m in members {
+        strings_len += m.0.len() + 1u64
+    }
+    let b = std.bytes.Bytes.new()
+    if hashed {
+        b.push_str("HFS0")
+    } else {
+        b.push_str("PFS0")
+    }
+    b.push_u32_le(members.len().to_u32())
+    b.push_u32_le(strings_len.to_u32())
+    b.push_u32_le(0u32)
+
+    let offset: u64 = 0u64
+    let name_offset: u32 = 0u32
+    for m in members {
+        b.push_u64_le(offset)
+        b.push_u64_le(m.1.len())
+        b.push_u32_le(name_offset)
+        b.push_u32_le(0u32)
+        if hashed {
+            for _ in 0..40 {
+                b.push_byte(0u8)
+            }
+        }
+        offset += m.1.len()
+        name_offset += (m.0.len() + 1u64).to_u32()
+    }
+    for m in members {
+        b.push_str(m.0)
+        b.push_byte(0u8)
+    }
+    for m in members {
+        b.push_bytes(m.1)
+    }
+    b.into_vec()
+}
+
+priv fn inv_test_build_xci(secure_members: Vec<(str, Vec<u8>)>) -> Vec<u8> {
+    let secure = inv_test_build_container(true, secure_members)
+    let root_hfs0 = inv_test_build_container(true, [("secure", secure)])
+    let b = std.bytes.Bytes.zeroed(512u64)
+    b.set(256u64, 72u8) // 'H'
+    b.set(257u64, 69u8) // 'E'
+    b.set(258u64, 65u8) // 'A'
+    b.set(259u64, 68u8) // 'D'
+    b.put_u64_le(304u64, 512u64)
+    b.push_bytes(root_hfs0)
+    b.into_vec()
+}
+
+test "inventory_pfs0_multicontent_nca_and_ncz_orders_primary_first" {
+    // Put Update before Base in the PFS0 table; Base should still sort first as primary.
+    let bytes = inv_test_build_container(false, [
+        ("Update [0100AAAA00000800][v3].ncz", std.bytes.of_str("upd-payload")),
+        ("ticket.tik", std.bytes.of_str("tik")),
+        ("Base [0100AAAA00000000][v0].nca", std.bytes.of_str("base-payload")),
+        ("DLC [0100aaaa00001001][v65536].NCZ", std.bytes.of_str("dlc")),
+    ])
+    let inv = inspect_archive_bytes(bytes)
+    assert inv.state == .Valid
+    assert inv.entries.len() == 4u64
+    assert inv.contents.len() == 3u64
+    assert inv.contents[0] == ArchiveApp {
+        title_id: "0100AAAA00000000"
+        version: 0u64
+        kind: "base"
+    }
+    assert inv.contents[1] == ArchiveApp {
+        title_id: "0100AAAA00000800"
+        version: 3u64
+        kind: "update"
+    }
+    assert inv.contents[2] == ArchiveApp {
+        title_id: "0100AAAA00001001"
+        version: 65_536u64
+        kind: "dlc"
+    }
+}
+
+test "inventory_deduplicates_same_app_and_ignores_32hex_nca_hashes" {
+    let bytes = inv_test_build_container(false, [
+        ("Program [0100BBBB00000000][v0].nca", std.bytes.of_str("prog")),
+        ("Control [0100BBBB00000000][v0].ncz", std.bytes.of_str("ctrl")),
+        ("0123456789abcdef0123456789abcdef.nca", std.bytes.of_str("hash-nca")),
+        ("deadbeef0123456789abcdef01234567.cnmt.nca", std.bytes.of_str("cnmt")),
+        ("meta.xml", std.bytes.of_str("<meta/>")),
+    ])
+    let inv = inspect_archive_bytes(bytes)
+    assert inv.state == .Valid
+    assert inv.contents.len() == 1u64
+    assert inv.contents[0] == ArchiveApp {
+        title_id: "0100BBBB00000000"
+        version: 0u64
+        kind: "base"
+    }
+
+    // Container with only 32-hex hash NCA names has valid structure and empty identified contents.
+    let hashed_only = inv_test_build_container(false, [
+        ("0123456789abcdef0123456789abcdef.nca", std.bytes.of_str("a")),
+        ("ticket.tik", std.bytes.of_str("t")),
+    ])
+    let inv2 = inspect_archive_bytes(hashed_only)
+    assert inv2.state == .Valid
+    assert inv2.entries.len() == 2u64
+    assert inv2.contents.is_empty()
+}
+
+test "inventory_valid_hfs0_and_xci_partitions" {
+    let hfs0 = inv_test_build_container(true, [
+        ("Base [0100CCCC00000000][v0].nca", std.bytes.of_str("hfs-base")),
+        ("Update [0100CCCC00000800][v65536].ncz", std.bytes.of_str("hfs-upd")),
+    ])
+    let inv_hfs = inspect_archive_bytes(hfs0)
+    assert inv_hfs.state == .Valid
+    assert inv_hfs.contents.len() == 2u64
+    assert inv_hfs.contents[0].title_id == "0100CCCC00000000"
+    assert inv_hfs.contents[1].title_id == "0100CCCC00000800"
+
+    let xci = inv_test_build_xci([
+        ("Base [0100DDDD00000000][v0].nca", std.bytes.of_str("xci-base")),
+        ("Update [0100DDDD00000800][v131072].ncz", std.bytes.of_str("xci-upd")),
+    ])
+    let inv_xci = inspect_archive_bytes(xci, true)
+    assert inv_xci.state == .Valid
+    assert inv_xci.contents.len() == 2u64
+    assert inv_xci.contents[0].title_id == "0100DDDD00000000"
+    assert inv_xci.contents[1].version == 131_072u64
+}
+
+test "inventory_rejects_malformed_unsafe_overlapping_and_oversized_archives" {
+    // 1. Truncated PFS0 headers
+    assert inspect_archive_bytes(std.bytes.of_str("PFS0")).state == .Invalid
+    assert inspect_archive_bytes(std.bytes.of_str("PFS01234")).state == .Invalid
+
+    // 2. Entry count exceeding INVENTORY_MAX_ENTRIES
+    let huge_count = std.bytes.Bytes.new()
+    huge_count.push_str("PFS0")
+    huge_count.push_u32_le(200_000u32)
+    huge_count.push_u32_le(0u32)
+    huge_count.push_u32_le(0u32)
+    assert inspect_archive_bytes(huge_count.into_vec()).state == .Invalid
+
+    // 3. String table exceeding INVENTORY_MAX_STRING_TABLE
+    let huge_strings = std.bytes.Bytes.new()
+    huge_strings.push_str("PFS0")
+    huge_strings.push_u32_le(0u32)
+    huge_strings.push_u32_le(20_000_000u32)
+    huge_strings.push_u32_le(0u32)
+    assert inspect_archive_bytes(huge_strings.into_vec()).state == .Invalid
+
+    // 4. Unsafe member names and duplicate names
+    let unsafe_names: Vec<str> = ["", ".", "..", "../escape.nca", "sub/file.nca", "sub\\file.nca"]
+    for bad_name in unsafe_names {
+        let bad = inv_test_build_container(false, [(bad_name.clone(), std.bytes.of_str("x"))])
+        assert inspect_archive_bytes(bad).state == .Invalid
+    }
+    let dup = inv_test_build_container(false, [
+        ("same.nca", std.bytes.of_str("a")),
+        ("same.nca", std.bytes.of_str("b")),
+    ])
+    assert inspect_archive_bytes(dup).state == .Invalid
+
+    // 5. Unterminated string in string table (overwrite trailing NUL)
+    let unterminated = inv_test_build_container(false, [("a.nca", std.bytes.of_str("x"))])
+    let nul_idx = 16u64 + 24u64 + 5u64
+    std.bytes.set_byte(mut unterminated, nul_idx, 65u8)
+    assert inspect_archive_bytes(unterminated).state == .Invalid
+
+    // 6. Invalid UTF-8 in member name
+    let bad_utf8 = inv_test_build_container(false, [("ab.nca", std.bytes.of_str("x"))])
+    std.bytes.set_byte(mut bad_utf8, 16u64 + 24u64, 255u8)
+    assert inspect_archive_bytes(bad_utf8).state == .Invalid
+
+    // 7. Overlapping entries (set second entry offset to 0)
+    let overlap = inv_test_build_container(false, [
+        ("one.nca", std.bytes.of_str("aa")),
+        ("two.nca", std.bytes.of_str("bb")),
+    ])
+    let b_overlap = std.bytes.Bytes.from_vec(move overlap)
+    b_overlap.put_u64_le(16u64 + 24u64, 0u64)
+    assert inspect_archive_bytes(b_overlap.into_vec()).state == .Invalid
+
+    // 8. Out-of-bounds / overflowing offset (u64::MAX)
+    let oob = inv_test_build_container(false, [("one.nca", std.bytes.of_str("aa"))])
+    let b_oob = std.bytes.Bytes.from_vec(move oob)
+    b_oob.put_u64_le(16u64, std.u64.MAX)
+    assert inspect_archive_bytes(b_oob.into_vec()).state == .Invalid
+
+    // 9. Malformed XCI partition offset
+    let bad_xci = std.bytes.Bytes.zeroed(512u64)
+    bad_xci.set(256u64, 72u8)
+    bad_xci.set(257u64, 69u8)
+    bad_xci.set(258u64, 65u8)
+    bad_xci.set(259u64, 68u8)
+    bad_xci.put_u64_le(304u64, 9999u64)
+    assert inspect_archive_bytes(bad_xci.into_vec(), true).state == .Invalid
+}
+
+test "inventory_preserves_opaque_legacy_files" {
+    assert inspect_archive_bytes([]).state == .Opaque
+    assert inspect_archive_bytes(std.bytes.of_str("dummy")).state == .Opaque
+    assert inspect_archive_bytes(std.bytes.of_str("fixture")).state == .Opaque
+    let zeroes = std.bytes.Bytes.zeroed(1024u64).into_vec()
+    assert inspect_archive_bytes(zeroes, true).state == .Opaque
+}
+
+test "scanner_populates_contents_primary_archive_invalid_and_preserves_opaque" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/lib")?
+
+        // 1. Multi-content PFS0 with unlabeled filename: metadata comes from archive primary + contents.
+        let bundle = inv_test_build_container(false, [
+            ("Update [0100AAAA00000800][v3].ncz", std.bytes.of_str("upd")),
+            ("Base [0100AAAA00000000][v0].nca", std.bytes.of_str("base")),
+        ])
+        std.sys.Fs.write("/lib/bundle.nsp", bundle)?
+
+        // 2. Corrupt PFS0 with filename metadata: marked archive_invalid, filename metadata preserved.
+        std.sys.Fs.write("/lib/Corrupt [0100BBBB00000800][v131072].nsp", std.bytes.of_str("PFS0bad"))?
+
+        // 3. Opaque legacy file: archive_invalid false, contents empty, filename metadata preserved.
+        std.sys.Fs.write("/lib/Legacy [0100CCCC00000000][v0].nsp", std.bytes.of_str("dummy"))?
+
+        let games = scan(["/lib"])?
+        assert games.len() == 3u64
+
+        // Sorted by title_id: 0100AAAA..., 0100BBBB..., 0100CCCC...
+        let g_bundle = games[0]
+        assert g_bundle.name == "bundle.nsp"
+        assert !g_bundle.archive_invalid
+        assert g_bundle.title_id == Option.Some("0100AAAA00000000")
+        assert g_bundle.version == Option.Some(0u64)
+        assert g_bundle.kind == "base"
+        assert g_bundle.contents.len() == 2u64
+        assert g_bundle.contents[0] == ArchiveApp {
+            title_id: "0100AAAA00000000"
+            version: 0u64
+            kind: "base"
+        }
+        assert g_bundle.contents[1] == ArchiveApp {
+            title_id: "0100AAAA00000800"
+            version: 3u64
+            kind: "update"
+        }
+
+        let g_corrupt = games[1]
+        assert g_corrupt.name == "Corrupt [0100BBBB00000800][v131072].nsp"
+        assert g_corrupt.archive_invalid
+        assert g_corrupt.contents.is_empty()
+        assert g_corrupt.title_id == Option.Some("0100BBBB00000800")
+        assert g_corrupt.version == Option.Some(131_072u64)
+        assert g_corrupt.kind == "update"
+
+        let g_legacy = games[2]
+        assert g_legacy.name == "Legacy [0100CCCC00000000][v0].nsp"
+        assert !g_legacy.archive_invalid
+        assert g_legacy.contents.is_empty()
+        assert g_legacy.title_id == Option.Some("0100CCCC00000000")
+        assert g_legacy.version == Option.Some(0u64)
+        assert g_legacy.kind == "base"
+    }
+}
+
+test "organizer_uses_multi_template_for_multicontent_and_skips_corrupt_archives" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("ownfoil-inv-org-")?
+        defer { std.r#test.TempDir.close(move dir) ?? () }
+        let root = dir.path()
+        std.sys.Fs.make_dir_all(std.path.join(root, "inbox"))?
+
+        let bundle = inv_test_build_container(false, [
+            ("Base [0100AAAA00000000][v0].nca", std.bytes.of_str("b")),
+            ("Update [0100AAAA00000800][v3].nca", std.bytes.of_str("u")),
+        ])
+        std.sys.Fs.write(std.path.join(root, "inbox/pack.nsp"), bundle)?
+        std.sys.Fs.write(
+            std.path.join(root, "inbox/Broken [0100BBBB00000000][v0].nsp"),
+            std.bytes.of_str("PFS0trunc"),
+        )?
+
+        let games = scan([root.clone()])?
+        let settings = default_management_settings()
+        settings.organizer.enabled = true
+        settings.organizer.templates.base = "Base/{titleName} [{appId}]"
+        settings.organizer.templates.multi = "Bundles/{titleName} [{titleId}][v{appVersion}]"
+
+        let names: Map<str, str> = Map.new()
+        names.insert("0100AAAA00000000", "Alpha Quest")
+
+        let preview = preview_moves_with_settings_fs(games, settings, names)
+        assert preview.len() == 1u64
+        assert preview[0].source == "inbox/pack.nsp"
+        assert preview[0].destination == "Bundles/Alpha Quest [0100AAAA00000000][v0].nsp"
+
+        let report = organize_root(root, games, settings, names)?
+        assert report.changed
+        assert report.moves.len() == 1u64
+        assert std.sys.Fs.exists(std.path.join(root, "Bundles/Alpha Quest [0100AAAA00000000][v0].nsp"))?
+        // Corrupt archive remains untouched at its original path.
+        assert std.sys.Fs.exists(std.path.join(root, "inbox/Broken [0100BBBB00000000][v0].nsp"))?
+    }
+}
+
+test "cleanup_skips_corrupt_replacements_multicontent_bundles_and_ambiguous_updates" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("ownfoil-inv-clean-")?
+        defer { std.r#test.TempDir.close(move dir) ?? () }
+        let root = dir.path()
+
+        // Group 1 (0100AAAA00000800): valid old v1 + CORRUPT newer v2 -> old v1 MUST stay!
+        let old_a = inv_test_build_container(false, [
+            ("Update [0100AAAA00000800][v1].nca", std.bytes.of_str("old-a")),
+        ])
+        std.sys.Fs.write(std.path.join(root, "A [0100AAAA00000800][v1].nsp"), old_a)?
+        std.sys.Fs.write(std.path.join(root, "A [0100AAAA00000800][v2].nsp"), std.bytes.of_str("PFS0bad"))?
+
+        // Group 2 (0100BBBB00000800): valid old v1 + valid newer v2 + multi-content bundle v1 ->
+        // ONLY standalone old v1 is deleted; bundle and v2 are preserved.
+        let old_b = inv_test_build_container(false, [
+            ("Update [0100BBBB00000800][v1].ncz", std.bytes.of_str("old-b")),
+        ])
+        let new_b = inv_test_build_container(false, [
+            ("Update [0100BBBB00000800][v2].ncz", std.bytes.of_str("new-b")),
+        ])
+        let bundle_b = inv_test_build_container(false, [
+            ("Update [0100BBBB00000800][v1].nca", std.bytes.of_str("u1")),
+            ("DLC [0100BBBB00001001][v0].nca", std.bytes.of_str("d0")),
+        ])
+        std.sys.Fs.write(std.path.join(root, "B_old [0100BBBB00000800][v1].nsz"), old_b)?
+        std.sys.Fs.write(std.path.join(root, "B_new [0100BBBB00000800][v2].nsz"), new_b)?
+        std.sys.Fs.write(std.path.join(root, "B_bundle [0100BBBB00000800][v1].nsp"), bundle_b)?
+
+        // Group 3 (0100CCCC00000800): valid old v1 + AMBIGUOUS newer (filename says v3, archive says v2) ->
+        // ambiguous replacement must NOT delete old v1, and ambiguous file must NOT be deleted.
+        let old_c = inv_test_build_container(false, [
+            ("Update [0100CCCC00000800][v1].nca", std.bytes.of_str("old-c")),
+        ])
+        let ambig_c = inv_test_build_container(false, [
+            ("Update [0100CCCC00000800][v2].nca", std.bytes.of_str("ambig-c")),
+        ])
+        std.sys.Fs.write(std.path.join(root, "C_old [0100CCCC00000800][v1].nsp"), old_c)?
+        std.sys.Fs.write(std.path.join(root, "C_mismatch [0100CCCC00000800][v3].nsp"), ambig_c)?
+
+        // Group 4 (0100DDDD00000800): opaque legacy old v1 + opaque legacy new v2 -> old v1 deleted.
+        std.sys.Fs.write(std.path.join(root, "D_old [0100DDDD00000800][v1].nsp"), std.bytes.of_str("legacy1"))?
+        std.sys.Fs.write(std.path.join(root, "D_new [0100DDDD00000800][v2].nsp"), std.bytes.of_str("legacy2"))?
+
+        // Group 5 (0100EEEE00000800): standalone old v1 + multi-update bundle containing v2 ->
+        // multi-update bundle is ambiguous as a single-update replacement, so old v1 stays!
+        let old_e = inv_test_build_container(false, [
+            ("Update [0100EEEE00000800][v1].nca", std.bytes.of_str("old-e")),
+        ])
+        let multi_upd_e = inv_test_build_container(false, [
+            ("Update [0100EEEE00000800][v2].nca", std.bytes.of_str("upd-e2")),
+            ("Update [0100FFFF00000800][v2].nca", std.bytes.of_str("upd-f2")),
+        ])
+        std.sys.Fs.write(std.path.join(root, "E_old [0100EEEE00000800][v1].nsp"), old_e)?
+        std.sys.Fs.write(std.path.join(root, "E_multi [0100EEEE00000800][v2].nsp"), multi_upd_e)?
+
+        let games = scan([root.clone()])?
+        let settings = default_management_settings()
+        settings.delete_older_updates = true
+
+        let planned = plan_safe_outdated_updates(games, settings)
+        assert planned.len() == 2u64
+
+        let report = cleanup_safe_outdated_updates(games, settings)?
+        assert report.deleted.len() == 2u64
+        assert report.skipped == 0u64
+
+        // Group 1 preserved because v2 is corrupt.
+        assert std.sys.Fs.exists(std.path.join(root, "A [0100AAAA00000800][v1].nsp"))?
+        assert std.sys.Fs.exists(std.path.join(root, "A [0100AAAA00000800][v2].nsp"))?
+
+        // Group 2: old standalone deleted, new and multi-content bundle preserved.
+        assert !std.sys.Fs.exists(std.path.join(root, "B_old [0100BBBB00000800][v1].nsz"))?
+        assert std.sys.Fs.exists(std.path.join(root, "B_new [0100BBBB00000800][v2].nsz"))?
+        assert std.sys.Fs.exists(std.path.join(root, "B_bundle [0100BBBB00000800][v1].nsp"))?
+
+        // Group 3 preserved because newer file has conflicting filename vs archive metadata.
+        assert std.sys.Fs.exists(std.path.join(root, "C_old [0100CCCC00000800][v1].nsp"))?
+        assert std.sys.Fs.exists(std.path.join(root, "C_mismatch [0100CCCC00000800][v3].nsp"))?
+
+        // Group 4: opaque legacy update cleanup preserved.
+        assert !std.sys.Fs.exists(std.path.join(root, "D_old [0100DDDD00000800][v1].nsp"))?
+        assert std.sys.Fs.exists(std.path.join(root, "D_new [0100DDDD00000800][v2].nsp"))?
+
+        // Group 5: multi-update bundle does not trigger deletion of standalone old update.
+        assert std.sys.Fs.exists(std.path.join(root, "E_old [0100EEEE00000800][v1].nsp"))?
+        assert std.sys.Fs.exists(std.path.join(root, "E_multi [0100EEEE00000800][v2].nsp"))?
+    }
+}
+
+test "coverage_title_totals_uses_multicontent_and_ignores_corrupt_archives" {
+    let db = initial_metadata()
+    let ver_dates: Map<str, str> = Map.new()
+    db.versions.insert("0100AAAA00000000", TitleVersionInfo {
+        title_id: "0100AAAA00000000"
+        versions: [65_536u64]
+        latest_version: Option.Some(65_536u64)
+        release_dates: ver_dates
+    })
+    let ver_dates_zero: Map<str, str> = Map.new()
+    db.versions.insert("0100CCCC00000000", TitleVersionInfo {
+        title_id: "0100CCCC00000000"
+        versions: [0u64]
+        latest_version: Option.Some(0u64)
+        release_dates: ver_dates_zero
+    })
+    db.cnmts.insert("0100AAAA00000800", [TitleCnmtInfo {
+        title_id: "0100AAAA00000800"
+        base_title_id: Option.Some("0100AAAA00000000")
+        title_type: Option.Some("Patch")
+        version: Option.Some(65_536u64)
+    }])
+    db.cnmts.insert("0100AAAA00001001", [TitleCnmtInfo {
+        title_id: "0100AAAA00001001"
+        base_title_id: Option.Some("0100AAAA00000000")
+        title_type: Option.Some("AddOnContent")
+        version: Option.Some(0u64)
+    }])
+
+    let bundle = Game {
+        contents: [
+            ArchiveApp { title_id: "0100AAAA00000000", version: 0u64, kind: "base" },
+            ArchiveApp { title_id: "0100AAAA00000800", version: 65_536u64, kind: "update" },
+            ArchiveApp { title_id: "0100AAAA00001001", version: 0u64, kind: "dlc" },
+        ]
+        archive_invalid: false
+        id: 1u64
+        root: "/lib"
+        relative_path: "bundle.nsp"
+        name: "bundle.nsp"
+        size: 128u64
+        title_id: Option.Some("0100AAAA00000000")
+        version: Option.Some(0u64)
+        kind: "base"
+    }
+    let corrupt_base = Game {
+        contents: []
+        archive_invalid: true
+        id: 2u64
+        root: "/lib"
+        relative_path: "Bad [0100BBBB00000000][v0].nsp"
+        name: "Bad [0100BBBB00000000][v0].nsp"
+        size: 10u64
+        title_id: Option.Some("0100BBBB00000000")
+        version: Option.Some(0u64)
+        kind: "base"
+    }
+    let base_v0_only = Game {
+        contents: []
+        archive_invalid: false
+        id: 3u64
+        root: "/lib"
+        relative_path: "Zero [0100CCCC00000000][v0].nsp"
+        name: "Zero [0100CCCC00000000][v0].nsp"
+        size: 10u64
+        title_id: Option.Some("0100CCCC00000000")
+        version: Option.Some(0u64)
+        kind: "base"
+    }
+
+    let stats = LibraryStats {}
+    title_totals(mut stats, db, [bundle, corrupt_base, base_v0_only])
+    assert stats.complete_titles == 2u64
+    assert stats.up_to_date_titles == 2u64
+}
+
+test "scanner_reads_xci_secure_partition_and_rejects_corrupt_xci" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/lib")?
+        let xci = inv_test_build_xci([
+            ("Base [0100EEEE00000000][v0].nca", std.bytes.of_str("b")),
+            ("Update [0100EEEE00000800][v65536].ncz", std.bytes.of_str("u")),
+        ])
+        std.sys.Fs.write("/lib/cart.xci", xci)?
+
+        let bad_xci = std.bytes.Bytes.zeroed(512u64)
+        bad_xci.set(256u64, 72u8)
+        bad_xci.set(257u64, 69u8)
+        bad_xci.set(258u64, 65u8)
+        bad_xci.set(259u64, 68u8)
+        bad_xci.put_u64_le(304u64, 64u64) // invalid offset < 0x200
+        std.sys.Fs.write("/lib/Bad [0100FFFF00000000][v0].xci", bad_xci.into_vec())?
+
+        let games = scan(["/lib"])?
+        assert games.len() == 2u64
+        assert games[0].name == "cart.xci"
+        assert !games[0].archive_invalid
+        assert games[0].title_id == Option.Some("0100EEEE00000000")
+        assert games[0].contents.len() == 2u64
+        assert games[0].contents[1].version == 65_536u64
+
+        assert games[1].name == "Bad [0100FFFF00000000][v0].xci"
+        assert games[1].archive_invalid
+        assert games[1].contents.is_empty()
+    }
+}
+
+test "member name offsets cannot amplify the string table" {
+    let bytes = inv_test_build_container(false, [
+        ("long-filename.nca", std.bytes.of_str("a")),
+        ("b", std.bytes.of_str("b"))
+    ])
+    let table = std.bytes.Bytes.from_vec(move bytes)
+    table.put_u32_le(16 + 24 + 16, 1)
+    assert inspect_archive_bytes(table.into_vec()).state == .Invalid
+}
+
+test "catalog indexes a bundle once per title and base" {
+    let bundle = Game {
+        id: 1, root: "lib", relative_path: "file.nsp", name: "file.nsp", size: 12
+        kind: "base", title_id: .Some("0100AAAA00000000"), version: .Some(0)
+        contents: [
+            ArchiveApp { title_id: "0100AAAA00000000", version: 0, kind: "base" }
+            ArchiveApp { title_id: "0100AAAA00000800", version: 1, kind: "update" }
+            ArchiveApp { title_id: "0100AAAA00000800", version: 2, kind: "update" }
+        ]
+    }
+    let catalog = Catalog.from_files([move bundle])
+    let .Some(updates) = catalog.versions("0100aaaa00000800") else { assert false }
+    let .Some(group) = catalog.versions_by_base_title("0100AAAA00000000") else { assert false }
+    assert updates.files.len() == 1
+    assert group.files.len() == 1
+    assert catalog.search("0100AAAA00000800").len() == 1
+}

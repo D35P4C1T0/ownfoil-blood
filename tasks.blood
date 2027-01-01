@@ -20,6 +20,7 @@ priv struct ScanJob {
     priv trigger: str = "manual"
     priv legacy_id: Option<u64> = .None
     priv legacy_name: Option<str> = .None
+    priv source_stamp: Option<str> = .None
     priv library_input: Option<str> = .None
 }
 
@@ -34,7 +35,7 @@ priv struct TaskLog {
 }
 
 priv fn is_executable_task_name(name: str) -> bool {
-    name == TASK_KIND_SCAN || name == TASK_KIND_TITLEDB_REFRESH
+    name == TASK_KIND_SCAN || name == TASK_KIND_TITLEDB_REFRESH || is_format_action(name)
 }
 
 priv fn is_valid_task_name(name: str) -> bool {
@@ -130,7 +131,7 @@ priv fn write_task_object(mut w: std.json.Writer, task: ScanJob) {
     w.field_str("status", task.status)
     w.field_u64("completionPct", task.completion_pct.to_u64())
     if task.error_message is .Some(err) {
-        w.field_str("errorMessage", err)
+        w.field_str("errorMessage", keyguard_redact_text(err))
     } else {
         w.field_null("errorMessage")
     }
@@ -246,7 +247,7 @@ priv fn normalize_legacy_status(raw: str, name: str, cancel_requested: bool) -> 
         "pending" | "queued" => {
             if cancel_requested {
                 .Some("cancelled")
-            } else if is_executable_task_name(name) {
+            } else if is_executable_task_name(name) && !is_format_action(name) {
                 .Some("queued")
             } else {
                 .Some("interrupted")
@@ -393,7 +394,9 @@ priv fn read_legacy_tasks_db(db_path: str, mut log: TaskLog) -> Option<bool>
         let raw_pct = legacy_task_opt_i64(rows, i, 3) ?? 0
         let clamped_pct = std.num.clamp(raw_pct, 0, 100).to_u8()
         let completion_pct: u8 = if status == "completed" && clamped_pct == 0 { 100 } else { clamped_pct }
-        let error_message = legacy_task_opt_str(rows, i, 4)
+        let error_message: Option<str> = if legacy_task_opt_str(rows, i, 4) is .Some(err) {
+            .Some(keyguard_redact_text(err))
+        } else { .None }
         let created_at = legacy_task_opt_ts(rows, i, 5)
         let started_at = legacy_task_opt_ts(rows, i, 6)
         let completed_at = legacy_task_opt_ts(rows, i, 7)
@@ -549,6 +552,19 @@ priv fn queue_job(
     created_at: Option<i64>,
     run_after: Option<i64>,
 ) -> (TaskLog, u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    queue_with_input(dir, log, name, trigger, created_at, run_after, .None, .None)?
+}
+
+priv fn queue_with_input(
+    dir: str,
+    log: TaskLog,
+    name: str,
+    trigger: str,
+    created_at: Option<i64>,
+    run_after: Option<i64>,
+    input: Option<str>,
+    stamp: Option<str>,
+) -> (TaskLog, u64) needs { std.sys.Fs } fails { std.sys.IoError } {
     let path = std.path.join(dir, "blood-tasks.json")
     if !is_executable_task_name(name) {
         fail std.sys.io(.Invalid, path)
@@ -569,6 +585,8 @@ priv fn queue_job(
         completion_pct: 0
         created_at
         run_after
+        library_input: input.clone()
+        source_stamp: stamp.clone()
         trigger: trigger.clone()
     })
     save_tasks(dir, updated)?
@@ -651,6 +669,7 @@ priv fn task_request(mut admin: Administration, req: http.Request) -> http.Respo
         let found = for i in 0..log.tasks.len() {
             if log.tasks[i].id == id {
                 if !is_active_task_status(log.tasks[i].status) { return http.Response.empty(409) }
+                if is_format_action(log.tasks[i].name) && log.tasks[i].completion_pct >= 95 { return http.Response.empty(409) }
                 log.tasks[i].status = "cancelled"
                 log.tasks[i].worker_id = .None
                 break true
@@ -752,60 +771,54 @@ priv fn complete_job(mut admin: Administration, id: u64, ok: bool, error: Option
 
 // Only the timer claims queued jobs. The library writer excludes concurrent
 // root edits, while the administration lock stays free during directory walks.
-priv fn claim_job(mut admin: Administration) -> Option<u64> needs { std.sys.Fs } {
-    for i in 0..admin.tasks.tasks.len() {
-        if admin.tasks.tasks[i].status == "queued"
-            && admin.tasks.tasks[i].name == TASK_KIND_SCAN
-            && admin.tasks.tasks[i].run_after.is_none() {
-            let log = admin.tasks.clone()
-            log.tasks[i].status = "running"
-            log.tasks[i].worker_id = .Some(1)
-            save_tasks(admin.cfg.data_dir, log) ?? return .None
-            admin.tasks = move log
-            admin.tasks_changed = true
-            return .Some(admin.tasks.tasks[i].id)
-        }
-    }
-    .None
-}
-
-priv fn run_job(admin: std.sync.Mutex<Administration>, state: std.sync.Mutex<Library>, writer: std.sync.Mutex<()>)
-    needs { std.sys.Fs, std.sys.Stdio } {
+priv fn run_job(admin: std.sync.Mutex<Administration>, state: std.sync.Mutex<Library>, writer: std.sync.Mutex<()>, epoch: i64)
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.os.Libc } {
     let _ = writer.try_with { _ =>
-        let .Some(id) = admin.with { mut a => claim_job(mut a) } else { return false }
+        let claimed: Option<ScanJob> = admin.with { mut a =>
+            for task in a.tasks.tasks {
+                if task_is_runnable_at(task, epoch) {
+                    if task.name == TASK_KIND_TITLEDB_REFRESH { return .None }
+                    break
+                }
+            }
+            claim_next_job(mut a, epoch)
+        }
+        let .Some(job) = claimed else { return false }
         let cfg = admin.with { a => a.cfg.clone() }
+        if is_format_action(job.name) {
+            run_format_job(admin, state, cfg, job)
+            return true
+        }
+        let scope_path: Option<str> = if job.library_input is .Some(raw) {
+            let input = std.json.Value.parse(raw) ?? gd_obj_empty()
+            gd_obj_get(input, "library_path").as_str()
+        } else { .None }
         let scanned = try {
-            scan_roots_until(cfg.roots) {
-                admin.with { a => is_job_cancelled(a.tasks, id) }
-            }?
+            if scope_path is .Some(path) {
+                let root = resolve_configured_root(cfg.roots, path) ?? fail std.sys.io(.Invalid, path)
+                let one: Vec<RootScan> = [scan_root_until(root) { admin.with { a => is_job_cancelled(a.tasks, job.id) } }?]
+                move one
+            } else {
+                scan_roots_until(cfg.roots) { admin.with { a => is_job_cancelled(a.tasks, job.id) } }?
+            }
         }
         admin.with { mut a =>
-            for i in 0..a.tasks.tasks.len() {
-                if a.tasks.tasks[i].id != id || a.tasks.tasks[i].status != "running" { continue }
-                let status = "failed"
-                let err_msg: Option<str> = .Some("Library scan failed")
-                if scanned is .Ok(scans) {
-                    if (try commit_scan(cfg, scans)) is .Ok(games) {
-                        let library = library_snapshot(move games)
-                        state.with { mut current => current = move library }
-                        status = "completed"
-                        err_msg = .None
-                    }
+            if is_job_cancelled(a.tasks, job.id) { return }
+            let ok = false
+            if scanned is .Ok(scans) {
+                let result = try {
+                    if scope_path is .Some(path) {
+                        let current = state.with { lib => lib.catalog.files.clone() }
+                        commit_selected(cfg, current, path, scans[0].clone())?
+                    } else { commit_scan(cfg, scans)? }
                 }
-                a.tasks.tasks[i].status = status.clone()
-                a.tasks.tasks[i].worker_id = .None
-                if status == "completed" {
-                    a.tasks.tasks[i].completion_pct = 100
-                    a.tasks.tasks[i].error_message = .None
-                } else {
-                    a.tasks.tasks[i].error_message = move err_msg
+                if result is .Ok(games) {
+                    let library = library_snapshot(move games)
+                    state.with { mut current => current = move library }
+                    ok = true
                 }
-                a.tasks_changed = true
-                if (try save_tasks(cfg.data_dir, a.tasks)) is .Err(_) {
-                    std.sys.Stdio.eprintln("Could not save final scan status")
-                }
-                break
             }
+            complete_job(mut a, job.id, ok, .Some("Library scan failed"), std.time.wall_ns() / 1_000_000_000)
         }
         true
     }

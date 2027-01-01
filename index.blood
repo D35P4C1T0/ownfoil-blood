@@ -735,8 +735,12 @@ priv fn refresh_selected(cfg: Config, current: Vec<Game>, root: str) -> Vec<Game
     let .Some(selected_root) = resolve_configured_root(cfg.roots, root) else {
         fail std.sys.io(.Invalid, root)
     }
-    let norm_selected = std.path.normalize(selected_root)
     let scanned = scan_root_detailed(selected_root)?
+    commit_selected(cfg, current, selected_root, move scanned)?
+}
+
+priv fn commit_selected(cfg: Config, current: Vec<Game>, root: str, move scanned: RootScan) -> Vec<Game> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let norm_selected = std.path.normalize(root)
     let path = std.path.join(cfg.data_dir, "blood-files.json")
     let loaded = load_index(path)?
     let before = loaded.state.clone()

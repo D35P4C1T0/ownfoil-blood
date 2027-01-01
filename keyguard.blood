@@ -1,0 +1,520 @@
+/// Secret-safe key storage, redaction, key change detection, and durable rescan queueing
+/// for `POST /api/upload` and `keys.txt` inspection.
+///
+/// Scope: pure storage containment, text/label redaction, key-change classification, and
+/// durable `scan_library` job queueing via existing `tasks.blood` APIs. Contains no
+/// cryptographic operations or archive key extraction.
+namespace ownfoil
+
+/// Maximum length of a key identifier echoed in `corrupt_keys` diagnostics.
+priv const KEYGUARD_MAX_LABEL_BYTES: u64 = 64u64
+
+/// Maximum contiguous ASCII hex run permitted inside a diagnostic key label before redaction.
+priv const KEYGUARD_MAX_LABEL_HEX_RUN: u64 = 16u64
+
+/// Minimum contiguous ASCII hex run treated as secret material in free-form diagnostic redaction.
+priv const KEYGUARD_SECRET_HEX_RUN: u64 = 32u64
+
+/// Restrictive POSIX permissions (`0700`, owner rwx only) for newly created key directories.
+priv const KEYGUARD_DIR_MODE: u32 = 448u32
+
+/// Restrictive POSIX permissions (`0600`, owner rw only) for stored console key files.
+priv const KEYGUARD_FILE_MODE: u32 = 384u32
+
+/// Trigger tag recorded on durable rescan jobs queued after a valid key file change.
+priv const KEYGUARD_RESCAN_TRIGGER: str = "keys_upload"
+
+/// Classification of how an uploaded keys file changes the on-disk key state.
+@derive(Copy, Eq, Show)
+priv enum KeyChangeKind {
+    Added
+    Updated
+    Unchanged
+    Invalidated
+    StillInvalid
+}
+
+/// Returns whether a key state transition should enqueue a durable library rescan.
+priv fn keyguard_should_rescan(change: KeyChangeKind) -> bool {
+    match change {
+        .Added | .Updated => true
+        .Unchanged | .Invalidated | .StillInvalid => false
+    }
+}
+
+/// Zeroizes a temporary `Bytes` buffer in place via volatile stores.
+priv fn keyguard_wipe_bytes(mut buf: std.bytes.Bytes) {
+    std.crypto.Wipe.wipe_in_place(mut buf)
+}
+
+priv fn keyguard_is_ascii_lower(b: u8) -> bool {
+    b >= 'a' && b <= 'z'
+}
+
+priv fn keyguard_is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn keyguard_is_hex(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+priv fn keyguard_is_word_byte(b: u8) -> bool {
+    keyguard_is_ascii_lower(b) || (b >= 'A' && b <= 'Z') || keyguard_is_ascii_digit(b) || b == '_'
+}
+
+/// Returns `true` iff `name` is a safe diagnostic key label that cannot leak raw key values
+/// (e.g., rejects swapped `hex_value = name` lines, embedded key material, spaces, or control bytes).
+priv fn keyguard_is_safe_label(name: str) -> bool {
+    let raw: [u8] = name
+    let n = raw.len()
+    if n == 0u64 || n > KEYGUARD_MAX_LABEL_BYTES {
+        return false
+    }
+    if !keyguard_is_ascii_lower(raw[0u64]) {
+        return false
+    }
+    let hex_run: u64 = 0u64
+    for i in 0u64..n {
+        let c = raw[i]
+        let ok = keyguard_is_ascii_lower(c) || keyguard_is_ascii_digit(c) || c == '_' || c == '-'
+        if !ok {
+            return false
+        }
+        if keyguard_is_hex(c) {
+            hex_run += 1u64
+            if hex_run >= KEYGUARD_MAX_LABEL_HEX_RUN {
+                return false
+            }
+        } else {
+            hex_run = 0u64
+        }
+    }
+    true
+}
+
+/// Returns `name` when safe to report in `corrupt_keys`, or `"line_<n>"` when redacting unsafe text.
+priv fn keyguard_corrupt_label(name: str, line_no: u64) -> str {
+    if keyguard_is_safe_label(name) {
+        name.clone()
+    } else {
+        "line_${line_no}"
+    }
+}
+
+priv fn keyguard_is_sensitive_header_name(lower_name: str) -> bool {
+    match lower_name {
+        "authorization"
+        | "proxy-authorization"
+        | "cookie"
+        | "set-cookie"
+        | "hauth"
+        | "uauth"
+        | "x-api-key" => true
+        _ => false
+    }
+}
+
+priv fn keyguard_is_sensitive_field_name(lower_name: str) -> bool {
+    lower_name.contains("key")
+        || lower_name.contains("secret")
+        || lower_name.contains("password")
+        || lower_name.contains("passwd")
+        || lower_name.contains("token")
+        || lower_name.contains("auth")
+        || lower_name.contains("cookie")
+        || lower_name.contains("session")
+}
+
+/// Redacts standalone contiguous ASCII hex runs of length `>= 32` inside a single line.
+priv fn keyguard_redact_hex_runs(line: str) -> str {
+    let raw: [u8] = line
+    let n = raw.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        if keyguard_is_hex(raw[i]) {
+            let boundary_before = i == 0u64 || !keyguard_is_word_byte(raw[i - 1u64])
+            let j = i
+            while j < n && keyguard_is_hex(raw[j]) {
+                j += 1u64
+            }
+            let boundary_after = j == n || !keyguard_is_word_byte(raw[j])
+            if boundary_before && boundary_after && (j - i) >= KEYGUARD_SECRET_HEX_RUN {
+                out.push_str("[REDACTED_HEX]")
+            } else {
+                out.push_bytes(raw[i..j])
+            }
+            i = j
+        } else {
+            out.push_byte(raw[i])
+            i += 1u64
+        }
+    }
+    out.to_str() ?? "[REDACTED]"
+}
+
+priv fn keyguard_redact_line(line: str) -> str {
+    let trimmed = line.trim()
+    if trimmed.is_empty() {
+        return line.clone()
+    }
+    if (try std.text.split_once(line, ":")) is .Ok(hp) {
+        let hname = std.text.ascii_lower_str(hp.before.trim())
+        if keyguard_is_sensitive_header_name(hname) {
+            return "${hp.before.trim()}: [REDACTED]"
+        }
+    }
+    if (try std.text.split_once(line, "=")) is .Ok(kv) {
+        let raw_lhs = kv.before.trim()
+        let lower_lhs = std.text.ascii_lower_str(raw_lhs)
+        let rhs = kv.after.trim()
+        let rhs_is_hex_secret = rhs.len() >= 8u64 && upload_all_ascii_hex(rhs)
+        let lhs_is_sensitive = keyguard_is_sensitive_field_name(lower_lhs)
+            || (raw_lhs.len() >= 16u64 && upload_all_ascii_hex(raw_lhs))
+        if rhs_is_hex_secret || lhs_is_sensitive {
+            let safe_lhs = if keyguard_is_safe_label(lower_lhs) {
+                lower_lhs
+            } else {
+                "[REDACTED_KEY]"
+            }
+            return "${safe_lhs} = [REDACTED]"
+        }
+    }
+    keyguard_redact_hex_runs(line)
+}
+
+/// Redacts sensitive key assignments, auth/session headers, PEM private key blocks,
+/// and 128-bit+ hex secret runs from diagnostic or log text.
+priv fn keyguard_redact_text(text: str) -> str {
+    let lines = upload_split_lines(text)
+    let out: Vec<str> = []
+    let in_private_pem = false
+    for line in lines {
+        let upper = std.text.ascii_upper_str(line.trim())
+        if upper.starts_with("-----BEGIN ") && upper.contains("PRIVATE KEY") {
+            in_private_pem = true
+            out.push("[REDACTED_PRIVATE_KEY]")
+            continue
+        }
+        if in_private_pem {
+            if upper.starts_with("-----END ") && upper.contains("PRIVATE KEY") {
+                in_private_pem = false
+            }
+            continue
+        }
+        out.push(keyguard_redact_line(line))
+    }
+    std.text.join(out, "\n")
+}
+
+/// Parses a valid key file into a normalized `name -> lowercase_hex` map for change detection.
+/// Returns `.None` when the file is empty, invalid UTF-8, or contains any corrupt line.
+priv fn keyguard_parse_valid_entries(bytes: [u8]) -> Option<Map<str, str>> {
+    let text = try {
+        std.text.from_utf8_slice(bytes)?
+    } catch {
+        std.Malformed { .. } => return .None,
+    }
+    let entries: Map<str, str> = Map.new()
+    let lines = upload_split_lines(text)
+    for line in lines {
+        let trimmed = line.trim()
+        if trimmed.is_empty() || trimmed.starts_with("#") {
+            continue
+        }
+        let eq = try {
+            std.text.split_once(trimmed, "=")?
+        } catch {
+            NotFound { .. } => return .None,
+        }
+        let name = std.text.ascii_lower_str(eq.before.trim())
+        let value = std.text.ascii_lower_str(eq.after.trim())
+        if name.is_empty()
+            || value.is_empty()
+            || (value.len() % 2u64) != 0u64
+            || !upload_all_ascii_hex(value)
+        {
+            return .None
+        }
+        if name.starts_with("master_key_") && value.len() != 32u64 {
+            return .None
+        }
+        entries.insert(move name, move value)
+    }
+    if entries.is_empty() {
+        return .None
+    }
+    .Some(move entries)
+}
+
+priv fn keyguard_maps_equal(a: Map<str, str>, b: Map<str, str>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let keys = a.keys_view()
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        let .Some(va) = a.lookup(k) else { return false }
+        let .Some(vb) = b.lookup(k) else { return false }
+        if va != vb {
+            return false
+        }
+    }
+    true
+}
+
+/// Classifies the key state transition between an optional prior key file and a newly uploaded one.
+/// Uses normalized effective key entries so comment/whitespace/case/CRLF edits alone do not
+/// trigger spurious library rescans.
+priv fn keyguard_classify_change(
+    prev_bytes: Option<[u8]>,
+    next_bytes: [u8],
+    next_status: KeyStatus,
+) -> KeyChangeKind {
+    let prev_map: Option<Map<str, str>> = match prev_bytes {
+        .Some(pb) => keyguard_parse_valid_entries(pb)
+        .None => .None
+    }
+    let next_valid = next_status.valid_keys == .Some(true)
+    if !next_valid {
+        return if prev_map.is_some() { .Invalidated } else { .StillInvalid }
+    }
+    let .Some(prev) = prev_map else {
+        return .Added
+    }
+    let .Some(next) = keyguard_parse_valid_entries(next_bytes) else {
+        return .Updated
+    }
+    if keyguard_maps_equal(prev, next) {
+        .Unchanged
+    } else {
+        .Updated
+    }
+}
+
+priv fn keyguard_has_parent_traversal(path: str) -> bool {
+    if path == ".." || path.starts_with("../") || path.ends_with("/..") || path.contains("/../") {
+        return true
+    }
+    path.starts_with("..\\") || path.ends_with("\\..") || path.contains("\\..\\")
+}
+
+/// Validates a configured keys path and returns its parent directory (or `"."`).
+priv fn keyguard_validate_path(keys_path: str) -> str fails { std.sys.IoError } {
+    if keys_path.is_empty() || has_nul_byte(keys_path) || keyguard_has_parent_traversal(keys_path) {
+        fail std.sys.io(.Invalid, keys_path)
+    }
+    let kp: [u8] = keys_path
+    let last = kp[kp.len() - 1u64]
+    if last == '/' || last == '\\' {
+        fail std.sys.io(.Invalid, keys_path)
+    }
+    try {
+        let p = std.path.parent(keys_path)?
+        if p.is_empty() { "." } else { p }
+    } catch {
+        NotFound { .. } => ".",
+    }
+}
+
+/// Ensures `parent` exists as a real non-symlink directory, creating it with mode `0700`
+/// when absent.
+priv fn keyguard_ensure_parent_dir(parent: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let st_res: Result<std.sys.Stat, std.sys.IoError> = try { std.sys.Fs.lstat(parent)? }
+    match st_res {
+        .Ok(st) => {
+            if st.kind != .Dir {
+                fail std.sys.io(.NotDir, parent)
+            }
+            return
+        }
+        .Err(err) => {
+            if err.kind != .NotFound {
+                fail err
+            }
+        }
+    }
+    let grand = try {
+        let gp = std.path.parent(parent)?
+        if gp.is_empty() { "." } else { gp }
+    } catch {
+        NotFound { .. } => ".",
+    }
+    if grand != "." && grand != parent && !std.sys.Fs.exists(grand)? {
+        std.sys.Fs.make_dir_all(grand)?
+    }
+    let mk_res: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.create_dir_mode(parent, KEYGUARD_DIR_MODE)?
+    }
+    match mk_res {
+        .Ok(_) => ()
+        .Err(err) if err.kind == .Exists => ()
+        .Err(err) => fail err
+    }
+    let after = std.sys.Fs.lstat(parent)?
+    if after.kind != .Dir {
+        fail std.sys.io(.NotDir, parent)
+    }
+}
+
+/// Safely reads an existing key file bounded to [[UPLOAD_MAX_KEYS_BYTES]], refusing symlinked
+/// parent directories and non-regular targets. Caller must wipe the returned buffer.
+priv fn keyguard_read_existing_keys(keys_path: str) -> Option<std.bytes.Bytes> needs { std.sys.Fs } {
+    let parent = try {
+        keyguard_validate_path(keys_path)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    let parent_st = try {
+        std.sys.Fs.lstat(parent)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    if parent_st.kind != .Dir {
+        return .None
+    }
+    try {
+        .Some(std.sys.Fs.read_regular_bounded_nofollow(keys_path, UPLOAD_MAX_KEYS_BYTES)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+/// Atomically and durably writes `bytes` to `keys_path` with mode `0600` using a randomized
+/// `O_CREAT|O_EXCL` sibling temp file. Refuses symlinked parent directories, symlink/directory
+/// targets, verifies descriptor permissions (`0600`), syncs file data before rename, and
+/// best-effort syncs the parent directory.
+priv fn keyguard_write_keys_atomic(keys_path: str, bytes: [u8]) needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    let parent = keyguard_validate_path(keys_path)?
+    keyguard_ensure_parent_dir(parent)?
+    if upload_target_is_forbidden_existing(keys_path) {
+        fail std.sys.io(.Invalid, keys_path)
+    }
+
+    let nonce = try {
+        std.sys.Random.bytes(16u64)?
+    } catch {
+        std.os.Errno { .. } => fail std.sys.io(.Invalid, keys_path),
+    }
+    let suffix = upload_bytes_to_hex(nonce.view_of())
+    let tmp_path = std.path.join(parent, ".keys.tmp.${suffix}")
+    let tmp_os = std.path.OsPath.from_str(tmp_path)
+    let dst_os = std.path.OsPath.from_str(keys_path)
+    let parent_os = std.path.OsPath.from_str(parent)
+
+    let fd = std.sys.Fs.open_mode_os(tmp_os, .CreateNew, KEYGUARD_FILE_MODE)?
+    let committed = false
+    defer {
+        if !committed {
+            let _ = try std.sys.Fs.remove_os(tmp_os)
+        }
+    }
+
+    let write_res: Result<(), std.sys.IoError> = try {
+        let fd_st = std.sys.Fs.stat_fd(fd)?
+        if fd_st.kind != .File {
+            fail std.sys.io(.Invalid, tmp_path)
+        }
+        // On POSIX hosts where mode is populated, guarantee no group/other permission bits.
+        if fd_st.mode != 0u16 && (fd_st.mode & 63u16) != 0u16 {
+            fail std.sys.io(.Invalid, tmp_path)
+        }
+        std.sys.Fs.write_all(fd, bytes)?
+        std.sys.Fs.sync(fd, .Stable)?
+    }
+    let close_res: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.close(move fd)?
+    }
+    if write_res is .Err(e) {
+        fail e
+    }
+    if close_res is .Err(e) {
+        fail e
+    }
+    let parent_recheck = std.sys.Fs.lstat(parent)?
+    if parent_recheck.kind != .Dir {
+        fail std.sys.io(.NotDir, parent)
+    }
+    if upload_target_is_forbidden_existing(keys_path) {
+        fail std.sys.io(.Invalid, keys_path)
+    }
+    std.sys.Fs.rename_os(tmp_os, dst_os)?
+    committed = true
+    std.sys.Fs.sync_dir_os(parent_os)?
+}
+
+/// Returns the ID of an already-queued immediate `scan_library` job if one exists in `log`.
+/// Running scans are intentionally NOT treated as duplicates because a scan that began before
+/// the key change may have already skipped files needing the newly uploaded keys.
+priv fn keyguard_find_queued_rescan(log: TaskLog) -> Option<u64> {
+    for task in log.tasks {
+        if task.name == TASK_KIND_SCAN && task.status == "queued" && task.run_after.is_none() && task.library_input.is_none() {
+            return .Some(task.id)
+        }
+    }
+    .None
+}
+
+/// Durably queues a `scan_library` job in `dir/blood-tasks.json` using existing `queue_job`,
+/// deduplicating against an already-queued immediate `scan_library` job.
+/// Returns `(updated_log, job_id, newly_queued)`.
+priv fn keyguard_queue_rescan_in_log(
+    dir: str,
+    log: TaskLog,
+    created_at: Option<i64>,
+) -> (TaskLog, u64, bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if keyguard_find_queued_rescan(log) is .Some(existing_id) {
+        return (log.clone(), existing_id, false)
+    }
+    let (next_log, id) = queue_job(
+        dir,
+        log,
+        TASK_KIND_SCAN,
+        KEYGUARD_RESCAN_TRIGGER,
+        created_at,
+        .None,
+    )?
+    (move next_log, id, true)
+}
+
+/// Validates that `data_dir` exists as a real non-symlink directory (`Ok(true)`), is absent
+/// (`Ok(false)`), or fails closed when `data_dir` is a symlink/non-dir/invalid path.
+priv fn keyguard_check_task_dir(data_dir: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if data_dir.is_empty() || has_nul_byte(data_dir) || keyguard_has_parent_traversal(data_dir) {
+        fail std.sys.io(.Invalid, data_dir)
+    }
+    let st_res: Result<std.sys.Stat, std.sys.IoError> = try { std.sys.Fs.lstat(data_dir)? }
+    match st_res {
+        .Ok(st) => {
+            if st.kind != .Dir {
+                fail std.sys.io(.NotDir, data_dir)
+            }
+            true
+        }
+        .Err(err) => {
+            if err.kind == .NotFound {
+                false
+            } else {
+                fail err
+            }
+        }
+    }
+}
+
+/// Enqueues a durable `scan_library` job directly into live `Administration` state and
+/// `blood-tasks.json`, setting `admin.tasks_changed = true` for realtime/timer pickup.
+priv fn keyguard_queue_rescan_for_admin(
+    mut admin: Administration,
+    created_at: Option<i64>,
+) -> Option<u64> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !keyguard_check_task_dir(admin.cfg.data_dir)? {
+        return .None
+    }
+    let (next_log, id, added) = keyguard_queue_rescan_in_log(admin.cfg.data_dir, admin.tasks, created_at)?
+    if added {
+        admin.tasks = move next_log
+        admin.tasks_changed = true
+    }
+    .Some(id)
+}
