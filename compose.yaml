@@ -1,0 +1,25 @@
+services:
+  ownfoil:
+    build: .
+    platform: linux/amd64
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    ports:
+      - "127.0.0.1:${OWNFOIL_PORT:-8465}:8465"
+    environment:
+      OWNFOIL_INSECURE_ADMIN_COOKIE: "${OWNFOIL_INSECURE_ADMIN_COOKIE:-false}"
+    volumes:
+      - config:/app/config
+      - data:/app/data
+      - type: bind
+        source: ${OWNFOIL_LIBRARY:-./library}
+        target: /games
+        read_only: true
+        bind:
+          create_host_path: false
+    tmpfs:
+      - /tmp:mode=1777,noexec,nosuid,nodev
+volumes:
+  config:
+  data:

@@ -8,7 +8,7 @@ priv struct ClientPatch {
     priv encrypt: Option<bool>
 }
 
-@derive(std.Json)
+@derive(Copy, std.Json)
 priv struct ClientsPatch {
     priv tinfoil: Option<ClientPatch>
     priv sphaira: Option<ClientPatch>
@@ -30,7 +30,7 @@ priv struct WatcherPatch {
     priv polling_interval: Option<u64>
 }
 
-@derive(std.Json)
+@derive(Copy, std.Json)
 priv struct ServicePatch { priv discovery: ClientPatch }
 
 @derive(std.Json)

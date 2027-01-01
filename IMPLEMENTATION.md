@@ -24,9 +24,9 @@ Run blood check, blood test, blood lint and blood build at each integration gate
 
 Benchmark cold and warm scans of 1k and 100k files, repeated section/search calls and parallel range reads. Record CPU, build flags, fixture seed, peak RSS, median and p95 over repeated trials. Cache only catalog-derived data with explicit invalidation on catalog or settings changes. Accept an optimization only with unchanged fixture output and a measured improvement. No speedup is assumed.
 
-## Milestone 5 checkpoint · 2027-01-01
+## Milestone 6 checkpoint · 2027-01-01
 
-Milestone 4 is on main at 4aa621c. Milestone 5 adds archive inventory, multi-content clients and background jobs for bounded plaintext fixtures. The remaining release work is listed below. Full upstream format parity remains open.
+Milestone 5 is on main at 6a0fd3f. Milestone 6 produced an evaluation package and a [release matrix](docs/release.md). Production sign-off is on hold. Read [README.md](README.md) for installation and [docs/backup.md](docs/backup.md) for rollback.
 
 ### Reproduce this checkpoint
 
@@ -145,10 +145,14 @@ The lead coordinated shared types, HTTP dispatch, durable jobs and integration a
 - The HTTP suite covers nested directories, scoped scans, a stale queued job after replacement, regular and symlink destination conflicts, malformed input, cleanup exclusions, dummy key changes and restart. The independent shop client compares decrypted JSON against each server's plaintext and compares the two servers after normalizing fresh file IDs and section item ordering.
 - All 211 native and GraphQL comparisons, 38 public responses and 29 administration checks matched. The sparse transfer check covered 4,294,967,467 bytes with three concurrent ranges and twelve disconnects. Peak server RSS for that transfer was 12,880 KiB. Conversion memory and regional TitleDB performance remain unmeasured.
 
-### Next assignments and open acceptance gates
+### Milestone 6 kickoff
 
-1. **Lead** — Run milestone 6 from a clean checkout with locked dependencies. Publish a tested platform and endpoint matrix, record the unsupported formats above and decide release readiness.
-2. **A** — Benchmark cold and warm scans on 1k and 100k files. Include archive-heavy libraries, repeat scans, mixed roots and cleanup exclusions. Evaluate incremental inventory caching.
-3. **B** — Benchmark catalog, sections, search and larger GraphQL documents. Compare the upstream mocked dataset, test physical clients and record ordering and policy differences.
-4. **C** — Measure throughput and peak memory for transfers and conversions. Exercise packaging, Docker and Compose. Track streaming, native tokens for new files, counters, throttling, known lengths, concurrent replacement, media migration and TLS upgrades.
-5. **D** — Rehearse backups, interrupted jobs, migration and rollback on copied volumes. Check Basic authentication load, legacy host bindings, key rotation and remaining settings migration.
+Baseline 6a0fd3f uses the same pinned upstream revision and Blood 0.0.28. A owns tests/bench_scans.py and docs/scans.md, B owns tests/bench_responses.py and docs/responses.md, C owns tests/bench_delivery.py and docs/delivery.md, and D owns tests/backup.py and docs/backup.md. The lead owns the locked build, packaging, container smoke tests, endpoint matrix and release decision. Benchmark commands use the existing server CLI on generated files and isolated work directories. No new server interfaces are required.
+
+### Milestone 6 results and remaining work
+
+- The clean 6a0fd3f build matched the existing binary byte for byte. Two isolated builds of the candidate also matched each other. Blood 0.0.28 used frozen dependencies. Check, build and all 212 tests passed. Lint exited 1 with 16 unwired public helpers. Two private settings types now derive Copy. Review the public helper API separately before removing exports.
+- The 26 sequential regression programs passed, including 211 GraphQL and native comparisons, 38 public responses, 29 administration checks, upgrade and rollback, and a 14-file cold backup rehearsal. Run `scripts/regression.sh` after preparing the reference binary and dependencies above.
+- See [scans](docs/scans.md), [responses](docs/responses.md) and [delivery](docs/delivery.md) for fixture counts, resource use and reproduction steps. The 100k-file paginated GraphQL probe timed out after 15 seconds. Prioritize scoped data loading and repeat the query suite before approving large-library deployments. Keep the version 2 index pending profiling.
+- The [Linux package](README.md) is for local evaluation. Docker Compose configuration validation and non-root Bubblewrap startup, restart and downloads passed. The Docker socket denied access. Build the image and run `python3 tests/container.py --docker` on a Docker-enabled runner before release. Test physical clients, interactive browsers, TLS proxying and other target platforms separately.
+- Outstanding parity work includes large and encrypted formats, authentication throttling, host and media migration, token generation, transfer counters, large GET lengths, legacy settings and upstream SQL-mock coverage. No public release was published.

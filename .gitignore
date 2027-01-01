@@ -15,3 +15,4 @@
 /auth.toml
 .env
 __pycache__/
+/dist/
